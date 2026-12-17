@@ -9,18 +9,18 @@ pub struct CommandSpec {
 pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/project",
-        usage: "/project <name>",
-        description: "Create a project",
+        usage: "/project <names>",
+        description: "Create project(s), comma-separated",
     },
     CommandSpec {
         name: "/event",
-        usage: "/event <name>",
-        description: "Create an event",
+        usage: "/event <names>",
+        description: "Create event(s), comma-separated",
     },
     CommandSpec {
         name: "/task",
-        usage: "/task <name>",
-        description: "Create task/subtask under selected project or task",
+        usage: "/task <names>",
+        description: "Create task(s)/subtask(s), comma-separated",
     },
     CommandSpec {
         name: "/details",
@@ -42,12 +42,26 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
 /// Parsed CRUD command entered in Command mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
-    Project(String),
-    Event(String),
-    Task(String),
+    Project(Vec<String>),
+    Event(Vec<String>),
+    Task(Vec<String>),
     Details,
     Edit,
     Del,
+}
+
+fn parse_name_list(arg: &str, usage: &str) -> Result<Vec<String>, String> {
+    let names: Vec<String> = arg
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if names.is_empty() {
+        Err(format!("Usage: {usage}"))
+    } else {
+        Ok(names)
+    }
 }
 
 /// Parses a `/command` line from the bottom input box.
@@ -66,27 +80,18 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
     };
 
     match cmd.to_ascii_lowercase().as_str() {
-        "/project" => {
-            if arg.is_empty() {
-                Err("Usage: /project <name>".to_string())
-            } else {
-                Ok(ParsedCommand::Project(arg.to_string()))
-            }
-        }
-        "/event" => {
-            if arg.is_empty() {
-                Err("Usage: /event <name>".to_string())
-            } else {
-                Ok(ParsedCommand::Event(arg.to_string()))
-            }
-        }
-        "/task" => {
-            if arg.is_empty() {
-                Err("Usage: /task <name>".to_string())
-            } else {
-                Ok(ParsedCommand::Task(arg.to_string()))
-            }
-        }
+        "/project" => Ok(ParsedCommand::Project(parse_name_list(
+            arg,
+            "/project <name[, name2, ...]>",
+        )?)),
+        "/event" => Ok(ParsedCommand::Event(parse_name_list(
+            arg,
+            "/event <name[, name2, ...]>",
+        )?)),
+        "/task" => Ok(ParsedCommand::Task(parse_name_list(
+            arg,
+            "/task <name[, name2, ...]>",
+        )?)),
         "/details" => {
             if !arg.is_empty() {
                 Err("Usage: /details (takes no arguments)".to_string())
@@ -161,15 +166,37 @@ mod tests {
     fn parse_crud_commands() {
         assert_eq!(
             parse_command("/project Backend API"),
-            Ok(ParsedCommand::Project("Backend API".to_string()))
+            Ok(ParsedCommand::Project(vec!["Backend API".to_string()]))
+        );
+        assert_eq!(
+            parse_command("/project Backend, Web , Mobile"),
+            Ok(ParsedCommand::Project(vec![
+                "Backend".to_string(),
+                "Web".to_string(),
+                "Mobile".to_string()
+            ]))
         );
         assert_eq!(
             parse_command("/event Design Sync"),
-            Ok(ParsedCommand::Event("Design Sync".to_string()))
+            Ok(ParsedCommand::Event(vec!["Design Sync".to_string()]))
+        );
+        assert_eq!(
+            parse_command("/event Standup, Design Sync,"),
+            Ok(ParsedCommand::Event(vec![
+                "Standup".to_string(),
+                "Design Sync".to_string()
+            ]))
         );
         assert_eq!(
             parse_command("/task Write OpenAPI spec"),
-            Ok(ParsedCommand::Task("Write OpenAPI spec".to_string()))
+            Ok(ParsedCommand::Task(vec!["Write OpenAPI spec".to_string()]))
+        );
+        assert_eq!(
+            parse_command("/task Setup DB, Write Spec"),
+            Ok(ParsedCommand::Task(vec![
+                "Setup DB".to_string(),
+                "Write Spec".to_string()
+            ]))
         );
         assert_eq!(parse_command("/details"), Ok(ParsedCommand::Details));
         assert_eq!(parse_command("/edit"), Ok(ParsedCommand::Edit));
@@ -182,6 +209,7 @@ mod tests {
         assert!(parse_command("project Foo").is_err());
         assert!(parse_command("/unknown").is_err());
         assert!(parse_command("/project").is_err());
+        assert!(parse_command("/project , ,").is_err());
         assert!(parse_command("/event   ").is_err());
         assert!(parse_command("/task").is_err());
         assert!(parse_command("/details extra").is_err());

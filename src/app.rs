@@ -52,6 +52,13 @@ pub enum PanelMode {
     Edit,
 }
 
+/// Shared yank/delete register supporting linewise and inline (charwise) paste.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YankRegister {
+    pub text: String,
+    pub linewise: bool,
+}
+
 /// Lightweight multi-line Vim modal buffer for `/edit` inside the right pane.
 #[derive(Debug, Clone, Default)]
 pub struct MarkdownEditor {
@@ -204,33 +211,174 @@ impl MarkdownEditor {
         }
     }
 
-    pub fn delete_char_normal(&mut self) {
+    pub fn delete_char_normal(&mut self) -> Option<YankRegister> {
         let len = self.current_line_chars();
         if len == 0 {
-            return;
+            return None;
         }
         self.push_undo();
+        let mut removed = None;
         if let Some(line) = self.lines.get_mut(self.cursor_row) {
             let remove_at = Self::byte_index(line, self.cursor_col);
-            line.remove(remove_at);
+            let ch = line.remove(remove_at);
+            removed = Some(YankRegister {
+                text: ch.to_string(),
+                linewise: false,
+            });
             self.dirty = true;
         }
         self.clamp_normal_col();
+        removed
     }
 
-    pub fn delete_line(&mut self) {
+    pub fn delete_line(&mut self) -> YankRegister {
         self.push_undo();
-        if self.lines.len() <= 1 {
-            self.lines[0].clear();
+        let removed_text = if self.lines.len() <= 1 {
+            let prev = std::mem::take(&mut self.lines[0]);
             self.cursor_col = 0;
+            prev
         } else {
-            self.lines.remove(self.cursor_row);
+            let prev = self.lines.remove(self.cursor_row);
             if self.cursor_row >= self.lines.len() {
                 self.cursor_row = self.lines.len() - 1;
             }
             self.clamp_normal_col();
-        }
+            prev
+        };
         self.dirty = true;
+        YankRegister {
+            text: removed_text,
+            linewise: true,
+        }
+    }
+
+    pub fn yank_line(&self) -> YankRegister {
+        YankRegister {
+            text: self
+                .lines
+                .get(self.cursor_row)
+                .cloned()
+                .unwrap_or_default(),
+            linewise: true,
+        }
+    }
+
+    pub fn yank_word(&self) -> YankRegister {
+        let chars: Vec<char> = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().collect())
+            .unwrap_or_default();
+        let col = self.cursor_col;
+        let mut end = col;
+        if end < chars.len() {
+            let start_word = is_word_char(chars[end]);
+            while end < chars.len()
+                && is_word_char(chars[end]) == start_word
+                && !chars[end].is_whitespace()
+            {
+                end += 1;
+            }
+            while end < chars.len() && chars[end].is_whitespace() {
+                end += 1;
+            }
+        }
+        let text: String = if col < chars.len() {
+            chars[col..end].iter().collect()
+        } else {
+            String::new()
+        };
+        YankRegister {
+            text,
+            linewise: false,
+        }
+    }
+
+    pub fn yank_to_end(&self) -> YankRegister {
+        let line = self
+            .lines
+            .get(self.cursor_row)
+            .map(String::as_str)
+            .unwrap_or("");
+        let idx = Self::byte_index(line, self.cursor_col);
+        YankRegister {
+            text: line[idx..].to_string(),
+            linewise: false,
+        }
+    }
+
+    pub fn yank_to_start(&self) -> YankRegister {
+        let line = self
+            .lines
+            .get(self.cursor_row)
+            .map(String::as_str)
+            .unwrap_or("");
+        let idx = Self::byte_index(line, self.cursor_col);
+        YankRegister {
+            text: line[..idx].to_string(),
+            linewise: false,
+        }
+    }
+
+    /// Pastes `reg` linewise (below/above current line) or inline (after/before cursor).
+    pub fn paste(&mut self, reg: &YankRegister, after: bool) -> bool {
+        if reg.text.is_empty() && !reg.linewise {
+            return false;
+        }
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+
+        self.push_undo();
+        let normalized = reg.text.replace("\r\n", "\n");
+
+        if reg.linewise {
+            let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
+            let pasted_lines: Vec<String> = trimmed.split('\n').map(ToString::to_string).collect();
+            let insert_at = if after {
+                (self.cursor_row + 1).min(self.lines.len())
+            } else {
+                self.cursor_row.min(self.lines.len())
+            };
+            self.lines.splice(insert_at..insert_at, pasted_lines);
+            self.cursor_row = insert_at;
+            self.cursor_col = self.first_non_whitespace_col();
+            self.clamp_normal_col();
+            self.dirty = true;
+            return true;
+        }
+
+        let len = self.current_line_chars();
+        let insert_col = if after {
+            (self.cursor_col + 1).min(len)
+        } else {
+            self.cursor_col.min(len)
+        };
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        let byte_idx = Self::byte_index(&self.lines[self.cursor_row], insert_col);
+        let tail = self.lines[self.cursor_row].split_off(byte_idx);
+
+        if parts.len() == 1 {
+            let inserted_chars = parts[0].chars().count();
+            self.lines[self.cursor_row].push_str(parts[0]);
+            self.lines[self.cursor_row].push_str(&tail);
+            self.cursor_col = insert_col + inserted_chars.saturating_sub(1);
+        } else {
+            self.lines[self.cursor_row].push_str(parts[0]);
+            for (offset, mid) in parts[1..parts.len() - 1].iter().enumerate() {
+                self.lines.insert(self.cursor_row + 1 + offset, (*mid).to_string());
+            }
+            let last_part = parts[parts.len() - 1];
+            let last_chars = last_part.chars().count();
+            let final_row = self.cursor_row + parts.len() - 1;
+            self.lines.insert(final_row, format!("{last_part}{tail}"));
+            self.cursor_row = final_row;
+            self.cursor_col = last_chars.saturating_sub(1);
+        }
+
+        self.clamp_normal_col();
+        self.dirty = true;
+        true
     }
 
     pub fn move_left(&mut self) {
@@ -394,6 +542,7 @@ pub struct AppState {
     pub status_message: Option<(String, bool)>,
     pub pending_g: bool,
     pub editor: MarkdownEditor,
+    pub yank_register: YankRegister,
     pub should_quit: bool,
 }
 
@@ -424,6 +573,7 @@ impl AppState {
             status_message: None,
             pending_g: false,
             editor: MarkdownEditor::default(),
+            yank_register: YankRegister::default(),
             should_quit: false,
         };
         app.rebuild_rows(None);
@@ -799,6 +949,9 @@ impl AppState {
             (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::Char('G'), KeyModifiers::NONE) => {
                 self.details_scroll = u16::MAX;
             }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                self.yank_selected_details();
+            }
             (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
                 self.enter_command_mode("/");
             }
@@ -875,6 +1028,44 @@ impl AppState {
         self.clear_status();
     }
 
+    fn yank_selected_details(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        match &row.id {
+            TreeNodeId::Section(kind) => {
+                let text_widget = crate::ui::markdown::section_summary_text(*kind, self);
+                let plain = text_widget
+                    .lines
+                    .iter()
+                    .map(|l| {
+                        l.spans
+                            .iter()
+                            .map(|s| s.content.as_ref())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let label = kind.label();
+                self.yank_register = YankRegister {
+                    text: plain,
+                    linewise: true,
+                };
+                self.set_status(format!("Yanked \"{label}\""), false);
+            }
+            TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => {
+                if let Some((name, _, raw)) = self.entity_details(entity) {
+                    let name = name.to_string();
+                    self.yank_register = YankRegister {
+                        text: raw.to_string(),
+                        linewise: true,
+                    };
+                    self.set_status(format!("Yanked \"{name}\""), false);
+                }
+            }
+        }
+    }
+
     fn handle_command_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -947,43 +1138,35 @@ impl AppState {
         };
 
         match parsed {
-            ParsedCommand::Project(name) => match self.storage.create_project(&name) {
-                Ok(entity) => {
-                    self.expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                    let node_id = TreeNodeId::Entity(entity);
-                    self.expanded.insert(node_id.clone());
-                    if let Err(err) = self.reload_from_disk(Some(node_id)) {
-                        self.set_status(format!("Created project, reload failed: {err}"), true);
-                    } else {
-                        self.panel_mode = PanelMode::Hidden;
-                        self.mode = AppMode::Normal;
-                        self.set_status(format!("Created project \"{name}\""), false);
-                    }
-                }
-                Err(err) => self.set_status(err.to_string(), true),
-            },
-            ParsedCommand::Event(name) => match self.storage.create_event(&name) {
-                Ok(entity) => {
-                    self.expanded.insert(TreeNodeId::Section(SectionKind::Events));
-                    let node_id = TreeNodeId::Entity(entity);
-                    if let Err(err) = self.reload_from_disk(Some(node_id)) {
-                        self.set_status(format!("Created event, reload failed: {err}"), true);
-                    } else {
-                        self.panel_mode = PanelMode::Hidden;
-                        self.mode = AppMode::Normal;
-                        self.set_status(format!("Created event \"{name}\""), false);
-                    }
-                }
-                Err(err) => self.set_status(err.to_string(), true),
-            },
-            ParsedCommand::Task(name) => {
+            ParsedCommand::Project(names) => {
+                self.create_batch(
+                    &names,
+                    "project",
+                    |storage, name| storage.create_project(name),
+                    |expanded, entity| {
+                        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+                        expanded.insert(TreeNodeId::Entity(entity.clone()));
+                    },
+                );
+            }
+            ParsedCommand::Event(names) => {
+                self.create_batch(
+                    &names,
+                    "event",
+                    |storage, name| storage.create_event(name),
+                    |expanded, _| {
+                        expanded.insert(TreeNodeId::Section(SectionKind::Events));
+                    },
+                );
+            }
+            ParsedCommand::Task(names) => {
                 let target = self.selected_entity().cloned();
                 match target {
                     Some(EntityRef::Project { slug }) => {
-                        self.create_task_under(&slug, &[], &name);
+                        self.create_tasks_under(&slug, &[], &names);
                     }
                     Some(EntityRef::Task { project, path }) => {
-                        self.create_task_under(&project, &path, &name);
+                        self.create_tasks_under(&project, &path, &names);
                     }
                     _ => {
                         self.set_status("Select a project or task first", true);
@@ -1037,30 +1220,63 @@ impl AppState {
         }
     }
 
-    fn create_task_under(&mut self, project_slug: &str, parent_path: &[String], name: &str) {
-        match self.storage.create_task(project_slug, parent_path, name) {
-            Ok(entity) => {
-                self.expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+    fn create_tasks_under(&mut self, project_slug: &str, parent_path: &[String], names: &[String]) {
+        self.create_batch(
+            names,
+            "task",
+            |storage, name| storage.create_task(project_slug, parent_path, name),
+            |expanded, _| {
+                expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+                expanded.insert(TreeNodeId::Entity(EntityRef::Project {
                     slug: project_slug.to_string(),
                 }));
                 for len in 1..=parent_path.len() {
-                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Task {
+                    expanded.insert(TreeNodeId::Entity(EntityRef::Task {
                         project: project_slug.to_string(),
                         path: parent_path[..len].to_vec(),
                     }));
                 }
+            },
+        );
+    }
 
-                let node_id = TreeNodeId::Entity(entity);
-                if let Err(err) = self.reload_from_disk(Some(node_id)) {
-                    self.set_status(format!("Created task, reload failed: {err}"), true);
-                } else {
-                    self.panel_mode = PanelMode::Hidden;
-                    self.mode = AppMode::Normal;
-                    self.set_status(format!("Created task \"{name}\""), false);
+    fn create_batch(
+        &mut self,
+        names: &[String],
+        noun: &str,
+        mut create_one: impl FnMut(&Storage, &str) -> Result<EntityRef>,
+        mut expand_for: impl FnMut(&mut HashSet<TreeNodeId>, &EntityRef),
+    ) {
+        let mut created = Vec::with_capacity(names.len());
+        for name in names {
+            match create_one(&self.storage, name) {
+                Ok(entity) => {
+                    expand_for(&mut self.expanded, &entity);
+                    created.push(entity);
+                }
+                Err(err) => {
+                    if let Some(last) = created.last().cloned() {
+                        let _ = self.reload_from_disk(Some(TreeNodeId::Entity(last)));
+                    }
+                    self.set_status(err.to_string(), true);
+                    return;
                 }
             }
-            Err(err) => self.set_status(err.to_string(), true),
+        }
+
+        let Some(last) = created.last().cloned() else {
+            return;
+        };
+        if let Err(err) = self.reload_from_disk(Some(TreeNodeId::Entity(last))) {
+            self.set_status(format!("Created {noun}, reload failed: {err}"), true);
+            return;
+        }
+        self.panel_mode = PanelMode::Hidden;
+        self.mode = AppMode::Normal;
+        if names.len() == 1 {
+            self.set_status(format!("Created {noun} \"{}\"", names[0]), false);
+        } else {
+            self.set_status(format!("Created {} {noun}s", names.len()), false);
         }
     }
 
@@ -1084,8 +1300,28 @@ impl AppState {
                     return;
                 }
                 ('d', KeyCode::Char('d')) => {
-                    self.editor.delete_line();
+                    self.yank_register = self.editor.delete_line();
                     self.clear_status();
+                    return;
+                }
+                ('y', KeyCode::Char('y')) => {
+                    self.yank_register = self.editor.yank_line();
+                    self.set_status("Yanked 1 line", false);
+                    return;
+                }
+                ('y', KeyCode::Char('w')) => {
+                    self.yank_register = self.editor.yank_word();
+                    self.set_status("Yanked word", false);
+                    return;
+                }
+                ('y', KeyCode::Char('$')) => {
+                    self.yank_register = self.editor.yank_to_end();
+                    self.set_status("Yanked to end of line", false);
+                    return;
+                }
+                ('y', KeyCode::Char('0')) => {
+                    self.yank_register = self.editor.yank_to_start();
+                    self.set_status("Yanked to start of line", false);
                     return;
                 }
                 _ => {}
@@ -1128,11 +1364,34 @@ impl AppState {
                 self.editor.clamp_normal_col();
             }
             (KeyCode::Char('x'), KeyModifiers::NONE) => {
-                self.editor.delete_char_normal();
+                if let Some(reg) = self.editor.delete_char_normal() {
+                    self.yank_register = reg;
+                }
                 self.clear_status();
             }
             (KeyCode::Char('d'), KeyModifiers::NONE) => {
                 self.editor.pending_op = Some('d');
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some('y');
+            }
+            (KeyCode::Char('Y'), _) => {
+                self.yank_register = self.editor.yank_line();
+                self.set_status("Yanked 1 line", false);
+            }
+            (KeyCode::Char('p'), KeyModifiers::NONE) => {
+                if self.editor.paste(&self.yank_register, true) {
+                    self.clear_status();
+                } else {
+                    self.set_status("Nothing to paste", true);
+                }
+            }
+            (KeyCode::Char('P'), _) => {
+                if self.editor.paste(&self.yank_register, false) {
+                    self.clear_status();
+                } else {
+                    self.set_status("Nothing to paste", true);
+                }
             }
             (KeyCode::Char('u'), KeyModifiers::NONE) => {
                 if self.editor.undo() {
@@ -1680,6 +1939,34 @@ mod tests {
     }
 
     #[test]
+    fn batch_create_adds_multiple_projects_events_and_sibling_tasks() {
+        let tmp = TempDir::new("batch_create");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Standup, Design Sync");
+        assert_eq!(app.data.events.len(), 2);
+        assert_eq!(app.status_message.as_ref().unwrap().0, "Created 2 events");
+
+        app.execute_command_line("/project Backend, Web");
+        assert_eq!(app.data.projects.len(), 2);
+        assert_eq!(app.selected_row().unwrap().name, "Web");
+
+        // Create multiple sibling tasks under selected project "Web"
+        app.execute_command_line("/task Setup UI, Add Auth, Write Tests");
+        let web = app.find_project("web").unwrap();
+        assert_eq!(web.tasks.len(), 3);
+        assert_eq!(app.selected_row().unwrap().name, "Write Tests");
+
+        // Create multiple sibling subtasks under selected task "Write Tests"
+        app.execute_command_line("/task Unit, Integration");
+        let web = app.find_project("web").unwrap();
+        let write_tests = web.tasks.iter().find(|t| t.name == "Write Tests").unwrap();
+        assert_eq!(write_tests.subtasks.len(), 2);
+        assert_eq!(app.selected_row().unwrap().name, "Integration");
+    }
+
+    #[test]
     fn markdown_editor_handles_utf8_and_multiline() {
         let mut editor = MarkdownEditor::default();
         editor.load(
@@ -1749,5 +2036,126 @@ mod tests {
             todays_rows,
             vec!["All Day Task", "Standup", "Midday Task", "Design Sync"]
         );
+    }
+
+    #[test]
+    fn right_pane_yank_and_paste_linewise_and_inline() {
+        let tmp = TempDir::new("yank_paste");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Standup, Design Sync");
+        app.execute_command_line("/edit");
+
+        // Nothing yanked yet: `p` sets error and does not dirty buffer
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(!app.editor.dirty);
+        assert!(app.status_message.as_ref().unwrap().1);
+
+        // Linewise `yy` + `p` pastes below; `P` pastes above; `u` undoes (Design Sync is selected)
+        app.handle_key(key(KeyCode::Char('j'))); // `name: Design Sync`
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            app.yank_register,
+            YankRegister {
+                text: "name: Design Sync".to_string(),
+                linewise: true
+            }
+        );
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.editor.lines.last().unwrap(), "name: Design Sync");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_ne!(app.editor.lines.last().unwrap(), "name: Design Sync");
+
+        // `dd` + `P` moves a line above
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('j'))); // `name: Design Sync`
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.editor.lines[1], "start:");
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.editor.lines[1], "name: Design Sync");
+
+        // Inline `yw` + `p` / `P` pastes inline (no new line inserted)
+        let line_count_before = app.editor.lines.len();
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('w'))); // at ':'
+        app.handle_key(key(KeyCode::Char('w'))); // at "Design"
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(
+            app.yank_register,
+            YankRegister {
+                text: "Design ".to_string(),
+                linewise: false
+            }
+        );
+        app.handle_key(key(KeyCode::Char('$'))); // at 'c'
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.editor.lines.len(), line_count_before);
+        assert_eq!(app.editor.lines[1], "name: Design SyncDesign ");
+
+        // `y0` and `y$` inline yank
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('w'))); // col 6
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.yank_register.text, "name: ");
+        assert!(!app.yank_register.linewise);
+
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('$')));
+        assert_eq!(app.yank_register.text, "Design SyncDesign ");
+        assert!(!app.yank_register.linewise);
+
+        // `x` puts char into inline register and `P` restores it before cursor
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.editor.lines[1], "ame: Design SyncDesign ");
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.editor.lines[1], "name: Design SyncDesign ");
+
+        // Discard edits, switch to Details on Design Sync, yank with `y`, and paste into Standup
+        app.handle_key(key(KeyCode::Char(':')));
+        type_str(&mut app, "q!");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Details);
+
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.yank_register.linewise);
+        assert!(app.yank_register.text.contains("name: Design Sync"));
+
+        // Close details, move to Standup, edit, and paste yanked document linewise
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.execute_command_line("/edit");
+        let before_len = app.editor.lines.len();
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(app.editor.lines.len() > before_len);
+        assert!(app.editor.text().contains("name: Design Sync"));
+    }
+
+    #[test]
+    fn inline_multiline_paste_splits_current_line() {
+        let mut editor = MarkdownEditor::default();
+        editor.load(
+            EntityRef::Event {
+                slug: "demo".into(),
+            },
+            PathBuf::from("demo.md"),
+            "hello world",
+        );
+        editor.cursor_col = 5; // at space in "hello world"
+        let reg = YankRegister {
+            text: "A\nB\nC".to_string(),
+            linewise: false,
+        };
+        assert!(editor.paste(&reg, true));
+        assert_eq!(editor.lines, vec!["hello A", "B", "Cworld"]);
     }
 }

@@ -6,10 +6,11 @@ mod ui;
 
 use std::env;
 use std::io::{self, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -18,7 +19,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::AppState;
+use crate::app::{AppMode, AppState, VimMode};
 use crate::storage::Storage;
 
 struct TerminalGuard {
@@ -39,34 +40,104 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            SetCursorStyle::DefaultUserShape,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorShape {
+    Default,
+    Block,
+    Bar,
+}
+
+impl CursorShape {
+    fn to_crossterm(self) -> SetCursorStyle {
+        match self {
+            CursorShape::Default => SetCursorStyle::DefaultUserShape,
+            CursorShape::Block => SetCursorStyle::SteadyBlock,
+            CursorShape::Bar => SetCursorStyle::SteadyBar,
+        }
+    }
+}
+
+fn desired_cursor_shape(mode: &AppMode) -> CursorShape {
+    match mode {
+        AppMode::Edit {
+            vim_mode: VimMode::Insert | VimMode::Command,
+        }
+        | AppMode::Command => CursorShape::Bar,
+        AppMode::Edit {
+            vim_mode: VimMode::Normal,
+        } => CursorShape::Block,
+        _ => CursorShape::Default,
+    }
+}
+
 fn resolve_data_dir() -> Option<PathBuf> {
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_data_dir_with(
+        &args,
+        &cwd,
+        env::var("COPITASK_DATA_DIR").ok().as_deref(),
+        env::var("XDG_DATA_HOME").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+    )
+}
+
+fn resolve_data_dir_with(
+    args: &[String],
+    cwd: &Path,
+    copitask_data_dir: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "copitask - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>]\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /del)\n  q        Quit"
+                "copitask {} - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>]\n\nOptions:\n  --data-dir <PATH>  Override data directory (default: ./.copitask if present, else $XDG_DATA_HOME/copitask or ~/.local/share/copitask)\n  -V, --version      Print version\n  -h, --help         Print help\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /del)\n  q        Quit",
+                env!("CARGO_PKG_VERSION")
             );
             return None;
         }
+        if arg == "-V" || arg == "--version" {
+            println!("copitask {}", env!("CARGO_PKG_VERSION"));
+            return None;
+        }
         if arg == "--data-dir" {
-            if let Some(val) = args.next() {
+            if let Some(val) = iter.next() {
                 return Some(PathBuf::from(val));
             }
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
             return Some(PathBuf::from(val));
         }
     }
-    if let Ok(env_dir) = env::var("COPITASK_DATA_DIR")
-        && !env_dir.trim().is_empty()
-    {
+    if let Some(env_dir) = copitask_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(env_dir));
     }
-    Some(PathBuf::from(".copitask"))
+    let local_dir = cwd.join(".copitask");
+    if local_dir.is_dir() {
+        return Some(local_dir);
+    }
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("copitask"));
+    }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(home_dir)
+                .join(".local")
+                .join("share")
+                .join("copitask"),
+        );
+    }
+    Some(local_dir)
 }
 
 fn main() -> Result<()> {
@@ -77,8 +148,14 @@ fn main() -> Result<()> {
     let mut app = AppState::load(storage)?;
 
     let mut guard = TerminalGuard::new()?;
+    let mut last_cursor_shape: Option<CursorShape> = None;
 
     while !app.should_quit {
+        let shape = desired_cursor_shape(&app.mode);
+        if last_cursor_shape != Some(shape) {
+            execute!(guard.terminal.backend_mut(), shape.to_crossterm())?;
+            last_cursor_shape = Some(shape);
+        }
         guard.terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(100))?
@@ -90,4 +167,93 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_style_switches_between_block_in_normal_and_bar_in_insert() {
+        assert_eq!(
+            desired_cursor_shape(&AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }),
+            CursorShape::Block
+        );
+        assert_eq!(
+            desired_cursor_shape(&AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }),
+            CursorShape::Bar
+        );
+        assert_eq!(
+            desired_cursor_shape(&AppMode::Normal),
+            CursorShape::Default
+        );
+    }
+
+    #[test]
+    fn resolves_data_dir_with_cli_env_local_and_global_fallback() {
+        let tmp = std::env::temp_dir().join(format!("copitask_main_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Help & version exit without returning a data dir
+        assert_eq!(
+            resolve_data_dir_with(&["--help".into()], &tmp, None, None, Some("/home/u")),
+            None
+        );
+        assert_eq!(
+            resolve_data_dir_with(&["-V".into()], &tmp, None, None, Some("/home/u")),
+            None
+        );
+
+        // No local .copitask -> XDG_DATA_HOME or HOME/.local/share/copitask
+        assert_eq!(
+            resolve_data_dir_with(&[], &tmp, None, Some("/xdg/data"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/data/copitask"))
+        );
+        assert_eq!(
+            resolve_data_dir_with(&[], &tmp, None, None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/share/copitask"))
+        );
+
+        // Local .copitask present -> prefers local .copitask over global XDG fallback
+        std::fs::create_dir_all(tmp.join(".copitask")).unwrap();
+        assert_eq!(
+            resolve_data_dir_with(&[], &tmp, None, Some("/xdg/data"), Some("/home/u")),
+            Some(tmp.join(".copitask"))
+        );
+
+        // COPITASK_DATA_DIR overrides local .copitask
+        assert_eq!(
+            resolve_data_dir_with(&[], &tmp, Some("/custom/env"), None, Some("/home/u")),
+            Some(PathBuf::from("/custom/env"))
+        );
+
+        // --data-dir overrides COPITASK_DATA_DIR
+        assert_eq!(
+            resolve_data_dir_with(
+                &["--data-dir".into(), "/cli/path".into()],
+                &tmp,
+                Some("/custom/env"),
+                None,
+                Some("/home/u")
+            ),
+            Some(PathBuf::from("/cli/path"))
+        );
+        assert_eq!(
+            resolve_data_dir_with(
+                &["--data-dir=/cli/eq".into()],
+                &tmp,
+                Some("/custom/env"),
+                None,
+                Some("/home/u")
+            ),
+            Some(PathBuf::from("/cli/eq"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -153,7 +153,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
     frame.render_widget(paragraph, area);
 }
 
-fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> {
+pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> {
     let mut lines = Vec::new();
     match kind {
         SectionKind::Todays => {

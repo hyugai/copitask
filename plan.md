@@ -45,6 +45,8 @@
     - Command mode
         - bottom input box
 
+# expected AI integration
+
 # expected techstack
 - TUI
     - Ratatui

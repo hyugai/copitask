@@ -86,12 +86,12 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         let hints = match app.mode {
             AppMode::Normal => "  |  j/k: move  h/l: fold  /: cmd  q: quit",
             AppMode::Details => {
-                "  |  j/k: scroll  Ctrl+d/u: page  gg/G: top/bot  /: cmd  Esc/q: close"
+                "  |  j/k: scroll  Ctrl+d/u: page  gg/G: top/bot  y: yank  /: cmd  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b x dd u  i: insert  :: ex (:w :wq :q!)",
+            } => "  |  h/j/k/l w/b x dd yy/p u  i: insert  :: ex (:w :wq :q!)",
             AppMode::Edit {
                 vim_mode: VimMode::Insert,
             } => "  |  Esc: Vim normal  Ctrl+S: save",

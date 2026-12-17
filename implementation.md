@@ -163,8 +163,16 @@ name: Backend
 - Project overview and notes.
 ```
 
-### Suggested On-Disk Layout & Persistence
-By default, entities are stored under `./.copitask/` (overridable via `--data-dir <PATH>` or `COPITASK_DATA_DIR`). Because this repository is private, `./.copitask/` is **tracked in Git** (not gitignored in `.gitignore`) so tasks and events persist when cloning or syncing across machines:
+### Suggested On-Disk Layout, Persistence & Global CLI
+Install globally in one command via `./install.sh` (which runs `cargo install --path .` to install `copitask` into `~/.cargo/bin/copitask` and symlinks `~/.local/share/copitask` → `./.copitask`; supports `--data-dir <PATH>`, `-V`/`--version`, and `-h`/`--help`).
+
+Data directory resolution order (`resolve_data_dir`):
+1. `--data-dir <PATH>` / `--data-dir=<PATH>`
+2. `COPITASK_DATA_DIR` environment variable
+3. Local `./.copitask/` if it already exists in the current working directory
+4. Global `$XDG_DATA_HOME/copitask` (or `~/.local/share/copitask`, which can be symlinked to this repo's `./.copitask/` so global runs stay Git-tracked).
+
+Because this repository is private, `./.copitask/` is **tracked in Git** (not gitignored in `.gitignore`) so tasks and events persist when cloning or syncing across machines:
 ```text
 .copitask/
 ├── events/
@@ -211,10 +219,10 @@ pub enum AppMode {
 | Mode | Active Widget | Keybindings | Transitions |
 | :--- | :--- | :--- | :--- |
 | **`Normal`** | Left Hierarchy `List` (100% width) | `j` / `k`: move down/up<br>`h` / `l` or `Enter`: collapse/expand node<br>`gg` / `G`: jump to top/bottom<br>`q`: quit | `/` (or `:`) → `Command` |
-| **`Details`** | Right Read-Only Panel (40%/60% split) | `j` / `k`: scroll down/up<br>`Ctrl+d` / `Ctrl+u`: page scroll<br>`gg` / `G`: top/bottom<br>`Esc` / `q`: close right panel | `Esc` / `q` → `Normal` (`PanelMode::Hidden`)<br>`/` (or `:`) → `Command` |
+| **`Details`** | Right Read-Only Panel (40%/60% split) | `j` / `k`: scroll down/up<br>`Ctrl+d` / `Ctrl+u`: page scroll<br>`gg` / `G`: top/bottom<br>`y`: yank document markdown<br>`Esc` / `q`: close right panel | `Esc` / `q` → `Normal` (`PanelMode::Hidden`)<br>`/` (or `:`) → `Command` |
 | **`Command`** | Bottom input box | Type `/command [args]`<br>`Tab`: complete longest match + space<br>`Enter`: complete partial prefix to longest match + space (or run if complete)<br>`Esc`: cancel | `Esc` → previous focus (`Normal` or `Details`)<br>`/details` → `Details`<br>`/edit` → `Edit { vim_mode: VimMode::Normal }`<br>`/del` → `ConfirmDelete` |
-| **`Edit (VimNormal)`** | Right `MarkdownEditor` | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` (delete char), `dd` (delete line), `u` (undo)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O` → `VimInsert`<br>`:` → `VimCommand` |
-| **`Edit (VimInsert)`** | Right `MarkdownEditor` | Type Markdown text, `Enter`, `Tab`, `Backspace`, `Delete`, arrow keys, `Home`/`End`<br>`Ctrl+S`: quick save | `Esc` → `VimNormal` |
+| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` (delete char), `dd` (delete line), `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O` → `VimInsert`<br>`:` → `VimCommand` |
+| **`Edit (VimInsert)`** | Right `MarkdownEditor` (thin vertical bar cursor) | Type Markdown text, `Enter`, `Tab`, `Backspace`, `Delete`, arrow keys, `Home`/`End`<br>`Ctrl+S`: quick save | `Esc` → `VimNormal` |
 | **`Edit (VimCommand)`** | Right editor ex prompt | `:w` save file & refresh tree<br>`:q` exit if clean (warns if dirty)<br>`:q!` discard edits & exit<br>`:wq` save & exit | `Esc` → `VimNormal`<br>`:q` / `:q!` / `:wq` → `Details` (right pane focused in Read-Only) |
 | **`ConfirmDelete`** | Bottom input box | `y` / `Enter`: delete entity & children<br>`n` / `Esc`: cancel | Confirm → `Normal` (`PanelMode::Hidden`)<br>Cancel → previous focus |
 
@@ -226,9 +234,9 @@ Commands are entered in the bottom input box in **Command mode**:
 
 | Operation | Command | Target Rules | Behavior |
 | :--- | :--- | :--- | :--- |
-| **Create** | `/project <name>` | Global | Creates a new project under `projects`, expands `projects`, selects the new project, and keeps focus in `Normal` (`PanelMode::Hidden`). |
-| **Create** | `/event <name>` | Global | Creates a new event under `events` with default template, expands `events`, selects it, and keeps focus in `Normal` (`PanelMode::Hidden`). |
-| **Create** | `/task <name>` | Must have a `Project` or `Task` selected (including tasks viewed via `todays`) | If a `Project` is selected → adds top-level task under it.<br>If a `Task`/`Subtask` is selected → adds nested subtask under it.<br>Otherwise → displays `"Select a project or task first"` in the status bar.<br>Keeps focus in `Normal` (`PanelMode::Hidden`). |
+| **Create** | `/project <names>` | Global | Creates one or more projects under `projects` (comma-separated, e.g. `/project Backend, Web`), expands `projects`, selects the last created project, and keeps focus in `Normal` (`PanelMode::Hidden`). |
+| **Create** | `/event <names>` | Global | Creates one or more events under `events` with default template (comma-separated, e.g. `/event Standup, Sync`), expands `events`, selects the last created event, and keeps focus in `Normal` (`PanelMode::Hidden`). |
+| **Create** | `/task <names>` | Must have a `Project` or `Task` selected (including tasks viewed via `todays`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`).<br>If a `Project` is selected → adds sibling top-level tasks under it.<br>If a `Task`/`Subtask` is selected → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select a project or task first"` in the status bar.<br>Selects the last created task and keeps focus in `Normal` (`PanelMode::Hidden`). |
 | **Read** | `/details` | Any selected entity (or section) | Opens the right-sided panel (`PanelMode::Details`) in **Read-Only** mode (40%/60% split) and moves focus to the right panel (`AppMode::Details`). |
 | **Update** | `/edit` | Any selected entity | Opens/focuses the right-sided panel (`PanelMode::Edit`) and loads the selected entity's `.md` file into the Vim editor in `VimNormal` mode. |
 | **Delete** | `/del` | Any selected entity (not root section headers `todays`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). On confirm, removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
@@ -260,5 +268,5 @@ src/
 1. **Scaffold & Data Layer**: Initialize Cargo project, define `Event`/`Project`/`Task` models, Markdown frontmatter parser/serializer, and disk storage.
 2. **Read-Only TUI Shell**: Implement `AppState`, flattened names-only `Hierarchy` tree, `j`/`k`/`h`/`l` Normal mode navigation, and right-pane `/details` Markdown rendering.
 3. **Command Bar & CRUD**: Implement `/` Command mode, parser, autocomplete popup, `/project`, `/event`, `/task`, `/details`, and `/del` confirmation flow.
-4. **In-Pane Vim Editor (`/edit`)**: Upgrade `MarkdownEditor` in `src/app.rs` and `src/ui/markdown.rs` with `VimNormal` (`h/j/k/l`, `w/b`, `0/$`, `gg/G`, `i/a/I/A/o/O`, `x`, `dd`, `u`), `VimInsert` (`Esc` → `VimNormal`), and `VimCommand` (`:w`, `:q`, `:q!`, `:wq`) + live `todays` refresh.
-5. **Tests & Polish**: Unit tests for command parsing, target resolution (`/task` nesting, `todays` resolution), date/time-relative sorting (`events`, `tasks`, interleaved `todays`), hidden-by-default right panel + `/details` focus/scroll/close flow, Vim motions/operators/`:wq` workflows, and `TestBackend` UI verification.
+4. **In-Pane Vim Editor (`/edit`)**: Upgrade `MarkdownEditor` in `src/app.rs` and `src/ui/markdown.rs` with `VimNormal` (`h/j/k/l`, `w/b`, `0/$`, `gg/G`, `i/a/I/A/o/O`, `x`, `dd`, `yy`/`Y`/`yw`/`y$`/`y0`/`p`/`P`, `u`), `VimInsert` (`Esc` → `VimNormal`), and `VimCommand` (`:w`, `:q`, `:q!`, `:wq`) + live `todays` refresh.
+5. **Tests & Polish**: Unit tests for command parsing (including comma-separated batch creation), target resolution (`/task` nesting, `todays` resolution), date/time-relative sorting (`events`, `tasks`, interleaved `todays`), full-width `Hierarchy` + `/details` focus/scroll/close/yank flow, Vim motions/operators/linewise-vs-inline yank-paste/`:wq` workflows, and `TestBackend` UI verification.
