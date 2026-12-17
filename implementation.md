@@ -163,10 +163,10 @@ name: Backend
 - Project overview and notes.
 ```
 
-### Suggested On-Disk Layout
-Store entities under a data directory (e.g., `~/.local/share/copitask/` or `./.copitask/`):
+### Suggested On-Disk Layout & Persistence
+By default, entities are stored under `./.copitask/` (overridable via `--data-dir <PATH>` or `COPITASK_DATA_DIR`). Because this repository is private, `./.copitask/` is **tracked in Git** (not gitignored in `.gitignore`) so tasks and events persist when cloning or syncing across machines:
 ```text
-data/
+.copitask/
 ├── events/
 │   ├── standup.md
 │   └── design-sync.md
