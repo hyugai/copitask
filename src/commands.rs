@@ -20,7 +20,7 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/task",
         usage: "/task <names>",
-        description: "Create task(s)/subtask(s), comma-separated",
+        description: "Create task(s)/subtask(s) under selected event, project, or task",
     },
     CommandSpec {
         name: "/details",

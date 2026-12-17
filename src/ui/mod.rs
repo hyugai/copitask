@@ -84,14 +84,17 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(msg.as_str(), style));
     } else {
         let hints = match app.mode {
+            AppMode::Normal if app.panel_mode == PanelMode::Details => {
+                "  |  j/k: move  h/l: fold  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
+            }
             AppMode::Normal => "  |  j/k: move  h/l: fold  /: cmd  q: quit",
             AppMode::Details => {
-                "  |  j/k: scroll  Ctrl+d/u: page  gg/G: top/bot  y: yank  /: cmd  Esc/q: close"
+                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b x dd yy/p u  i: insert  :: ex (:w :wq :q!)",
+            } => "  |  h/j/k/l w/b x/X D d* yy/p u  i: insert  :: ex (:w :wq :q!)",
             AppMode::Edit {
                 vim_mode: VimMode::Insert,
             } => "  |  Esc: Vim normal  Ctrl+S: save",
@@ -190,15 +193,22 @@ mod tests {
         let first_line: String = hidden_screen.lines().next().unwrap().chars().collect();
         assert_eq!(first_line.chars().nth(99), Some('┐'));
 
-        // Running /details opens and focuses the right-sided panel in 40/60 split
+        // Running /details opens the right-sided panel in 40/60 split with Left Hierarchy focused
         app.execute_command_line("/details");
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
 
-        assert!(!screen.contains("Hierarchy (Normal)"));
-        assert!(screen.contains("DETAILS"));
+        assert!(screen.contains("Hierarchy (Normal)"));
+        assert!(screen.contains("NORMAL"));
         assert!(screen.contains("Design Sync [READ-ONLY]"));
         assert!(screen.contains("14:00"));
+
+        // Pressing Tab moves focus to the right Details pane
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let details_focused_screen = buffer_text(&terminal);
+        assert!(!details_focused_screen.contains("Hierarchy (Normal)"));
+        assert!(details_focused_screen.contains("DETAILS"));
 
         // Ensure left 40% pane shows names only (no `14:00` or `1.5h` in left columns)
         let left_only: String = screen
@@ -225,11 +235,14 @@ mod tests {
         assert!(vim_cmd_screen.contains("Design Sync [VIM CMD]"));
         assert!(vim_cmd_screen.contains(":w"));
 
-        // Esc -> VimNormal, :q -> Details, q -> Hidden (back to full-width Hierarchy)
+        // Esc -> VimNormal, :q -> Normal (PanelMode::Details), Tab -> Details, q -> Hidden
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.mode, AppMode::Details);
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();

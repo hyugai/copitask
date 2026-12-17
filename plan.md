@@ -11,7 +11,7 @@
             - time from start to end
             - estimated time to complete
             - related docs/notes
-    - projects
+    - projects, events
         - tasks (can be nested to create subtasks)
             - metadata as as markdown file in a right-sided panel
                 - name

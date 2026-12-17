@@ -11,11 +11,18 @@ pub enum SectionKind {
 impl SectionKind {
     pub fn label(self) -> &'static str {
         match self {
-            SectionKind::Todays => "todays",
+            SectionKind::Todays => "today",
             SectionKind::Events => "events",
             SectionKind::Projects => "projects",
         }
     }
+}
+
+/// Parent container that owns top-level tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TaskOwner {
+    Event(String),
+    Project(String),
 }
 
 /// Canonical identifier of a persisted entity on disk.
@@ -23,7 +30,7 @@ impl SectionKind {
 pub enum EntityRef {
     Event { slug: String },
     Project { slug: String },
-    Task { project: String, path: Vec<String> },
+    Task { owner: TaskOwner, path: Vec<String> },
 }
 
 /// Unique identifier for a row in the flattened hierarchy tree.
@@ -58,7 +65,7 @@ pub struct TreeRow {
     pub expanded: bool,
 }
 
-/// Parsed metadata and raw Markdown content for an Event.
+/// Parsed metadata, raw Markdown content, and recursive tasks for an Event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventItem {
     pub slug: String,
@@ -68,6 +75,7 @@ pub struct EventItem {
     pub estimated: String,
     pub file_path: PathBuf,
     pub raw_markdown: String,
+    pub tasks: Vec<TaskItem>,
 }
 
 /// Parsed metadata and recursive subtasks for a Task or Subtask.

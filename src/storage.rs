@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
-use crate::model::{EntityRef, EventItem, ProjectItem, StoreData, TaskItem};
+use crate::model::{EntityRef, EventItem, ProjectItem, StoreData, TaskItem, TaskOwner};
 
 /// File-backed storage under a root directory (e.g. `./.copitask`).
 #[derive(Debug, Clone)]
@@ -55,7 +55,20 @@ impl Storage {
                 && path.extension().and_then(|e| e.to_str()) == Some("md")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
-                events.push(load_event(stem, &path)?);
+                events.push(load_event_file(stem, &path, Vec::new())?);
+            } else if path.is_dir() {
+                let event_md = path.join("_event.md");
+                if event_md.is_file()
+                    && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+                {
+                    let tasks_dir = path.join("tasks");
+                    let tasks = if tasks_dir.is_dir() {
+                        load_tasks_in_dir(&tasks_dir)?
+                    } else {
+                        Vec::new()
+                    };
+                    events.push(load_event_file(slug, &event_md, tasks)?);
+                }
             }
         }
 
@@ -85,6 +98,7 @@ impl Storage {
 
         let slug = unique_slug(&slugify(name), |candidate| {
             self.events_dir().join(format!("{candidate}.md")).exists()
+                || self.events_dir().join(candidate).exists()
         });
         let path = self.events_dir().join(format!("{slug}.md"));
         fs::write(&path, event_template(name))
@@ -113,15 +127,15 @@ impl Storage {
         Ok(EntityRef::Project { slug })
     }
 
-    /// Creates a new Task under a Project or nested Subtask under an existing Task.
-    pub fn create_task(&self, project_slug: &str, parent_path: &[String], name: &str) -> Result<EntityRef> {
+    /// Creates a new Task under an Event or Project, or nested Subtask under an existing Task.
+    pub fn create_task(&self, owner: &TaskOwner, parent_path: &[String], name: &str) -> Result<EntityRef> {
         let name = name.trim();
         if name.is_empty() {
             bail!("task name cannot be empty");
         }
         self.ensure_dirs()?;
 
-        let container_dir = self.resolve_task_container_for_insert(project_slug, parent_path)?;
+        let container_dir = self.resolve_task_container_for_insert(owner, parent_path)?;
         fs::create_dir_all(&container_dir)?;
 
         let slug = unique_slug(&slugify(name), |candidate| {
@@ -135,7 +149,7 @@ impl Storage {
         let mut path = parent_path.to_vec();
         path.push(slug);
         Ok(EntityRef::Task {
-            project: project_slug.to_string(),
+            owner: owner.clone(),
             path,
         })
     }
@@ -154,10 +168,15 @@ impl Storage {
     pub fn delete_entity(&self, entity: &EntityRef) -> Result<()> {
         match entity {
             EntityRef::Event { slug } => {
-                let path = self.events_dir().join(format!("{slug}.md"));
-                if path.exists() {
-                    fs::remove_file(&path)
-                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                let md_file = self.events_dir().join(format!("{slug}.md"));
+                let dir_node = self.events_dir().join(slug);
+                if md_file.is_file() {
+                    fs::remove_file(&md_file)
+                        .with_context(|| format!("failed to remove {}", md_file.display()))?;
+                }
+                if dir_node.is_dir() {
+                    fs::remove_dir_all(&dir_node)
+                        .with_context(|| format!("failed to remove {}", dir_node.display()))?;
                 }
             }
             EntityRef::Project { slug } => {
@@ -167,11 +186,11 @@ impl Storage {
                         .with_context(|| format!("failed to remove {}", dir.display()))?;
                 }
             }
-            EntityRef::Task { project, path } => {
+            EntityRef::Task { owner, path } => {
                 if path.is_empty() {
                     bail!("invalid empty task path");
                 }
-                let parent_container = self.task_list_dir(project, &path[..path.len() - 1]);
+                let parent_container = self.task_list_dir(owner, &path[..path.len() - 1]);
                 let leaf_slug = &path[path.len() - 1];
                 let md_file = parent_container.join(format!("{leaf_slug}.md"));
                 let dir_node = parent_container.join(leaf_slug);
@@ -189,45 +208,60 @@ impl Storage {
     }
 
     /// Returns the `tasks/` or `subtasks/` directory holding children for `parent_path`.
-    fn task_list_dir(&self, project_slug: &str, parent_path: &[String]) -> PathBuf {
-        let mut dir = self.projects_dir().join(project_slug).join("tasks");
+    fn task_list_dir(&self, owner: &TaskOwner, parent_path: &[String]) -> PathBuf {
+        let mut dir = match owner {
+            TaskOwner::Event(slug) => self.events_dir().join(slug),
+            TaskOwner::Project(slug) => self.projects_dir().join(slug),
+        }
+        .join("tasks");
         for slug in parent_path {
             dir = dir.join(slug).join("subtasks");
         }
         dir
     }
 
-    /// Promotes any leaf `<slug>.md` along `parent_path` into `<slug>/_task.md`
-    /// so nested subtasks can be stored in `<slug>/subtasks/`.
+    /// Promotes any leaf `<slug>.md` (an event or parent task) into `<slug>/_event.md`
+    /// or `<slug>/_task.md` so nested tasks/subtasks can be stored under it.
     fn resolve_task_container_for_insert(
         &self,
-        project_slug: &str,
+        owner: &TaskOwner,
         parent_path: &[String],
     ) -> Result<PathBuf> {
-        let project_dir = self.projects_dir().join(project_slug);
-        if !project_dir.is_dir() {
-            bail!("project '{project_slug}' does not exist");
-        }
+        let mut list_dir = match owner {
+            TaskOwner::Event(slug) => {
+                let flat_file = self.events_dir().join(format!("{slug}.md"));
+                let event_dir = self.events_dir().join(slug);
+                let nested_md = event_dir.join("_event.md");
+                let tasks_dir = event_dir.join("tasks");
+                promote_if_flat(
+                    &flat_file,
+                    &nested_md,
+                    &tasks_dir,
+                    &format!("event '{slug}' does not exist"),
+                )?;
+                tasks_dir
+            }
+            TaskOwner::Project(slug) => {
+                let project_dir = self.projects_dir().join(slug);
+                if !project_dir.is_dir() {
+                    bail!("project '{slug}' does not exist");
+                }
+                project_dir.join("tasks")
+            }
+        };
 
-        let mut list_dir = project_dir.join("tasks");
         for slug in parent_path {
             let flat_file = list_dir.join(format!("{slug}.md"));
             let task_dir = list_dir.join(slug);
             let nested_md = task_dir.join("_task.md");
             let subtasks_dir = task_dir.join("subtasks");
 
-            if flat_file.is_file() && !nested_md.exists() {
-                fs::create_dir_all(&subtasks_dir)?;
-                fs::rename(&flat_file, &nested_md).with_context(|| {
-                    format!(
-                        "failed to promote {} to {}",
-                        flat_file.display(),
-                        nested_md.display()
-                    )
-                })?;
-            } else if !nested_md.is_file() {
-                bail!("parent task '{slug}' does not exist");
-            }
+            promote_if_flat(
+                &flat_file,
+                &nested_md,
+                &subtasks_dir,
+                &format!("parent task '{slug}' does not exist"),
+            )?;
 
             list_dir = subtasks_dir;
         }
@@ -235,7 +269,28 @@ impl Storage {
     }
 }
 
-fn load_event(slug: &str, path: &Path) -> Result<EventItem> {
+fn promote_if_flat(
+    flat_file: &Path,
+    nested_md: &Path,
+    child_dir: &Path,
+    missing_err: &str,
+) -> Result<()> {
+    if flat_file.is_file() && !nested_md.exists() {
+        fs::create_dir_all(child_dir)?;
+        fs::rename(flat_file, nested_md).with_context(|| {
+            format!(
+                "failed to promote {} to {}",
+                flat_file.display(),
+                nested_md.display()
+            )
+        })?;
+    } else if !nested_md.is_file() {
+        bail!("{missing_err}");
+    }
+    Ok(())
+}
+
+fn load_event_file(slug: &str, path: &Path, tasks: Vec<TaskItem>) -> Result<EventItem> {
     let raw_markdown =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let (fields, _) = parse_frontmatter(&raw_markdown);
@@ -248,6 +303,7 @@ fn load_event(slug: &str, path: &Path) -> Result<EventItem> {
         estimated: field_or(&fields, "estimated", ""),
         file_path: path.to_path_buf(),
         raw_markdown,
+        tasks,
     })
 }
 
@@ -460,6 +516,9 @@ pub fn sort_store_data(data: &mut StoreData, today: NaiveDate) {
             today,
         )
     });
+    for event in &mut data.events {
+        sort_tasks_recursive(&mut event.tasks, today);
+    }
     data.projects.sort_by_key(|a| a.name.to_lowercase());
     for project in &mut data.projects {
         sort_tasks_recursive(&mut project.tasks, today);
@@ -604,15 +663,16 @@ mod tests {
             panic!("expected project");
         };
 
+        let owner = TaskOwner::Project(proj_slug.clone());
         let task = storage
-            .create_task(&proj_slug, &[], "Design API Schema")
+            .create_task(&owner, &[], "Design API Schema")
             .unwrap();
         let EntityRef::Task { path: task_path, .. } = &task else {
             panic!("expected task");
         };
 
         let sub = storage
-            .create_task(&proj_slug, task_path, "Write OpenAPI Spec")
+            .create_task(&owner, task_path, "Write OpenAPI Spec")
             .unwrap();
 
         let data = storage.load_all().unwrap();
@@ -645,6 +705,7 @@ mod tests {
             estimated: "16h".into(),
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
+            tasks: Vec::new(),
         };
         assert!(event_is_today(&event, today));
 
@@ -690,11 +751,12 @@ mod tests {
             panic!("expected project");
         };
 
+        let owner = TaskOwner::Project(proj_slug);
         let make_task = |parent: &[String], name: &str, due: &str| {
-            let EntityRef::Task { path, .. } = storage.create_task(&proj_slug, parent, name).unwrap() else {
+            let EntityRef::Task { path, .. } = storage.create_task(&owner, parent, name).unwrap() else {
                 panic!("expected task");
             };
-            let list_dir = storage.task_list_dir(&proj_slug, parent);
+            let list_dir = storage.task_list_dir(&owner, parent);
             let leaf = path.last().unwrap();
             let file_path = if list_dir.join(leaf).join("_task.md").is_file() {
                 list_dir.join(leaf).join("_task.md")
@@ -799,5 +861,55 @@ mod tests {
             )
         );
         assert_eq!(parse_datetime_prefix("äöü"), None);
+    }
+
+    #[test]
+    fn create_tasks_and_subtasks_under_event_promotes_and_deletes() {
+        let tmp = TempDir::new("event_tasks");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let EntityRef::Event { slug: ev_slug } = storage.create_event("Summit").unwrap() else {
+            panic!("expected event");
+        };
+        assert!(tmp.path.join("events").join("summit.md").is_file());
+
+        let owner = TaskOwner::Event(ev_slug.clone());
+        let task = storage.create_task(&owner, &[], "Book Venue").unwrap();
+        let EntityRef::Task { path: task_path, .. } = &task else {
+            panic!("expected task");
+        };
+
+        // Flat event promoted to directory layout
+        assert!(!tmp.path.join("events").join("summit.md").exists());
+        assert!(
+            tmp.path
+                .join("events")
+                .join("summit")
+                .join("_event.md")
+                .is_file()
+        );
+
+        let sub = storage
+            .create_task(&owner, task_path, "Confirm AV")
+            .unwrap();
+
+        let data = storage.load_all_with_date(today).unwrap();
+        assert_eq!(data.events.len(), 1);
+        assert_eq!(data.events[0].tasks.len(), 1);
+        assert_eq!(data.events[0].tasks[0].name, "Book Venue");
+        assert_eq!(data.events[0].tasks[0].subtasks.len(), 1);
+        assert_eq!(data.events[0].tasks[0].subtasks[0].name, "Confirm AV");
+
+        storage.delete_entity(&sub).unwrap();
+        let after_sub_del = storage.load_all_with_date(today).unwrap();
+        assert!(after_sub_del.events[0].tasks[0].subtasks.is_empty());
+
+        storage
+            .delete_entity(&EntityRef::Event { slug: ev_slug })
+            .unwrap();
+        let after_ev_del = storage.load_all_with_date(today).unwrap();
+        assert!(after_ev_del.events.is_empty());
+        assert!(!tmp.path.join("events").join("summit").exists());
     }
 }

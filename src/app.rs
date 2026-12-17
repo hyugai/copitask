@@ -9,7 +9,8 @@ use crate::commands::{
     ParsedCommand, autocomplete_candidate, matching_commands, parse_command,
 };
 use crate::model::{
-    EntityRef, EventItem, ProjectItem, SectionKind, StoreData, TaskItem, TreeNodeId, TreeRow,
+    EntityRef, EventItem, ProjectItem, SectionKind, StoreData, TaskItem, TaskOwner, TreeNodeId,
+    TreeRow,
 };
 use crate::storage::{
     Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today,
@@ -59,6 +60,24 @@ pub struct YankRegister {
     pub linewise: bool,
 }
 
+/// Multi-key pending operator state for `VimNormal` motions and operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingOp {
+    Goto,
+    Delete,
+    DeleteG,
+    Yank,
+}
+
+/// Inline motions shared between yank (`y*`) and delete (`d*`) operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineMotion {
+    WordForward,
+    WordBackward,
+    ToEnd,
+    ToStart,
+}
+
 /// Lightweight multi-line Vim modal buffer for `/edit` inside the right pane.
 #[derive(Debug, Clone, Default)]
 pub struct MarkdownEditor {
@@ -69,7 +88,7 @@ pub struct MarkdownEditor {
     pub dirty: bool,
     pub entity: Option<EntityRef>,
     pub file_path: Option<PathBuf>,
-    pub pending_op: Option<char>,
+    pub pending_op: Option<PendingOp>,
     pub ex_input: String,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
 }
@@ -231,24 +250,69 @@ impl MarkdownEditor {
         removed
     }
 
-    pub fn delete_line(&mut self) -> YankRegister {
+    pub fn delete_char_before_normal(&mut self) -> Option<YankRegister> {
+        if self.cursor_col == 0 {
+            return None;
+        }
         self.push_undo();
-        let removed_text = if self.lines.len() <= 1 {
-            let prev = std::mem::take(&mut self.lines[0]);
+        let mut removed = None;
+        if let Some(line) = self.lines.get_mut(self.cursor_row) {
+            let remove_at = Self::byte_index(line, self.cursor_col - 1);
+            let ch = line.remove(remove_at);
+            self.cursor_col -= 1;
+            removed = Some(YankRegister {
+                text: ch.to_string(),
+                linewise: false,
+            });
+            self.dirty = true;
+        }
+        self.clamp_normal_col();
+        removed
+    }
+
+    pub fn delete_line_range(&mut self, start_row: usize, end_row: usize) -> YankRegister {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+            return YankRegister {
+                text: String::new(),
+                linewise: true,
+            };
+        }
+        self.push_undo();
+        let last_idx = self.lines.len() - 1;
+        let start = start_row.min(last_idx);
+        let end = end_row.min(last_idx).max(start);
+
+        let removed_lines: Vec<String> = self.lines.drain(start..=end).collect();
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+            self.cursor_row = 0;
             self.cursor_col = 0;
-            prev
         } else {
-            let prev = self.lines.remove(self.cursor_row);
-            if self.cursor_row >= self.lines.len() {
-                self.cursor_row = self.lines.len() - 1;
-            }
+            self.cursor_row = start.min(self.lines.len() - 1);
+            self.cursor_col = self.first_non_whitespace_col();
             self.clamp_normal_col();
-            prev
-        };
+        }
         self.dirty = true;
         YankRegister {
-            text: removed_text,
+            text: removed_lines.join("\n"),
             linewise: true,
+        }
+    }
+
+    pub fn delete_lines_down(&mut self) -> Option<YankRegister> {
+        if self.cursor_row + 1 < self.lines.len() {
+            Some(self.delete_line_range(self.cursor_row, self.cursor_row + 1))
+        } else {
+            None
+        }
+    }
+
+    pub fn delete_lines_up(&mut self) -> Option<YankRegister> {
+        if self.cursor_row > 0 {
+            Some(self.delete_line_range(self.cursor_row - 1, self.cursor_row))
+        } else {
+            None
         }
     }
 
@@ -263,61 +327,88 @@ impl MarkdownEditor {
         }
     }
 
-    pub fn yank_word(&self) -> YankRegister {
+    fn inline_char_range(&self, motion: InlineMotion) -> (usize, usize) {
         let chars: Vec<char> = self
             .lines
             .get(self.cursor_row)
             .map(|l| l.chars().collect())
             .unwrap_or_default();
-        let col = self.cursor_col;
-        let mut end = col;
-        if end < chars.len() {
-            let start_word = is_word_char(chars[end]);
-            while end < chars.len()
-                && is_word_char(chars[end]) == start_word
-                && !chars[end].is_whitespace()
-            {
-                end += 1;
+        let len = chars.len();
+        let col = self.cursor_col.min(len);
+
+        match motion {
+            InlineMotion::WordForward => {
+                let mut end = col;
+                if end < len {
+                    let start_word = is_word_char(chars[end]);
+                    while end < len
+                        && is_word_char(chars[end]) == start_word
+                        && !chars[end].is_whitespace()
+                    {
+                        end += 1;
+                    }
+                    while end < len && chars[end].is_whitespace() {
+                        end += 1;
+                    }
+                }
+                (col, end)
             }
-            while end < chars.len() && chars[end].is_whitespace() {
-                end += 1;
+            InlineMotion::WordBackward => {
+                if col == 0 {
+                    return (0, 0);
+                }
+                let mut start = col - 1;
+                while start > 0 && chars[start].is_whitespace() {
+                    start -= 1;
+                }
+                if !chars[start].is_whitespace() {
+                    let kind = is_word_char(chars[start]);
+                    while start > 0
+                        && !chars[start - 1].is_whitespace()
+                        && is_word_char(chars[start - 1]) == kind
+                    {
+                        start -= 1;
+                    }
+                }
+                (start, col)
             }
-        }
-        let text: String = if col < chars.len() {
-            chars[col..end].iter().collect()
-        } else {
-            String::new()
-        };
-        YankRegister {
-            text,
-            linewise: false,
+            InlineMotion::ToEnd => (col, len),
+            InlineMotion::ToStart => (0, col),
         }
     }
 
-    pub fn yank_to_end(&self) -> YankRegister {
+    pub fn yank_motion(&self, motion: InlineMotion) -> YankRegister {
         let line = self
             .lines
             .get(self.cursor_row)
             .map(String::as_str)
             .unwrap_or("");
-        let idx = Self::byte_index(line, self.cursor_col);
+        let (start_col, end_col) = self.inline_char_range(motion);
+        let start_byte = Self::byte_index(line, start_col);
+        let end_byte = Self::byte_index(line, end_col);
         YankRegister {
-            text: line[idx..].to_string(),
+            text: line[start_byte..end_byte].to_string(),
             linewise: false,
         }
     }
 
-    pub fn yank_to_start(&self) -> YankRegister {
-        let line = self
-            .lines
-            .get(self.cursor_row)
-            .map(String::as_str)
-            .unwrap_or("");
-        let idx = Self::byte_index(line, self.cursor_col);
-        YankRegister {
-            text: line[..idx].to_string(),
-            linewise: false,
+    pub fn delete_motion(&mut self, motion: InlineMotion) -> Option<YankRegister> {
+        let (start_col, end_col) = self.inline_char_range(motion);
+        if start_col >= end_col {
+            return None;
         }
+        self.push_undo();
+        let line = self.lines.get_mut(self.cursor_row)?;
+        let start_byte = Self::byte_index(line, start_col);
+        let end_byte = Self::byte_index(line, end_col);
+        let deleted: String = line.drain(start_byte..end_byte).collect();
+        self.cursor_col = start_col;
+        self.clamp_normal_col();
+        self.dirty = true;
+        Some(YankRegister {
+            text: deleted,
+            linewise: false,
+        })
     }
 
     /// Pastes `reg` linewise (below/above current line) or inline (after/before cursor).
@@ -532,6 +623,7 @@ pub struct AppState {
     pub data: StoreData,
     pub today: NaiveDate,
     pub mode: AppMode,
+    pub return_mode: AppMode,
     pub panel_mode: PanelMode,
     pub expanded: HashSet<TreeNodeId>,
     pub rows: Vec<TreeRow>,
@@ -563,6 +655,7 @@ impl AppState {
             data,
             today,
             mode: AppMode::Normal,
+            return_mode: AppMode::Normal,
             panel_mode: PanelMode::Hidden,
             expanded,
             rows: Vec::new(),
@@ -636,15 +729,23 @@ impl AppState {
         });
         if events_expanded {
             for event in &self.data.events {
+                let event_id = TreeNodeId::Entity(EntityRef::Event {
+                    slug: event.slug.clone(),
+                });
+                let event_expanded = self.expanded.contains(&event_id);
                 rows.push(TreeRow {
-                    id: TreeNodeId::Entity(EntityRef::Event {
-                        slug: event.slug.clone(),
-                    }),
+                    id: event_id,
                     name: event.name.clone(),
                     depth: 1,
-                    has_children: false,
-                    expanded: false,
+                    has_children: !event.tasks.is_empty(),
+                    expanded: event_expanded,
                 });
+                if event_expanded {
+                    let owner = TaskOwner::Event(event.slug.clone());
+                    for task in &event.tasks {
+                        self.push_task_rows(&owner, Vec::new(), task, 2, &mut rows);
+                    }
+                }
             }
         }
 
@@ -672,8 +773,9 @@ impl AppState {
                     expanded: project_expanded,
                 });
                 if project_expanded {
+                    let owner = TaskOwner::Project(project.slug.clone());
                     for task in &project.tasks {
-                        self.push_task_rows(&project.slug, Vec::new(), task, 2, &mut rows);
+                        self.push_task_rows(&owner, Vec::new(), task, 2, &mut rows);
                     }
                 }
             }
@@ -706,7 +808,7 @@ impl AppState {
 
     fn push_task_rows(
         &self,
-        project_slug: &str,
+        owner: &TaskOwner,
         mut parent_path: Vec<String>,
         task: &TaskItem,
         depth: usize,
@@ -714,7 +816,7 @@ impl AppState {
     ) {
         parent_path.push(task.slug.clone());
         let id = TreeNodeId::Entity(EntityRef::Task {
-            project: project_slug.to_string(),
+            owner: owner.clone(),
             path: parent_path.clone(),
         });
         let expanded = self.expanded.contains(&id);
@@ -727,7 +829,7 @@ impl AppState {
         });
         if expanded {
             for sub in &task.subtasks {
-                self.push_task_rows(project_slug, parent_path.clone(), sub, depth + 1, out);
+                self.push_task_rows(owner, parent_path.clone(), sub, depth + 1, out);
             }
         }
     }
@@ -744,10 +846,15 @@ impl AppState {
                     event.name.clone(),
                 ));
             }
+            let owner = TaskOwner::Event(event.slug.clone());
+            for task in &event.tasks {
+                collect_todays_tasks(&owner, Vec::new(), task, self.today, &mut items);
+            }
         }
         for project in &self.data.projects {
+            let owner = TaskOwner::Project(project.slug.clone());
             for task in &project.tasks {
-                collect_todays_tasks(&project.slug, Vec::new(), task, self.today, &mut items);
+                collect_todays_tasks(&owner, Vec::new(), task, self.today, &mut items);
             }
         }
         items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
@@ -771,9 +878,11 @@ impl AppState {
         self.data.projects.iter().find(|p| p.slug == slug)
     }
 
-    pub fn find_task(&self, project_slug: &str, path: &[String]) -> Option<&TaskItem> {
-        let project = self.find_project(project_slug)?;
-        let mut current_list = &project.tasks;
+    pub fn find_task(&self, owner: &TaskOwner, path: &[String]) -> Option<&TaskItem> {
+        let mut current_list = match owner {
+            TaskOwner::Event(slug) => &self.find_event(slug)?.tasks,
+            TaskOwner::Project(slug) => &self.find_project(slug)?.tasks,
+        };
         let mut found: Option<&TaskItem> = None;
         for slug in path {
             let item = current_list.iter().find(|t| t.slug == *slug)?;
@@ -792,8 +901,8 @@ impl AppState {
             EntityRef::Project { slug } => self
                 .find_project(slug)
                 .map(|p| (p.name.as_str(), &p.file_path, p.raw_markdown.as_str())),
-            EntityRef::Task { project, path } => self
-                .find_task(project, path)
+            EntityRef::Task { owner, path } => self
+                .find_task(owner, path)
                 .map(|t| (t.name.as_str(), &t.file_path, t.raw_markdown.as_str())),
         }
     }
@@ -806,7 +915,7 @@ impl AppState {
         match &row.id {
             TreeNodeId::Section(sec) => sec.label().to_string(),
             TreeNodeId::InTodays(entity) => {
-                format!("todays > {}", self.entity_breadcrumb(entity))
+                format!("today > {}", self.entity_breadcrumb(entity))
             }
             TreeNodeId::Entity(entity) => self.entity_breadcrumb(entity),
         }
@@ -825,11 +934,23 @@ impl AppState {
                     .unwrap_or(slug);
                 format!("projects > {name}")
             }
-            EntityRef::Task { project, path } => {
-                let mut parts = vec!["projects".to_string()];
-                if let Some(proj) = self.find_project(project) {
-                    parts.push(proj.name.clone());
-                    let mut list = &proj.tasks;
+            EntityRef::Task { owner, path } => {
+                let (section, owner_slug, owner_info) = match owner {
+                    TaskOwner::Event(slug) => (
+                        "events",
+                        slug.as_str(),
+                        self.find_event(slug).map(|e| (e.name.as_str(), &e.tasks)),
+                    ),
+                    TaskOwner::Project(slug) => (
+                        "projects",
+                        slug.as_str(),
+                        self.find_project(slug).map(|p| (p.name.as_str(), &p.tasks)),
+                    ),
+                };
+                let mut parts = vec![section.to_string()];
+                if let Some((owner_name, tasks)) = owner_info {
+                    parts.push(owner_name.to_string());
+                    let mut list = tasks;
                     for slug in path {
                         if let Some(task) = list.iter().find(|t| t.slug == *slug) {
                             parts.push(task.name.clone());
@@ -840,7 +961,7 @@ impl AppState {
                         }
                     }
                 } else {
-                    parts.push(project.clone());
+                    parts.push(owner_slug.to_string());
                     parts.extend(path.iter().cloned());
                 }
                 parts.join(" > ")
@@ -849,7 +970,7 @@ impl AppState {
     }
 
     fn focus_mode(&self) -> AppMode {
-        if self.panel_mode == PanelMode::Details {
+        if self.panel_mode == PanelMode::Details && self.return_mode == AppMode::Details {
             AppMode::Details
         } else {
             AppMode::Normal
@@ -907,6 +1028,27 @@ impl AppState {
                     self.details_scroll = 0;
                 }
             }
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _)
+                if self.panel_mode == PanelMode::Details =>
+            {
+                self.details_scroll = self.details_scroll.saturating_add(5);
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) | (KeyCode::PageUp, _)
+                if self.panel_mode == PanelMode::Details =>
+            {
+                self.details_scroll = self.details_scroll.saturating_sub(5);
+            }
+            (KeyCode::Tab, _) if self.panel_mode == PanelMode::Details => {
+                self.mode = AppMode::Details;
+                self.pending_g = false;
+                self.clear_status();
+            }
+            (KeyCode::Esc, _) if self.panel_mode == PanelMode::Details => {
+                self.panel_mode = PanelMode::Hidden;
+                self.details_scroll = 0;
+                self.pending_g = false;
+                self.clear_status();
+            }
             (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
                 self.enter_command_mode("/");
             }
@@ -951,6 +1093,11 @@ impl AppState {
             }
             (KeyCode::Char('y'), KeyModifiers::NONE) => {
                 self.yank_selected_details();
+            }
+            (KeyCode::Tab, _) | (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                self.mode = AppMode::Normal;
+                self.pending_g = false;
+                self.clear_status();
             }
             (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
                 self.enter_command_mode("/");
@@ -1022,6 +1169,10 @@ impl AppState {
     }
 
     fn enter_command_mode(&mut self, initial: &str) {
+        self.return_mode = match self.mode {
+            AppMode::Details => AppMode::Details,
+            _ => AppMode::Normal,
+        };
         self.mode = AppMode::Command;
         self.command_input = initial.to_string();
         self.command_cursor = self.command_input.chars().count();
@@ -1162,14 +1313,17 @@ impl AppState {
             ParsedCommand::Task(names) => {
                 let target = self.selected_entity().cloned();
                 match target {
-                    Some(EntityRef::Project { slug }) => {
-                        self.create_tasks_under(&slug, &[], &names);
+                    Some(EntityRef::Event { slug }) => {
+                        self.create_tasks_under(&TaskOwner::Event(slug), &[], &names);
                     }
-                    Some(EntityRef::Task { project, path }) => {
-                        self.create_tasks_under(&project, &path, &names);
+                    Some(EntityRef::Project { slug }) => {
+                        self.create_tasks_under(&TaskOwner::Project(slug), &[], &names);
+                    }
+                    Some(EntityRef::Task { owner, path }) => {
+                        self.create_tasks_under(&owner, &path, &names);
                     }
                     _ => {
-                        self.set_status("Select a project or task first", true);
+                        self.set_status("Select an event, project, or task first", true);
                     }
                 }
             }
@@ -1179,10 +1333,10 @@ impl AppState {
                     return;
                 }
                 self.panel_mode = PanelMode::Details;
-                self.mode = AppMode::Details;
+                self.mode = AppMode::Normal;
                 self.details_scroll = 0;
                 self.pending_g = false;
-                self.set_status("Read-only details (Esc/q to close)", false);
+                self.set_status("Read-only details (Tab: right pane, Esc: close)", false);
             }
             ParsedCommand::Edit => {
                 let Some(entity) = self.selected_entity().cloned() else {
@@ -1220,19 +1374,29 @@ impl AppState {
         }
     }
 
-    fn create_tasks_under(&mut self, project_slug: &str, parent_path: &[String], names: &[String]) {
+    fn create_tasks_under(&mut self, owner: &TaskOwner, parent_path: &[String], names: &[String]) {
         self.create_batch(
             names,
             "task",
-            |storage, name| storage.create_task(project_slug, parent_path, name),
+            |storage, name| storage.create_task(owner, parent_path, name),
             |expanded, _| {
-                expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                    slug: project_slug.to_string(),
-                }));
+                match owner {
+                    TaskOwner::Event(slug) => {
+                        expanded.insert(TreeNodeId::Section(SectionKind::Events));
+                        expanded.insert(TreeNodeId::Entity(EntityRef::Event {
+                            slug: slug.clone(),
+                        }));
+                    }
+                    TaskOwner::Project(slug) => {
+                        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+                        expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+                            slug: slug.clone(),
+                        }));
+                    }
+                }
                 for len in 1..=parent_path.len() {
                     expanded.insert(TreeNodeId::Entity(EntityRef::Task {
-                        project: project_slug.to_string(),
+                        owner: owner.clone(),
                         path: parent_path[..len].to_vec(),
                     }));
                 }
@@ -1294,33 +1458,98 @@ impl AppState {
 
         if let Some(pending) = self.editor.pending_op.take() {
             match (pending, code) {
-                ('g', KeyCode::Char('g')) => {
+                (PendingOp::Goto, KeyCode::Char('g')) => {
                     self.editor.cursor_row = 0;
                     self.editor.clamp_normal_col();
                     return;
                 }
-                ('d', KeyCode::Char('d')) => {
-                    self.yank_register = self.editor.delete_line();
+                (PendingOp::Delete, KeyCode::Char('d')) => {
+                    let row = self.editor.cursor_row;
+                    self.yank_register = self.editor.delete_line_range(row, row);
                     self.clear_status();
                     return;
                 }
-                ('y', KeyCode::Char('y')) => {
+                (PendingOp::Delete, KeyCode::Char('j')) => {
+                    if let Some(reg) = self.editor.delete_lines_down() {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('k')) => {
+                    if let Some(reg) = self.editor.delete_lines_up() {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('G')) => {
+                    let row = self.editor.cursor_row;
+                    let last = self.editor.lines.len().saturating_sub(1);
+                    self.yank_register = self.editor.delete_line_range(row, last);
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('g')) => {
+                    self.editor.pending_op = Some(PendingOp::DeleteG);
+                    return;
+                }
+                (PendingOp::DeleteG, KeyCode::Char('g')) => {
+                    let row = self.editor.cursor_row;
+                    self.yank_register = self.editor.delete_line_range(0, row);
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('w')) => {
+                    if let Some(reg) = self.editor.delete_motion(InlineMotion::WordForward) {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('b')) => {
+                    if let Some(reg) = self.editor.delete_motion(InlineMotion::WordBackward) {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('$')) => {
+                    if let Some(reg) = self.editor.delete_motion(InlineMotion::ToEnd) {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Delete, KeyCode::Char('0')) => {
+                    if let Some(reg) = self.editor.delete_motion(InlineMotion::ToStart) {
+                        self.yank_register = reg;
+                    }
+                    self.clear_status();
+                    return;
+                }
+                (PendingOp::Yank, KeyCode::Char('y')) => {
                     self.yank_register = self.editor.yank_line();
                     self.set_status("Yanked 1 line", false);
                     return;
                 }
-                ('y', KeyCode::Char('w')) => {
-                    self.yank_register = self.editor.yank_word();
+                (PendingOp::Yank, KeyCode::Char('w')) => {
+                    self.yank_register = self.editor.yank_motion(InlineMotion::WordForward);
                     self.set_status("Yanked word", false);
                     return;
                 }
-                ('y', KeyCode::Char('$')) => {
-                    self.yank_register = self.editor.yank_to_end();
+                (PendingOp::Yank, KeyCode::Char('b')) => {
+                    self.yank_register = self.editor.yank_motion(InlineMotion::WordBackward);
+                    self.set_status("Yanked word backward", false);
+                    return;
+                }
+                (PendingOp::Yank, KeyCode::Char('$')) => {
+                    self.yank_register = self.editor.yank_motion(InlineMotion::ToEnd);
                     self.set_status("Yanked to end of line", false);
                     return;
                 }
-                ('y', KeyCode::Char('0')) => {
-                    self.yank_register = self.editor.yank_to_start();
+                (PendingOp::Yank, KeyCode::Char('0')) => {
+                    self.yank_register = self.editor.yank_motion(InlineMotion::ToStart);
                     self.set_status("Yanked to start of line", false);
                     return;
                 }
@@ -1357,7 +1586,7 @@ impl AppState {
                 self.editor.end_normal();
             }
             (KeyCode::Char('g'), KeyModifiers::NONE) => {
-                self.editor.pending_op = Some('g');
+                self.editor.pending_op = Some(PendingOp::Goto);
             }
             (KeyCode::Char('G'), _) => {
                 self.editor.cursor_row = self.editor.lines.len().saturating_sub(1);
@@ -1369,11 +1598,23 @@ impl AppState {
                 }
                 self.clear_status();
             }
+            (KeyCode::Char('X'), _) => {
+                if let Some(reg) = self.editor.delete_char_before_normal() {
+                    self.yank_register = reg;
+                }
+                self.clear_status();
+            }
+            (KeyCode::Char('D'), _) => {
+                if let Some(reg) = self.editor.delete_motion(InlineMotion::ToEnd) {
+                    self.yank_register = reg;
+                }
+                self.clear_status();
+            }
             (KeyCode::Char('d'), KeyModifiers::NONE) => {
-                self.editor.pending_op = Some('d');
+                self.editor.pending_op = Some(PendingOp::Delete);
             }
             (KeyCode::Char('y'), KeyModifiers::NONE) => {
-                self.editor.pending_op = Some('y');
+                self.editor.pending_op = Some(PendingOp::Yank);
             }
             (KeyCode::Char('Y'), _) => {
                 self.yank_register = self.editor.yank_line();
@@ -1566,7 +1807,7 @@ impl AppState {
 
     fn exit_edit_to_details(&mut self, status: &str) {
         self.panel_mode = PanelMode::Details;
-        self.mode = AppMode::Details;
+        self.mode = AppMode::Normal;
         self.details_scroll = 0;
         self.pending_g = false;
         self.editor.pending_op = None;
@@ -1624,7 +1865,7 @@ impl AppState {
 }
 
 fn collect_todays_tasks(
-    project_slug: &str,
+    owner: &TaskOwner,
     mut parent_path: Vec<String>,
     task: &TaskItem,
     today: NaiveDate,
@@ -1635,14 +1876,14 @@ fn collect_todays_tasks(
         out.push((
             parse_datetime_prefix(&task.due),
             EntityRef::Task {
-                project: project_slug.to_string(),
+                owner: owner.clone(),
                 path: parent_path.clone(),
             },
             task.name.clone(),
         ));
     }
     for sub in &task.subtasks {
-        collect_todays_tasks(project_slug, parent_path.clone(), sub, today, out);
+        collect_todays_tasks(owner, parent_path.clone(), sub, today, out);
     }
 }
 
@@ -1698,7 +1939,7 @@ mod tests {
         // Initially 3 root sections: todays, events, projects (right panel hidden)
         assert_eq!(app.rows.len(), 3);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
-        assert_eq!(app.selected_row().unwrap().name, "todays");
+        assert_eq!(app.selected_row().unwrap().name, "today");
 
         // Move down with j into events, try /task (should error)
         app.handle_key(key(KeyCode::Char('j')));
@@ -1768,16 +2009,16 @@ mod tests {
         type_str(&mut app, "wq");
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.editor.dirty);
-        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Details);
 
-        // Close right details panel with Esc, then jump to top with gg and move to todays child
+        // Close right details panel with Esc, then jump to top with gg and move to today child
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(app.selected_row().unwrap().name, "todays");
+        assert_eq!(app.selected_row().unwrap().name, "today");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
 
@@ -1847,32 +2088,57 @@ mod tests {
         app.handle_key(key(KeyCode::Char(':')));
         type_str(&mut app, "q!");
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Details);
         // Reloaded event should not contain discarded line
         assert!(!app.data.events[0].raw_markdown.contains("- temp line"));
-        // Pressing q in Details closes right panel without quitting app
-        app.handle_key(key(KeyCode::Char('q')));
+        // Pressing Esc in Normal closes open right panel without quitting app
+        app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         assert!(!app.should_quit);
     }
 
     #[test]
-    fn details_opens_focuses_scrolls_and_closes_right_panel() {
+    fn details_allows_left_browsing_and_tab_focus_switching() {
         let tmp = TempDir::new("details_focus");
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
 
-        app.execute_command_line("/event Design Sync");
+        app.execute_command_line("/event Alpha Event, Beta Event");
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.selected_row().unwrap().name, "Beta Event");
 
-        // /details opens the right panel and focuses it
+        // /details opens the right panel while keeping Left Hierarchy focused
         app.execute_command_line("/details");
         assert_eq!(app.panel_mode, PanelMode::Details);
-        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.details_scroll, 0);
+
+        // Ctrl+d/u scroll right panel directly while browsing in Normal
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.details_scroll, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.details_scroll, 0);
+
+        // Moving with k/j in Normal updates selection and resets scroll while keeping Details open
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.details_scroll, 5);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected_row().unwrap().name, "Alpha Event");
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        assert_eq!(app.details_scroll, 0);
+
+        // Command mode Esc from Normal (with Details open) stays in Normal
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Normal);
+
+        // Tab switches focus to the right Details panel
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.mode, AppMode::Details);
 
         // Scrolling inside focused Details mode
         app.handle_key(key(KeyCode::Char('j')));
@@ -1896,13 +2162,20 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Details);
 
-        // Deleting from Details closes the panel back to Normal
+        // `h` / `Tab` returns focus to Left Hierarchy without closing Details
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+
+        // Switch back with Tab and delete from Details -> closes panel back to Normal
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.mode, AppMode::Details);
         app.execute_command_line("/del");
         assert!(matches!(app.mode, AppMode::ConfirmDelete { .. }));
         app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
-        assert!(app.data.events.is_empty());
+        assert_eq!(app.data.events.len(), 1);
     }
 
     #[test]
@@ -1919,9 +2192,9 @@ mod tests {
         assert_eq!(app.command_input, "/details ");
         assert_eq!(app.command_cursor, "/details ".len());
 
-        // Pressing Enter again confirms and runs /details
+        // Pressing Enter again confirms and runs /details (left Hierarchy stays focused)
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Details);
 
         // Esc closes Details; typing /pr + Enter -> "/project ", type "Web" + Enter -> creates project
@@ -2005,10 +2278,11 @@ mod tests {
         let EntityRef::Project { slug: proj_slug } = storage.create_project("Backend").unwrap() else {
             panic!("expected project");
         };
-        let EntityRef::Task { path: t1, .. } = storage.create_task(&proj_slug, &[], "Midday Task").unwrap() else {
+        let owner = TaskOwner::Project(proj_slug.clone());
+        let EntityRef::Task { path: t1, .. } = storage.create_task(&owner, &[], "Midday Task").unwrap() else {
             panic!("expected task");
         };
-        let EntityRef::Task { path: t2, .. } = storage.create_task(&proj_slug, &[], "All Day Task").unwrap() else {
+        let EntityRef::Task { path: t2, .. } = storage.create_task(&owner, &[], "All Day Task").unwrap() else {
             panic!("expected task");
         };
 
@@ -2119,10 +2393,13 @@ mod tests {
         app.handle_key(key(KeyCode::Char('P')));
         assert_eq!(app.editor.lines[1], "name: Design SyncDesign ");
 
-        // Discard edits, switch to Details on Design Sync, yank with `y`, and paste into Standup
+        // Discard edits, return to Details on Design Sync, focus right pane with Tab, yank with `y`
         app.handle_key(key(KeyCode::Char(':')));
         type_str(&mut app, "q!");
         app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.mode, AppMode::Details);
 
         app.handle_key(key(KeyCode::Char('y')));
@@ -2157,5 +2434,153 @@ mod tests {
         };
         assert!(editor.paste(&reg, true));
         assert_eq!(editor.lines, vec!["hello A", "B", "Cworld"]);
+    }
+
+    #[test]
+    fn tasks_under_events_render_in_tree_and_todays_and_support_batch_create() {
+        let tmp = TempDir::new("event_tasks_app");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Design Sync");
+        assert_eq!(app.selected_row().unwrap().name, "Design Sync");
+
+        // Create multiple tasks under selected Event
+        app.execute_command_line("/task Prepare Slides, Share Agenda");
+        assert_eq!(app.data.events[0].tasks.len(), 2);
+        assert_eq!(app.selected_row().unwrap().name, "Share Agenda");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "events > Design Sync > Share Agenda"
+        );
+
+        // Create nested subtask under selected Event task
+        app.execute_command_line("/task Draft Outline");
+        assert_eq!(app.selected_row().unwrap().name, "Draft Outline");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "events > Design Sync > Share Agenda > Draft Outline"
+        );
+
+        // Move up to Prepare Slides, edit due date to today, save & check todays
+        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected_row().unwrap().name, "Prepare Slides");
+        app.execute_command_line("/edit");
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('A')));
+        type_str(&mut app, " 2026-12-17 10:00");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char(':')));
+        type_str(&mut app, "wq");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Esc));
+
+        // Jump to top (todays) -> child should be Prepare Slides
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.selected_row().unwrap().name, "today");
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_row().unwrap().name, "Prepare Slides");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "today > events > Design Sync > Prepare Slides"
+        );
+    }
+
+    #[test]
+    fn right_pane_full_deletion_actions_with_undo_and_paste() {
+        let tmp = TempDir::new("full_delete");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Demo");
+        app.execute_command_line("/edit");
+
+        app.editor.lines = vec![
+            "alpha beta gamma".to_string(),
+            "one two three".to_string(),
+            "line 3".to_string(),
+            "line 4".to_string(),
+            "line 5".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 6; // at 'b' in "alpha beta gamma"
+
+        // `dw` deletes word forward inline and puts it in inline register
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.editor.lines[0], "alpha gamma");
+        assert_eq!(app.yank_register.text, "beta ");
+        assert!(!app.yank_register.linewise);
+
+        // `X` deletes char before cursor (`' '` at col 5) and `P` restores it
+        app.handle_key(key(KeyCode::Char('X')));
+        assert_eq!(app.editor.lines[0], "alphagamma");
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.editor.lines[0], "alpha gamma");
+
+        // `db` deletes word backward ("alpha ")
+        app.editor.cursor_col = 6; // at 'g'
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.editor.lines[0], "gamma");
+        assert_eq!(app.yank_register.text, "alpha ");
+        assert!(!app.yank_register.linewise);
+
+        // `u` restores "alpha gamma"; `D` deletes to end of line; `d0` deletes to start
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines[0], "alpha gamma");
+        app.editor.cursor_col = 5;
+        app.handle_key(key(KeyCode::Char('D')));
+        assert_eq!(app.editor.lines[0], "alpha");
+        assert_eq!(app.yank_register.text, " gamma");
+        app.handle_key(key(KeyCode::Char('u')));
+        app.editor.cursor_col = 6;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.editor.lines[0], "gamma");
+        assert_eq!(app.yank_register.text, "alpha ");
+
+        // `d$` deletes to end of line
+        app.editor.cursor_row = 1;
+        app.editor.cursor_col = 4; // at 't' in "one two three"
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('$')));
+        assert_eq!(app.editor.lines[1], "one ");
+        assert_eq!(app.yank_register.text, "two three");
+
+        // `dj` deletes current line and line below (linewise)
+        app.editor.cursor_row = 1;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.editor.lines, vec!["gamma", "line 4", "line 5"]);
+        assert!(app.yank_register.linewise);
+        assert_eq!(app.yank_register.text, "one \nline 3");
+
+        // `dk` deletes previous line and current line (linewise)
+        app.editor.cursor_row = 1; // at "line 4"
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.editor.lines, vec!["line 5"]);
+        assert_eq!(app.yank_register.text, "gamma\nline 4");
+
+        // Undo `dk`, then test `dG` and `dgg`
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines, vec!["gamma", "line 4", "line 5"]);
+        app.editor.cursor_row = 1;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.editor.lines, vec!["gamma"]);
+        assert_eq!(app.yank_register.text, "line 4\nline 5");
+
+        app.handle_key(key(KeyCode::Char('u')));
+        app.editor.cursor_row = 1;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.editor.lines, vec!["line 5"]);
+        assert_eq!(app.yank_register.text, "gamma\nline 4");
     }
 }

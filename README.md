@@ -5,12 +5,12 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
 ## Features
 
 - **Hierarchical Tree (`Hierarchy`)**:
-  - `todays`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day.
-  - `events`: Scheduled events sorted relative to today (today & upcoming ascending, past most-recent first, undated last).
+  - `today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day.
+  - `events`: Scheduled events sorted relative to today (today & upcoming ascending, past most-recent first, undated last), also supporting nested tasks and subtasks.
   - `projects`: Alphabetical projects containing arbitrarily nested tasks and subtasks, sorted at each level by `due` date/time relative to today.
 - **On-Demand Right Panel**:
   - Starts hidden so `Hierarchy` uses full width (`100%`).
-  - `/details` opens and focuses the read-only Markdown view (`40% / 60%` split) with scrolling and `y` yanking.
+  - `/details` opens the read-only Markdown view (`40% / 60%` split) while keeping left-pane browsing active (`Tab` switches focus between left `Hierarchy` and right `Details` for scrolling and `y` yanking; `Esc` closes the panel).
   - `/edit` opens the built-in Vim modal editor (`VimNormal` block cursor, `VimInsert` thin vertical bar cursor, `:w`, `:q`, `:q!`, `:wq`, `Ctrl+S`).
 - **Vim Yank & Paste**:
   - Linewise (`yy`, `Y`, `dd`) pastes as full lines below/above (`p` / `P`).
@@ -66,20 +66,23 @@ git add .copitask && git commit -m "Update tasks/events" && git push
 ### Navigation & Panes
 | Mode | Keys | Action |
 | :--- | :--- | :--- |
-| **`Normal`** (Hierarchy) | `j` / `k`, `Up` / `Down` | Move selection |
+| **`Normal`** (Hierarchy) | `j` / `k`, `Up` / `Down` | Move selection (live-updates open `/details`) |
 | | `h` / `l`, `Left` / `Right`, `Enter` | Collapse / expand node |
 | | `gg` / `G` | Jump to top / bottom |
+| | `Ctrl+d` / `Ctrl+u`, `Tab` | Scroll open `/details` / focus right pane |
+| | `Esc` | Close open `/details` panel |
 | | `/` or `:` | Enter Command mode |
 | | `q` | Quit |
 | **`Details`** (Read-Only) | `j` / `k`, `Ctrl+d` / `Ctrl+u` | Scroll 1 line / 5 lines |
 | | `gg` / `G` | Jump to top / bottom |
 | | `y` | Yank document Markdown |
+| | `Tab`, `h`, `Left` | Focus left `Hierarchy` (keep panel open) |
 | | `/` or `:` | Enter Command mode |
 | | `Esc` or `q` | Close right panel |
 | **`Edit (VimNormal)`** | `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G` | Motions |
 | | `i`/`a`/`I`/`A`/`o`/`O` | Enter `VimInsert` |
-| | `x`, `dd`, `u` | Delete char, delete line, undo |
-| | `yy`/`Y`, `yw`/`y$`/`y0`, `p`/`P` | Yank & paste (linewise or inline) |
+| | `x`, `X`, `D`, `d{w,b,$,0,d,j,k,G,gg}`, `u` | Delete chars, ranges, or lines; undo |
+| | `yy`/`Y`, `yw`/`yb`/`y$`/`y0`, `p`/`P` | Yank & paste (linewise or inline) |
 | | `Ctrl+S` | Quick save |
 | | `:` | Enter `VimCommand` (`:w`, `:q`, `:q!`, `:wq`) |
 | **`Command`** | `Tab` | Complete top match + space |
@@ -91,7 +94,7 @@ git add .copitask && git commit -m "Update tasks/events" && git push
 | :--- | :--- |
 | `/project <names>` | Create one or more projects (comma-separated) |
 | `/event <names>` | Create one or more events (comma-separated) |
-| `/task <names>` | Create task(s) under selected project, or subtask(s) under selected task |
-| `/details` | Open & focus read-only Markdown right panel |
+| `/task <names>` | Create task(s) under selected event or project, or subtask(s) under selected task |
+| `/details` | Open read-only Markdown right panel (browse left, `Tab` to focus right) |
 | `/edit` | Open & focus right-pane Vim editor on selected entity |
 | `/del` | Delete selected entity (with confirmation) |
