@@ -1,0 +1,101 @@
+use std::path::PathBuf;
+
+/// Top-level sections in the left hierarchy pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SectionKind {
+    Todays,
+    Events,
+    Projects,
+}
+
+impl SectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SectionKind::Todays => "todays",
+            SectionKind::Events => "events",
+            SectionKind::Projects => "projects",
+        }
+    }
+}
+
+/// Canonical identifier of a persisted entity on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EntityRef {
+    Event { slug: String },
+    Project { slug: String },
+    Task { project: String, path: Vec<String> },
+}
+
+/// Unique identifier for a row in the flattened hierarchy tree.
+///
+/// Items under `todays` mirror an underlying `Event` or `Task`, so `InTodays`
+/// keeps its tree cursor state distinct from the canonical section while still
+/// resolving to the same underlying `EntityRef`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TreeNodeId {
+    Section(SectionKind),
+    InTodays(EntityRef),
+    Entity(EntityRef),
+}
+
+impl TreeNodeId {
+    /// Returns the underlying persisted entity reference, if this row is not a section header.
+    pub fn entity_ref(&self) -> Option<&EntityRef> {
+        match self {
+            TreeNodeId::Section(_) => None,
+            TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => Some(entity),
+        }
+    }
+}
+
+/// A single visible row rendered in the left Hierarchy pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub id: TreeNodeId,
+    pub name: String,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+
+/// Parsed metadata and raw Markdown content for an Event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventItem {
+    pub slug: String,
+    pub name: String,
+    pub start: String,
+    pub end: String,
+    pub estimated: String,
+    pub file_path: PathBuf,
+    pub raw_markdown: String,
+}
+
+/// Parsed metadata and recursive subtasks for a Task or Subtask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskItem {
+    pub slug: String,
+    pub name: String,
+    pub due: String,
+    pub remaining: String,
+    pub estimated: String,
+    pub file_path: PathBuf,
+    pub raw_markdown: String,
+    pub subtasks: Vec<TaskItem>,
+}
+
+/// Parsed metadata and top-level tasks for a Project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectItem {
+    pub slug: String,
+    pub name: String,
+    pub file_path: PathBuf,
+    pub raw_markdown: String,
+    pub tasks: Vec<TaskItem>,
+}
+
+/// All loaded copitask data.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StoreData {
+    pub events: Vec<EventItem>,
+    pub projects: Vec<ProjectItem>,
+}

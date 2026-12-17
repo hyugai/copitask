@@ -1,0 +1,249 @@
+pub mod command;
+pub mod hierarchy;
+pub mod markdown;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{AppMode, AppState, PanelMode, VimMode};
+use command::{render_command_box, render_command_popup};
+use hierarchy::render_hierarchy;
+use markdown::render_markdown_panel;
+
+/// Renders the entire Ratatui frame (2-pane split + status bar + command input + popup).
+pub fn render(frame: &mut Frame, app: &mut AppState) {
+    let root_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .split(frame.area());
+
+    match app.panel_mode {
+        PanelMode::Hidden => {
+            render_hierarchy(frame, root_chunks[0], app);
+        }
+        PanelMode::Details | PanelMode::Edit => {
+            let main_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(root_chunks[0]);
+
+            render_hierarchy(frame, main_chunks[0], app);
+            render_markdown_panel(frame, main_chunks[1], app);
+        }
+    }
+    render_status_bar(frame, root_chunks[1], app);
+    render_command_box(frame, root_chunks[2], app);
+    render_command_popup(frame, root_chunks[2], app);
+}
+
+fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+    let (mode_label, mode_color) = match app.mode {
+        AppMode::Normal => (" NORMAL ", Color::Cyan),
+        AppMode::Details => (" DETAILS ", Color::Cyan),
+        AppMode::Command => (" COMMAND ", Color::Yellow),
+        AppMode::Edit {
+            vim_mode: VimMode::Normal,
+        } => (" VIM NORMAL ", Color::Magenta),
+        AppMode::Edit {
+            vim_mode: VimMode::Insert,
+        } => (" VIM INSERT ", Color::Green),
+        AppMode::Edit {
+            vim_mode: VimMode::Command,
+        } => (" VIM CMD ", Color::Yellow),
+        AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
+    };
+
+    let breadcrumb = app.target_breadcrumb();
+
+    let mut spans = vec![
+        Span::styled(
+            mode_label,
+            Style::default()
+                .bg(mode_color)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(breadcrumb, Style::default().fg(Color::White)),
+    ];
+
+    if let Some((msg, is_error)) = &app.status_message {
+        let style = if *is_error {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green)
+        };
+        spans.push(Span::raw("  |  "));
+        spans.push(Span::styled(msg.as_str(), style));
+    } else {
+        let hints = match app.mode {
+            AppMode::Normal => "  |  j/k: move  h/l: fold  /: cmd  q: quit",
+            AppMode::Details => {
+                "  |  j/k: scroll  Ctrl+d/u: page  gg/G: top/bot  /: cmd  Esc/q: close"
+            }
+            AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
+            AppMode::Edit {
+                vim_mode: VimMode::Normal,
+            } => "  |  h/j/k/l w/b x dd u  i: insert  :: ex (:w :wq :q!)",
+            AppMode::Edit {
+                vim_mode: VimMode::Insert,
+            } => "  |  Esc: Vim normal  Ctrl+S: save",
+            AppMode::Edit {
+                vim_mode: VimMode::Command,
+            } => "  |  :w save  :q quit  :q! discard  :wq save & quit",
+            AppMode::ConfirmDelete { .. } => "  |  y: confirm  n/Esc: cancel",
+        };
+        spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use chrono::NaiveDate;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::storage::Storage;
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "copitask_ui_test_{prefix}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_names_only_hierarchy_and_details_panel() {
+        let tmp = TempDir::new("render");
+        let storage = Storage::new(tmp.path.clone());
+        let event = storage.create_event("Design Sync").unwrap();
+        if let crate::model::EntityRef::Event { slug } = &event {
+            let md_path = tmp.path.join("events").join(format!("{slug}.md"));
+            storage
+                .save_markdown(
+                    &md_path,
+                    "---\nname: Design Sync\nstart: 2026-12-17 14:00\nend: 2026-12-17 15:30\nestimated: 1.5h\n---\n\n## Related Docs / Notes\n- Agenda item\n",
+                )
+                .unwrap();
+        }
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        // Move to `Design Sync` under `todays`
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let hidden_screen = buffer_text(&terminal);
+
+        // By default, Hierarchy fills the full workspace width and the right panel is hidden
+        assert!(hidden_screen.contains("Hierarchy (Normal)"));
+        assert!(hidden_screen.contains("Design Sync"));
+        assert!(!hidden_screen.contains("Design Sync [READ-ONLY]"));
+        assert!(!hidden_screen.contains("14:00"));
+        let first_line: String = hidden_screen.lines().next().unwrap().chars().collect();
+        assert_eq!(first_line.chars().nth(99), Some('┐'));
+
+        // Running /details opens and focuses the right-sided panel in 40/60 split
+        app.execute_command_line("/details");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+
+        assert!(!screen.contains("Hierarchy (Normal)"));
+        assert!(screen.contains("DETAILS"));
+        assert!(screen.contains("Design Sync [READ-ONLY]"));
+        assert!(screen.contains("14:00"));
+
+        // Ensure left 40% pane shows names only (no `14:00` or `1.5h` in left columns)
+        let left_only: String = screen
+            .lines()
+            .map(|line| line.chars().take(38).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(left_only.contains("Design Sync"));
+        assert!(!left_only.contains("14:00"));
+        assert!(!left_only.contains("1.5h"));
+        let hierarchy_box_only: String = left_only.lines().take(20).collect::<Vec<_>>().join("\n");
+        assert!(!hierarchy_box_only.contains("> "));
+
+        // Enter /edit and verify Vim Normal & Vim Command UI rendering in right pane
+        app.execute_command_line("/edit");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let vim_normal_screen = buffer_text(&terminal);
+        assert!(vim_normal_screen.contains("Design Sync [VIM NORMAL]"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let vim_cmd_screen = buffer_text(&terminal);
+        assert!(vim_cmd_screen.contains("Design Sync [VIM CMD]"));
+        assert!(vim_cmd_screen.contains(":w"));
+
+        // Esc -> VimNormal, :q -> Details, q -> Hidden (back to full-width Hierarchy)
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.mode, AppMode::Details);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let closed_screen = buffer_text(&terminal);
+        assert!(closed_screen.contains("Hierarchy (Normal)"));
+        assert!(!closed_screen.contains("Design Sync [READ-ONLY]"));
+
+        // Command suggestion: typing /de displays longest matching (/details) inline & in popup
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let suggest_screen = buffer_text(&terminal);
+        assert!(suggest_screen.contains("/details"));
+        assert!(suggest_screen.contains("> /details"));
+    }
+}

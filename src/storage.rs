@@ -1,0 +1,803 @@
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+
+use crate::model::{EntityRef, EventItem, ProjectItem, StoreData, TaskItem};
+
+/// File-backed storage under a root directory (e.g. `./.copitask`).
+#[derive(Debug, Clone)]
+pub struct Storage {
+    root: PathBuf,
+}
+
+impl Storage {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn events_dir(&self) -> PathBuf {
+        self.root.join("events")
+    }
+
+    fn projects_dir(&self) -> PathBuf {
+        self.root.join("projects")
+    }
+
+    /// Ensures the base `events/` and `projects/` directories exist.
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(self.events_dir())
+            .with_context(|| format!("failed to create {}", self.events_dir().display()))?;
+        fs::create_dir_all(self.projects_dir())
+            .with_context(|| format!("failed to create {}", self.projects_dir().display()))?;
+        Ok(())
+    }
+
+    /// Loads all events and projects (with nested tasks/subtasks) from disk,
+    /// sorted relative to the current local date.
+    #[cfg(test)]
+    pub fn load_all(&self) -> Result<StoreData> {
+        self.load_all_with_date(chrono::Local::now().date_naive())
+    }
+
+    /// Loads all events and projects (with nested tasks/subtasks) from disk,
+    /// sorted by date/time relative to `today`.
+    pub fn load_all_with_date(&self, today: NaiveDate) -> Result<StoreData> {
+        self.ensure_dirs()?;
+
+        let mut events = Vec::new();
+        for entry in fs::read_dir(self.events_dir())? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                events.push(load_event(stem, &path)?);
+            }
+        }
+
+        let mut projects = Vec::new();
+        for entry in fs::read_dir(self.projects_dir())? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+            {
+                projects.push(load_project(slug, &path)?);
+            }
+        }
+
+        let mut data = StoreData { events, projects };
+        sort_store_data(&mut data, today);
+        Ok(data)
+    }
+
+    /// Creates a new Event Markdown file and returns its `EntityRef`.
+    pub fn create_event(&self, name: &str) -> Result<EntityRef> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("event name cannot be empty");
+        }
+        self.ensure_dirs()?;
+
+        let slug = unique_slug(&slugify(name), |candidate| {
+            self.events_dir().join(format!("{candidate}.md")).exists()
+        });
+        let path = self.events_dir().join(format!("{slug}.md"));
+        fs::write(&path, event_template(name))
+            .with_context(|| format!("failed to write {}", path.display()))?;
+
+        Ok(EntityRef::Event { slug })
+    }
+
+    /// Creates a new Project directory + `_project.md` and returns its `EntityRef`.
+    pub fn create_project(&self, name: &str) -> Result<EntityRef> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("project name cannot be empty");
+        }
+        self.ensure_dirs()?;
+
+        let slug = unique_slug(&slugify(name), |candidate| {
+            self.projects_dir().join(candidate).exists()
+        });
+        let project_dir = self.projects_dir().join(&slug);
+        fs::create_dir_all(project_dir.join("tasks"))?;
+        let md_path = project_dir.join("_project.md");
+        fs::write(&md_path, project_template(name))
+            .with_context(|| format!("failed to write {}", md_path.display()))?;
+
+        Ok(EntityRef::Project { slug })
+    }
+
+    /// Creates a new Task under a Project or nested Subtask under an existing Task.
+    pub fn create_task(&self, project_slug: &str, parent_path: &[String], name: &str) -> Result<EntityRef> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("task name cannot be empty");
+        }
+        self.ensure_dirs()?;
+
+        let container_dir = self.resolve_task_container_for_insert(project_slug, parent_path)?;
+        fs::create_dir_all(&container_dir)?;
+
+        let slug = unique_slug(&slugify(name), |candidate| {
+            container_dir.join(format!("{candidate}.md")).exists()
+                || container_dir.join(candidate).exists()
+        });
+        let task_file = container_dir.join(format!("{slug}.md"));
+        fs::write(&task_file, task_template(name))
+            .with_context(|| format!("failed to write {}", task_file.display()))?;
+
+        let mut path = parent_path.to_vec();
+        path.push(slug);
+        Ok(EntityRef::Task {
+            project: project_slug.to_string(),
+            path,
+        })
+    }
+
+    /// Writes updated raw Markdown content to an existing entity's `.md` file.
+    pub fn save_markdown(&self, file_path: &Path, content: &str) -> Result<()> {
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(file_path, content)
+            .with_context(|| format!("failed to save {}", file_path.display()))?;
+        Ok(())
+    }
+
+    /// Deletes an entity (and any nested subtasks/tasks) from disk.
+    pub fn delete_entity(&self, entity: &EntityRef) -> Result<()> {
+        match entity {
+            EntityRef::Event { slug } => {
+                let path = self.events_dir().join(format!("{slug}.md"));
+                if path.exists() {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                }
+            }
+            EntityRef::Project { slug } => {
+                let dir = self.projects_dir().join(slug);
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)
+                        .with_context(|| format!("failed to remove {}", dir.display()))?;
+                }
+            }
+            EntityRef::Task { project, path } => {
+                if path.is_empty() {
+                    bail!("invalid empty task path");
+                }
+                let parent_container = self.task_list_dir(project, &path[..path.len() - 1]);
+                let leaf_slug = &path[path.len() - 1];
+                let md_file = parent_container.join(format!("{leaf_slug}.md"));
+                let dir_node = parent_container.join(leaf_slug);
+                if md_file.is_file() {
+                    fs::remove_file(&md_file)
+                        .with_context(|| format!("failed to remove {}", md_file.display()))?;
+                }
+                if dir_node.is_dir() {
+                    fs::remove_dir_all(&dir_node)
+                        .with_context(|| format!("failed to remove {}", dir_node.display()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the `tasks/` or `subtasks/` directory holding children for `parent_path`.
+    fn task_list_dir(&self, project_slug: &str, parent_path: &[String]) -> PathBuf {
+        let mut dir = self.projects_dir().join(project_slug).join("tasks");
+        for slug in parent_path {
+            dir = dir.join(slug).join("subtasks");
+        }
+        dir
+    }
+
+    /// Promotes any leaf `<slug>.md` along `parent_path` into `<slug>/_task.md`
+    /// so nested subtasks can be stored in `<slug>/subtasks/`.
+    fn resolve_task_container_for_insert(
+        &self,
+        project_slug: &str,
+        parent_path: &[String],
+    ) -> Result<PathBuf> {
+        let project_dir = self.projects_dir().join(project_slug);
+        if !project_dir.is_dir() {
+            bail!("project '{project_slug}' does not exist");
+        }
+
+        let mut list_dir = project_dir.join("tasks");
+        for slug in parent_path {
+            let flat_file = list_dir.join(format!("{slug}.md"));
+            let task_dir = list_dir.join(slug);
+            let nested_md = task_dir.join("_task.md");
+            let subtasks_dir = task_dir.join("subtasks");
+
+            if flat_file.is_file() && !nested_md.exists() {
+                fs::create_dir_all(&subtasks_dir)?;
+                fs::rename(&flat_file, &nested_md).with_context(|| {
+                    format!(
+                        "failed to promote {} to {}",
+                        flat_file.display(),
+                        nested_md.display()
+                    )
+                })?;
+            } else if !nested_md.is_file() {
+                bail!("parent task '{slug}' does not exist");
+            }
+
+            list_dir = subtasks_dir;
+        }
+        Ok(list_dir)
+    }
+}
+
+fn load_event(slug: &str, path: &Path) -> Result<EventItem> {
+    let raw_markdown =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+
+    Ok(EventItem {
+        slug: slug.to_string(),
+        name: field_or(&fields, "name", slug),
+        start: field_or(&fields, "start", ""),
+        end: field_or(&fields, "end", ""),
+        estimated: field_or(&fields, "estimated", ""),
+        file_path: path.to_path_buf(),
+        raw_markdown,
+    })
+}
+
+fn load_project(slug: &str, dir: &Path) -> Result<ProjectItem> {
+    let md_path = dir.join("_project.md");
+    let raw_markdown = if md_path.is_file() {
+        fs::read_to_string(&md_path)
+            .with_context(|| format!("failed to read {}", md_path.display()))?
+    } else {
+        project_template(slug)
+    };
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+    let tasks_dir = dir.join("tasks");
+    let tasks = if tasks_dir.is_dir() {
+        load_tasks_in_dir(&tasks_dir)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(ProjectItem {
+        slug: slug.to_string(),
+        name: field_or(&fields, "name", slug),
+        file_path: md_path,
+        raw_markdown,
+        tasks,
+    })
+}
+
+fn load_tasks_in_dir(dir: &Path) -> Result<Vec<TaskItem>> {
+    let mut tasks = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Some(slug) = path.file_stem().and_then(|s| s.to_str()) {
+                tasks.push(load_task_file(slug, &path, Vec::new())?);
+            }
+        } else if path.is_dir() {
+            let task_md = path.join("_task.md");
+            if task_md.is_file()
+                && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+            {
+                let subtasks_dir = path.join("subtasks");
+                let subtasks = if subtasks_dir.is_dir() {
+                    load_tasks_in_dir(&subtasks_dir)?
+                } else {
+                    Vec::new()
+                };
+                tasks.push(load_task_file(slug, &task_md, subtasks)?);
+            }
+        }
+    }
+    Ok(tasks)
+}
+
+fn load_task_file(slug: &str, md_path: &Path, subtasks: Vec<TaskItem>) -> Result<TaskItem> {
+    let raw_markdown = fs::read_to_string(md_path)
+        .with_context(|| format!("failed to read {}", md_path.display()))?;
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+
+    Ok(TaskItem {
+        slug: slug.to_string(),
+        name: field_or(&fields, "name", slug),
+        due: field_or(&fields, "due", ""),
+        remaining: field_or(&fields, "remaining", ""),
+        estimated: field_or(&fields, "estimated", ""),
+        file_path: md_path.to_path_buf(),
+        raw_markdown,
+        subtasks,
+    })
+}
+
+/// Parses optional YAML-like `---` frontmatter `key: value` lines and returns `(fields, body)`.
+pub fn parse_frontmatter(raw: &str) -> (Vec<(String, String)>, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines = normalized.lines();
+    let Some(first) = lines.next() else {
+        return (Vec::new(), String::new());
+    };
+    if first.trim() != "---" {
+        return (Vec::new(), normalized);
+    }
+
+    let mut fields = Vec::new();
+    let mut closed = false;
+    let mut body_lines = Vec::new();
+
+    for line in lines {
+        if !closed {
+            if line.trim() == "---" {
+                closed = true;
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_lowercase();
+                let val = strip_quotes(v.trim());
+                if !key.is_empty() {
+                    fields.push((key, val));
+                }
+            }
+        } else {
+            body_lines.push(line);
+        }
+    }
+
+    if !closed {
+        return (Vec::new(), normalized);
+    }
+
+    let body = body_lines.join("\n");
+    (fields, body.trim_start_matches('\n').to_string())
+}
+
+fn strip_quotes(s: &str) -> String {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn field_or(fields: &[(String, String)], key: &str, default: &str) -> String {
+    fields
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Parses a leading `YYYY-MM-DD` date and optional `HH:MM[:SS]` time from strings
+/// like `"2026-12-17"`, `"2026-12-17 14:00"`, or `"2026-12-17T14:00"`.
+pub fn parse_datetime_prefix(value: &str) -> Option<NaiveDateTime> {
+    let trimmed = value.trim();
+    let date_part = trimmed.get(..10)?;
+    let date = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+
+    let rest = trimmed.get(10..).unwrap_or("").trim_start();
+    let rest = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
+    let time_token = rest.split_whitespace().next().unwrap_or("");
+    let time = NaiveTime::parse_from_str(time_token, "%H:%M:%S")
+        .or_else(|_| NaiveTime::parse_from_str(time_token, "%H:%M"))
+        .unwrap_or(NaiveTime::MIN);
+
+    Some(date.and_time(time))
+}
+
+/// Parses a leading `YYYY-MM-DD` date prefix from strings like `"2026-12-17"` or `"2026-12-17 14:00"`.
+pub fn parse_date_prefix(value: &str) -> Option<NaiveDate> {
+    parse_datetime_prefix(value).map(|dt| dt.date())
+}
+
+/// Returns the effective timestamp used to sort an Event relative to `today`.
+pub fn effective_event_datetime(event: &EventItem, today: NaiveDate) -> Option<NaiveDateTime> {
+    let start = parse_datetime_prefix(&event.start);
+    let end = parse_datetime_prefix(&event.end);
+    match (start, end) {
+        (Some(s), Some(e)) if s.date() < today && today <= e.date() => {
+            Some(today.and_time(NaiveTime::MIN))
+        }
+        (Some(s), _) => Some(s),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+/// Compares two optional timestamps and names relative to `today`:
+/// 1. `>= today` ascending (closest upcoming/today first)
+/// 2. `< today` descending (most recent past first)
+/// 3. `None` (undated) last
+///
+/// Ties break case-insensitively by `name`.
+pub fn cmp_by_date_to_today(
+    a_dt: Option<NaiveDateTime>,
+    a_name: &str,
+    b_dt: Option<NaiveDateTime>,
+    b_name: &str,
+    today: NaiveDate,
+) -> Ordering {
+    let rank = |dt: Option<NaiveDateTime>| -> u8 {
+        match dt {
+            Some(d) if d.date() >= today => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    };
+
+    let ra = rank(a_dt);
+    let rb = rank(b_dt);
+    let primary = ra.cmp(&rb).then_with(|| match ra {
+        0 => a_dt.cmp(&b_dt),
+        1 => b_dt.cmp(&a_dt),
+        _ => Ordering::Equal,
+    });
+
+    primary.then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+}
+
+/// Sorts events, projects, and nested tasks/subtasks relative to `today`.
+pub fn sort_store_data(data: &mut StoreData, today: NaiveDate) {
+    data.events.sort_by(|a, b| {
+        cmp_by_date_to_today(
+            effective_event_datetime(a, today),
+            &a.name,
+            effective_event_datetime(b, today),
+            &b.name,
+            today,
+        )
+    });
+    data.projects.sort_by_key(|a| a.name.to_lowercase());
+    for project in &mut data.projects {
+        sort_tasks_recursive(&mut project.tasks, today);
+    }
+}
+
+fn sort_tasks_recursive(tasks: &mut [TaskItem], today: NaiveDate) {
+    for task in tasks.iter_mut() {
+        sort_tasks_recursive(&mut task.subtasks, today);
+    }
+    tasks.sort_by(|a, b| {
+        cmp_by_date_to_today(
+            parse_datetime_prefix(&a.due),
+            &a.name,
+            parse_datetime_prefix(&b.due),
+            &b.name,
+            today,
+        )
+    });
+}
+
+/// Returns true when a Task's `due` date matches `today`.
+pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
+    parse_date_prefix(&task.due) == Some(today)
+}
+
+/// Returns true when an Event occurs on or spans `today`.
+pub fn event_is_today(event: &EventItem, today: NaiveDate) -> bool {
+    let start = parse_date_prefix(&event.start);
+    let end = parse_date_prefix(&event.end);
+    match (start, end) {
+        (Some(s), Some(e)) => s <= today && today <= e,
+        (Some(s), None) => s == today,
+        (None, Some(e)) => e == today,
+        (None, None) => false,
+    }
+}
+
+pub fn event_template(name: &str) -> String {
+    format!(
+        "---\nname: {name}\nstart:\nend:\nestimated:\n---\n\n## Related Docs / Notes\n- \n"
+    )
+}
+
+pub fn project_template(name: &str) -> String {
+    format!("---\nname: {name}\n---\n\n## Docs\n- \n")
+}
+
+pub fn task_template(name: &str) -> String {
+    format!(
+        "---\nname: {name}\ndue:\nremaining:\nestimated:\n---\n\n## Docs\n- \n"
+    )
+}
+
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "untitled".to_string()
+    } else {
+        slug
+    }
+}
+
+fn unique_slug<F>(base: &str, mut exists: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    if !exists(base) {
+        return base.to_string();
+    }
+    let mut counter = 2usize;
+    loop {
+        let candidate = format!("{base}-{counter}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "copitask_test_{prefix}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn frontmatter_roundtrip_and_body() {
+        let raw = "---\r\nname: \"Design Sync\"\r\nstart: 2026-12-17 14:00\r\nend: 2026-12-17 15:30\r\n---\r\n\r\n## Notes\r\n- Item\r\n";
+        let (fields, body) = parse_frontmatter(raw);
+        assert_eq!(field_or(&fields, "name", ""), "Design Sync");
+        assert_eq!(field_or(&fields, "start", ""), "2026-12-17 14:00");
+        assert_eq!(body, "## Notes\n- Item");
+    }
+
+    #[test]
+    fn create_nested_subtasks_and_delete() {
+        let tmp = TempDir::new("storage");
+        let storage = Storage::new(tmp.path.clone());
+
+        let proj = storage.create_project("Backend").unwrap();
+        let EntityRef::Project { slug: proj_slug } = proj else {
+            panic!("expected project");
+        };
+
+        let task = storage
+            .create_task(&proj_slug, &[], "Design API Schema")
+            .unwrap();
+        let EntityRef::Task { path: task_path, .. } = &task else {
+            panic!("expected task");
+        };
+
+        let sub = storage
+            .create_task(&proj_slug, task_path, "Write OpenAPI Spec")
+            .unwrap();
+
+        let data = storage.load_all().unwrap();
+        assert_eq!(data.projects.len(), 1);
+        assert_eq!(data.projects[0].tasks.len(), 1);
+        assert_eq!(data.projects[0].tasks[0].name, "Design API Schema");
+        assert_eq!(data.projects[0].tasks[0].subtasks.len(), 1);
+        assert_eq!(
+            data.projects[0].tasks[0].subtasks[0].name,
+            "Write OpenAPI Spec"
+        );
+
+        storage.delete_entity(&sub).unwrap();
+        let after_sub_del = storage.load_all().unwrap();
+        assert!(after_sub_del.projects[0].tasks[0].subtasks.is_empty());
+
+        storage.delete_entity(&EntityRef::Project { slug: proj_slug }).unwrap();
+        let after_proj_del = storage.load_all().unwrap();
+        assert!(after_proj_del.projects.is_empty());
+    }
+
+    #[test]
+    fn todays_date_matching() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let event = EventItem {
+            slug: "conf".into(),
+            name: "Conf".into(),
+            start: "2026-12-16 09:00".into(),
+            end: "2026-12-18 17:00".into(),
+            estimated: "16h".into(),
+            file_path: PathBuf::new(),
+            raw_markdown: String::new(),
+        };
+        assert!(event_is_today(&event, today));
+
+        let task = TaskItem {
+            slug: "t".into(),
+            name: "T".into(),
+            due: "2026-12-17".into(),
+            remaining: "1h".into(),
+            estimated: "2h".into(),
+            file_path: PathBuf::new(),
+            raw_markdown: String::new(),
+            subtasks: Vec::new(),
+        };
+        assert!(task_is_due_today(&task, today));
+    }
+
+    #[test]
+    fn sorts_events_and_tasks_by_date_time_relative_to_today() {
+        let tmp = TempDir::new("sorting");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let write_event = |slug: &str, name: &str, start: &str, end: &str| {
+            let content = format!(
+                "---\nname: {name}\nstart: {start}\nend: {end}\nestimated:\n---\n"
+            );
+            fs::write(tmp.path.join("events").join(format!("{slug}.md")), content).unwrap();
+        };
+
+        storage.ensure_dirs().unwrap();
+        write_event("e_undated_b", "Zeta Undated", "", "");
+        write_event("e_undated_a", "Alpha Undated", "", "");
+        write_event("e_old", "Old Retro", "2026-12-10 10:00", "2026-12-10 11:00");
+        write_event("e_yesterday_am", "Yesterday AM", "2026-12-16 09:00", "2026-12-16 10:00");
+        write_event("e_yesterday_pm", "Yesterday PM", "2026-12-16 16:00", "2026-12-16 17:00");
+        write_event("e_future", "Future Launch", "2026-12-20 09:00", "2026-12-20 10:00");
+        write_event("e_today_pm", "Design Sync", "2026-12-17 14:00", "2026-12-17 15:00");
+        write_event("e_today_am", "Standup", "2026-12-17 09:30", "2026-12-17 10:00");
+        write_event("e_multiday", "Summit", "2026-12-16 09:00", "2026-12-18 17:00");
+
+        let proj = storage.create_project("Backend").unwrap();
+        let EntityRef::Project { slug: proj_slug } = proj else {
+            panic!("expected project");
+        };
+
+        let make_task = |parent: &[String], name: &str, due: &str| {
+            let EntityRef::Task { path, .. } = storage.create_task(&proj_slug, parent, name).unwrap() else {
+                panic!("expected task");
+            };
+            let list_dir = storage.task_list_dir(&proj_slug, parent);
+            let leaf = path.last().unwrap();
+            let file_path = if list_dir.join(leaf).join("_task.md").is_file() {
+                list_dir.join(leaf).join("_task.md")
+            } else {
+                list_dir.join(format!("{leaf}.md"))
+            };
+            storage
+                .save_markdown(
+                    &file_path,
+                    &format!("---\nname: {name}\ndue: {due}\nremaining:\nestimated:\n---\n"),
+                )
+                .unwrap();
+            path
+        };
+
+        make_task(&[], "Undated Task", "");
+        make_task(&[], "Past Older", "2026-12-14");
+        make_task(&[], "Past Recent", "2026-12-16");
+        make_task(&[], "Future Task", "2026-12-19 08:00");
+        let parent_path = make_task(&[], "Today Parent", "2026-12-17 11:00");
+        make_task(&[], "Today Midnight", "2026-12-17");
+
+        make_task(&parent_path, "Sub Undated", "");
+        make_task(&parent_path, "Sub Past", "2026-12-15");
+        make_task(&parent_path, "Sub Future", "2026-12-18");
+        make_task(&parent_path, "Sub Today", "2026-12-17");
+
+        let data = storage.load_all_with_date(today).unwrap();
+
+        let event_names: Vec<&str> = data.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            event_names,
+            vec![
+                "Summit",
+                "Standup",
+                "Design Sync",
+                "Future Launch",
+                "Yesterday PM",
+                "Yesterday AM",
+                "Old Retro",
+                "Alpha Undated",
+                "Zeta Undated",
+            ]
+        );
+
+        let task_names: Vec<&str> = data.projects[0]
+            .tasks
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            task_names,
+            vec![
+                "Today Midnight",
+                "Today Parent",
+                "Future Task",
+                "Past Recent",
+                "Past Older",
+                "Undated Task",
+            ]
+        );
+
+        let parent_task = data.projects[0]
+            .tasks
+            .iter()
+            .find(|t| t.name == "Today Parent")
+            .unwrap();
+        let sub_names: Vec<&str> = parent_task.subtasks.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            sub_names,
+            vec!["Sub Today", "Sub Future", "Sub Past", "Sub Undated"]
+        );
+    }
+
+    #[test]
+    fn parse_datetime_prefix_handles_formats_and_utf8() {
+        assert_eq!(
+            parse_datetime_prefix("2026-12-17 14:05"),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 17)
+                    .unwrap()
+                    .and_hms_opt(14, 5, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            parse_datetime_prefix("2026-12-17T09:30"),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 17)
+                    .unwrap()
+                    .and_hms_opt(9, 30, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            parse_datetime_prefix("2026-12-17"),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 17)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(parse_datetime_prefix("äöü"), None);
+    }
+}

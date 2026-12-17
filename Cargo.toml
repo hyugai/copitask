@@ -1,0 +1,11 @@
+[package]
+name = "copitask"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+ratatui = "0.29.0"
+crossterm = "0.28.1"
+chrono = "0.4.39"
+anyhow = "1.0"

@@ -1,0 +1,365 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+use crate::app::{AppMode, AppState, PanelMode, VimMode};
+use crate::model::{SectionKind, TreeNodeId};
+use crate::storage::parse_frontmatter;
+
+/// Renders the right-hand Markdown metadata panel (`/details` read-only or `/edit` Vim editor).
+pub fn render_markdown_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let border_style = match app.mode {
+        AppMode::Edit { .. } => Style::default().fg(Color::Magenta),
+        AppMode::Details => Style::default().fg(Color::Cyan),
+        _ => Style::default().fg(Color::DarkGray),
+    };
+
+    match app.panel_mode {
+        PanelMode::Hidden => {}
+        PanelMode::Edit => render_editor(frame, area, app, border_style),
+        PanelMode::Details => render_details(frame, area, app, border_style),
+    }
+}
+
+fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
+    let dirty_mark = if app.editor.dirty { "*" } else { "" };
+    let entity_name = app
+        .editor
+        .entity
+        .as_ref()
+        .and_then(|e| app.entity_details(e))
+        .map(|(n, _, _)| n)
+        .unwrap_or("Markdown");
+    let vim_mode = match app.mode {
+        AppMode::Edit { vim_mode } => vim_mode,
+        _ => VimMode::Normal,
+    };
+    let title = format!(" {entity_name}{dirty_mark} [{}] ", vim_mode.badge());
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let (text_area, ex_area) = if vim_mode == VimMode::Command && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner, None)
+    };
+
+    app.editor.ensure_visible(text_area.height as usize);
+    let start = app.editor.scroll_row;
+    let end = (start + text_area.height as usize).min(app.editor.lines.len());
+
+    let visible_lines: Vec<Line> = app.editor.lines[start..end]
+        .iter()
+        .map(|line| Line::from(Span::raw(line.as_str())))
+        .collect();
+
+    let paragraph = Paragraph::new(Text::from(visible_lines));
+    frame.render_widget(paragraph, text_area);
+
+    if let Some(ex_rect) = ex_area {
+        let ex_line = Line::from(vec![
+            Span::styled(":", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::raw(app.editor.ex_input.as_str()),
+        ]);
+        frame.render_widget(Paragraph::new(ex_line), ex_rect);
+        let cursor_offset = (1 + app.editor.ex_input.chars().count()) as u16;
+        let x = ex_rect
+            .x
+            .saturating_add(cursor_offset.min(ex_rect.width.saturating_sub(1)));
+        frame.set_cursor_position(Position::new(x, ex_rect.y));
+    } else if matches!(app.mode, AppMode::Edit { .. }) {
+        let rel_row = app.editor.cursor_row.saturating_sub(app.editor.scroll_row);
+        let x = text_area
+            .x
+            .saturating_add((app.editor.cursor_col as u16).min(text_area.width.saturating_sub(1)));
+        let y = text_area
+            .y
+            .saturating_add((rel_row as u16).min(text_area.height.saturating_sub(1)));
+        frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
+    let Some(row) = app.selected_row() else {
+        let empty = Paragraph::new("No items yet. Press / and run /project or /event.")
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_style)
+                    .title(" Details [READ-ONLY] "),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(empty, area);
+        return;
+    };
+
+    let (title, text) = match &row.id {
+        TreeNodeId::Section(kind) => (
+            format!(" {} [READ-ONLY] ", kind.label()),
+            section_summary_text(*kind, app),
+        ),
+        TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => {
+            if let Some((name, _, raw)) = app.entity_details(entity) {
+                (
+                    format!(" {name} [READ-ONLY] "),
+                    render_markdown_document(name, raw),
+                )
+            } else {
+                (
+                    " Details [READ-ONLY] ".to_string(),
+                    Text::from("Unable to load entity details."),
+                )
+            }
+        }
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+    let line_count: usize = if inner.width == 0 {
+        text.lines.len()
+    } else {
+        let w = inner.width as usize;
+        text.lines
+            .iter()
+            .map(|l| l.width().div_ceil(w).max(1))
+            .sum()
+    };
+    let max_scroll = line_count.saturating_sub(inner.height as usize) as u16;
+    app.details_scroll = app.details_scroll.min(max_scroll);
+
+    let paragraph = Paragraph::new(text)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((app.details_scroll, 0));
+
+    frame.render_widget(paragraph, area);
+}
+
+fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> {
+    let mut lines = Vec::new();
+    match kind {
+        SectionKind::Todays => {
+            lines.push(Line::from(Span::styled(
+                format!("# Today ({})", app.today),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                "Lists events occurring today and tasks whose due date matches today.",
+            ));
+            lines.push(Line::from(
+                "Move with j/k to inspect, or press / then run /edit or /del on any item.",
+            ));
+        }
+        SectionKind::Events => {
+            lines.push(Line::from(Span::styled(
+                "# Events",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!("Total events: {}", app.data.events.len())));
+            lines.push(Line::from("Use `/event <name>` in Command mode (/) to create an event."));
+        }
+        SectionKind::Projects => {
+            lines.push(Line::from(Span::styled(
+                "# Projects",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "Total projects: {}",
+                app.data.projects.len()
+            )));
+            lines.push(Line::from(
+                "Use `/project <name>` to create a project, or select a project/task and run `/task <name>`.",
+            ));
+        }
+    }
+    Text::from(lines)
+}
+
+/// Converts raw entity Markdown (with optional YAML frontmatter) into styled Ratatui `Text`.
+pub fn render_markdown_document(fallback_name: &str, raw: &str) -> Text<'static> {
+    let (fields, body) = parse_frontmatter(raw);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let title = fields
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(fallback_name);
+
+    lines.push(Line::from(Span::styled(
+        title.to_string(),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    let metadata_fields: Vec<&(String, String)> =
+        fields.iter().filter(|(k, _)| k != "name").collect();
+    if !metadata_fields.is_empty() {
+        for (key, val) in metadata_fields {
+            let label = format!("{}: ", capitalize_label(key));
+            let display_val = if val.is_empty() { "-" } else { val.as_str() };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{label:<13}"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(display_val.to_string(), Style::default().fg(Color::White)),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    for line in body.lines() {
+        lines.push(style_markdown_line(line));
+    }
+
+    Text::from(lines)
+}
+
+fn capitalize_label(key: &str) -> String {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn style_markdown_line(line: &str) -> Line<'static> {
+    let trimmed = line.trim_start();
+    if let Some(h) = trimmed.strip_prefix("### ") {
+        return Line::from(Span::styled(
+            h.to_string(),
+            Style::default()
+                .fg(Color::LightBlue)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(h) = trimmed.strip_prefix("## ") {
+        return Line::from(Span::styled(
+            h.to_string(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(h) = trimmed.strip_prefix("# ") {
+        return Line::from(Span::styled(
+            h.to_string(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        let indent_len = line.len() - trimmed.len();
+        let mut spans = vec![
+            Span::raw(" ".repeat(indent_len)),
+            Span::styled("• ", Style::default().fg(Color::Yellow)),
+        ];
+        spans.extend(parse_inline_spans(rest));
+        return Line::from(spans);
+    }
+
+    Line::from(parse_inline_spans(line))
+}
+
+/// Parses simple inline `` `code` `` and `**bold**` spans.
+fn parse_inline_spans(input: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+
+        match (next_code, next_bold) {
+            (Some(ci), Some(bi)) if ci < bi => {
+                if ci > 0 {
+                    spans.push(Span::raw(rest[..ci].to_string()));
+                }
+                let after = &rest[ci + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default().fg(Color::LightCyan),
+                    ));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::raw(rest[ci..].to_string()));
+                    break;
+                }
+            }
+            (_, Some(bi)) => {
+                if bi > 0 {
+                    spans.push(Span::raw(rest[..bi].to_string()));
+                }
+                let after = &rest[bi + 2..];
+                if let Some(end) = after.find("**") {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ));
+                    rest = &after[end + 2..];
+                } else {
+                    spans.push(Span::raw(rest[bi..].to_string()));
+                    break;
+                }
+            }
+            (Some(ci), None) => {
+                if ci > 0 {
+                    spans.push(Span::raw(rest[..ci].to_string()));
+                }
+                let after = &rest[ci + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default().fg(Color::LightCyan),
+                    ));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::raw(rest[ci..].to_string()));
+                    break;
+                }
+            }
+            (None, None) => {
+                spans.push(Span::raw(rest.to_string()));
+                break;
+            }
+        }
+    }
+
+    spans
+}

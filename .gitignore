@@ -1,0 +1,12 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime task/event data
+/.copitask/
+
+# Editor / OS files
+*.swp
+*.swo
+*~
+.DS_Store

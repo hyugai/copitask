@@ -1,0 +1,1753 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::commands::{
+    ParsedCommand, autocomplete_candidate, matching_commands, parse_command,
+};
+use crate::model::{
+    EntityRef, EventItem, ProjectItem, SectionKind, StoreData, TaskItem, TreeNodeId, TreeRow,
+};
+use crate::storage::{
+    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today,
+    parse_datetime_prefix, task_is_due_today,
+};
+
+/// Vim modal sub-states active only inside the right-hand Markdown editor (`/edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimMode {
+    Normal,
+    Insert,
+    Command,
+}
+
+impl VimMode {
+    pub fn badge(self) -> &'static str {
+        match self {
+            VimMode::Normal => "VIM NORMAL",
+            VimMode::Insert => "VIM INSERT",
+            VimMode::Command => "VIM CMD",
+        }
+    }
+}
+
+/// Modal interaction state matching the Vim-style workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppMode {
+    Normal,
+    Details,
+    Command,
+    Edit { vim_mode: VimMode },
+    ConfirmDelete { target: EntityRef, label: String },
+}
+
+/// Right-hand panel display mode (`Hidden`, `/details` read-only, or `/edit` Vim editor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelMode {
+    Hidden,
+    Details,
+    Edit,
+}
+
+/// Lightweight multi-line Vim modal buffer for `/edit` inside the right pane.
+#[derive(Debug, Clone, Default)]
+pub struct MarkdownEditor {
+    pub lines: Vec<String>,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub scroll_row: usize,
+    pub dirty: bool,
+    pub entity: Option<EntityRef>,
+    pub file_path: Option<PathBuf>,
+    pub pending_op: Option<char>,
+    pub ex_input: String,
+    undo_stack: Vec<(Vec<String>, usize, usize)>,
+}
+
+impl MarkdownEditor {
+    pub fn load(&mut self, entity: EntityRef, file_path: PathBuf, content: &str) {
+        let normalized = content.replace("\r\n", "\n");
+        let mut lines: Vec<String> = normalized.split('\n').map(ToString::to_string).collect();
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        self.lines = lines;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.scroll_row = 0;
+        self.dirty = false;
+        self.entity = Some(entity);
+        self.file_path = Some(file_path);
+        self.pending_op = None;
+        self.ex_input.clear();
+        self.undo_stack.clear();
+    }
+
+    pub fn text(&self) -> String {
+        let mut joined = self.lines.join("\n");
+        if !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo_stack
+            .push((self.lines.clone(), self.cursor_row, self.cursor_col));
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some((lines, row, col)) = self.undo_stack.pop() {
+            self.lines = lines;
+            self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+            self.cursor_col = col;
+            self.clamp_normal_col();
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn current_line_chars(&self) -> usize {
+        self.lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().count())
+            .unwrap_or(0)
+    }
+
+    pub fn clamp_normal_col(&mut self) {
+        let max_col = self.current_line_chars().saturating_sub(1);
+        self.cursor_col = self.cursor_col.min(max_col);
+    }
+
+    fn byte_index(line: &str, char_col: usize) -> usize {
+        line.char_indices()
+            .nth(char_col)
+            .map(|(idx, _)| idx)
+            .unwrap_or(line.len())
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if let Some(line) = self.lines.get_mut(self.cursor_row) {
+            let idx = Self::byte_index(line, self.cursor_col);
+            line.insert(idx, ch);
+            self.cursor_col += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn insert_tab(&mut self) {
+        self.insert_char(' ');
+        self.insert_char(' ');
+    }
+
+    pub fn newline(&mut self) {
+        if let Some(line) = self.lines.get_mut(self.cursor_row) {
+            let idx = Self::byte_index(line, self.cursor_col);
+            let tail = line.split_off(idx);
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+            self.lines.insert(self.cursor_row, tail);
+            self.dirty = true;
+        }
+    }
+
+    pub fn open_line_below(&mut self) {
+        self.push_undo();
+        self.cursor_row += 1;
+        self.cursor_col = 0;
+        self.lines.insert(self.cursor_row, String::new());
+        self.dirty = true;
+    }
+
+    pub fn open_line_above(&mut self) {
+        self.push_undo();
+        self.cursor_col = 0;
+        self.lines.insert(self.cursor_row, String::new());
+        self.dirty = true;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor_col > 0 {
+            if let Some(line) = self.lines.get_mut(self.cursor_row) {
+                let remove_at = Self::byte_index(line, self.cursor_col - 1);
+                line.remove(remove_at);
+                self.cursor_col -= 1;
+                self.dirty = true;
+            }
+        } else if self.cursor_row > 0 {
+            let current = self.lines.remove(self.cursor_row);
+            self.cursor_row -= 1;
+            let prev_len = self.lines[self.cursor_row].chars().count();
+            self.lines[self.cursor_row].push_str(&current);
+            self.cursor_col = prev_len;
+            self.dirty = true;
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let len = self.current_line_chars();
+        if self.cursor_col < len {
+            if let Some(line) = self.lines.get_mut(self.cursor_row) {
+                let remove_at = Self::byte_index(line, self.cursor_col);
+                line.remove(remove_at);
+                self.dirty = true;
+            }
+        } else if self.cursor_row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.cursor_row + 1);
+            self.lines[self.cursor_row].push_str(&next);
+            self.dirty = true;
+        }
+    }
+
+    pub fn delete_char_normal(&mut self) {
+        let len = self.current_line_chars();
+        if len == 0 {
+            return;
+        }
+        self.push_undo();
+        if let Some(line) = self.lines.get_mut(self.cursor_row) {
+            let remove_at = Self::byte_index(line, self.cursor_col);
+            line.remove(remove_at);
+            self.dirty = true;
+        }
+        self.clamp_normal_col();
+    }
+
+    pub fn delete_line(&mut self) {
+        self.push_undo();
+        if self.lines.len() <= 1 {
+            self.lines[0].clear();
+            self.cursor_col = 0;
+        } else {
+            self.lines.remove(self.cursor_row);
+            if self.cursor_row >= self.lines.len() {
+                self.cursor_row = self.lines.len() - 1;
+            }
+            self.clamp_normal_col();
+        }
+        self.dirty = true;
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor_col > 0 {
+            self.cursor_col -= 1;
+        } else if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            self.cursor_col = self.current_line_chars();
+        }
+    }
+
+    pub fn move_left_normal(&mut self) {
+        self.cursor_col = self.cursor_col.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.current_line_chars();
+        if self.cursor_col < len {
+            self.cursor_col += 1;
+        } else if self.cursor_row + 1 < self.lines.len() {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+        }
+    }
+
+    pub fn move_right_normal(&mut self) {
+        let max_col = self.current_line_chars().saturating_sub(1);
+        if self.cursor_col < max_col {
+            self.cursor_col += 1;
+        }
+    }
+
+    pub fn move_up(&mut self, normal: bool) {
+        if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            if normal {
+                self.clamp_normal_col();
+            } else {
+                self.cursor_col = self.cursor_col.min(self.current_line_chars());
+            }
+        }
+    }
+
+    pub fn move_down(&mut self, normal: bool) {
+        if self.cursor_row + 1 < self.lines.len() {
+            self.cursor_row += 1;
+            if normal {
+                self.clamp_normal_col();
+            } else {
+                self.cursor_col = self.cursor_col.min(self.current_line_chars());
+            }
+        }
+    }
+
+    pub fn move_word_forward(&mut self) {
+        let chars: Vec<char> = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().collect())
+            .unwrap_or_default();
+        let mut col = self.cursor_col;
+
+        if col < chars.len() {
+            let start_word = is_word_char(chars[col]);
+            while col < chars.len() && is_word_char(chars[col]) == start_word && !chars[col].is_whitespace() {
+                col += 1;
+            }
+            while col < chars.len() && chars[col].is_whitespace() {
+                col += 1;
+            }
+        }
+
+        if col < chars.len() {
+            self.cursor_col = col;
+        } else if self.cursor_row + 1 < self.lines.len() {
+            self.cursor_row += 1;
+            self.cursor_col = self.first_non_whitespace_col();
+            self.clamp_normal_col();
+        } else {
+            self.clamp_normal_col();
+        }
+    }
+
+    pub fn move_word_backward(&mut self) {
+        if self.cursor_col == 0 {
+            if self.cursor_row > 0 {
+                self.cursor_row -= 1;
+                self.cursor_col = self.current_line_chars().saturating_sub(1);
+            }
+            return;
+        }
+
+        let chars: Vec<char> = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().collect())
+            .unwrap_or_default();
+        let mut col = self.cursor_col.min(chars.len().saturating_sub(1));
+        col = col.saturating_sub(1);
+        while col > 0 && chars[col].is_whitespace() {
+            col -= 1;
+        }
+        if !chars.is_empty() && !chars[col].is_whitespace() {
+            let kind = is_word_char(chars[col]);
+            while col > 0 && !chars[col - 1].is_whitespace() && is_word_char(chars[col - 1]) == kind {
+                col -= 1;
+            }
+        }
+        self.cursor_col = col;
+    }
+
+    pub fn first_non_whitespace_col(&self) -> usize {
+        self.lines
+            .get(self.cursor_row)
+            .and_then(|l| l.chars().position(|c| !c.is_whitespace()))
+            .unwrap_or(0)
+    }
+
+    pub fn home(&mut self) {
+        self.cursor_col = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor_col = self.current_line_chars();
+    }
+
+    pub fn end_normal(&mut self) {
+        self.cursor_col = self.current_line_chars().saturating_sub(1);
+    }
+
+    /// Ensures the editor viewport keeps `cursor_row` visible for a given pane height.
+    pub fn ensure_visible(&mut self, viewport_height: usize) {
+        if viewport_height == 0 {
+            return;
+        }
+        if self.cursor_row < self.scroll_row {
+            self.scroll_row = self.cursor_row;
+        } else if self.cursor_row >= self.scroll_row + viewport_height {
+            self.scroll_row = self.cursor_row + 1 - viewport_height;
+        }
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Complete application state for `copitask`.
+pub struct AppState {
+    pub storage: Storage,
+    pub data: StoreData,
+    pub today: NaiveDate,
+    pub mode: AppMode,
+    pub panel_mode: PanelMode,
+    pub expanded: HashSet<TreeNodeId>,
+    pub rows: Vec<TreeRow>,
+    pub selected_index: usize,
+    pub details_scroll: u16,
+    pub command_input: String,
+    pub command_cursor: usize,
+    pub status_message: Option<(String, bool)>,
+    pub pending_g: bool,
+    pub editor: MarkdownEditor,
+    pub should_quit: bool,
+}
+
+impl AppState {
+    pub fn load(storage: Storage) -> Result<Self> {
+        Self::load_with_date(storage, Local::now().date_naive())
+    }
+
+    pub fn load_with_date(storage: Storage, today: NaiveDate) -> Result<Self> {
+        let data = storage.load_all_with_date(today)?;
+        let mut expanded = HashSet::new();
+        expanded.insert(TreeNodeId::Section(SectionKind::Todays));
+        expanded.insert(TreeNodeId::Section(SectionKind::Events));
+        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+
+        let mut app = Self {
+            storage,
+            data,
+            today,
+            mode: AppMode::Normal,
+            panel_mode: PanelMode::Hidden,
+            expanded,
+            rows: Vec::new(),
+            selected_index: 0,
+            details_scroll: 0,
+            command_input: String::new(),
+            command_cursor: 0,
+            status_message: None,
+            pending_g: false,
+            editor: MarkdownEditor::default(),
+            should_quit: false,
+        };
+        app.rebuild_rows(None);
+        Ok(app)
+    }
+
+    pub fn selected_row(&self) -> Option<&TreeRow> {
+        self.rows.get(self.selected_index)
+    }
+
+    pub fn selected_entity(&self) -> Option<&EntityRef> {
+        self.selected_row().and_then(|r| r.id.entity_ref())
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error));
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+    }
+
+    /// Rebuilds the flattened visible tree rows while trying to preserve selection.
+    pub fn rebuild_rows(&mut self, preferred_selection: Option<TreeNodeId>) {
+        let previous_id = preferred_selection.or_else(|| self.selected_row().map(|r| r.id.clone()));
+        let mut rows = Vec::new();
+
+        // 1. todays section
+        let todays_id = TreeNodeId::Section(SectionKind::Todays);
+        let todays_items = self.collect_todays_items();
+        let todays_expanded = self.expanded.contains(&todays_id);
+        rows.push(TreeRow {
+            id: todays_id,
+            name: SectionKind::Todays.label().to_string(),
+            depth: 0,
+            has_children: !todays_items.is_empty(),
+            expanded: todays_expanded,
+        });
+        if todays_expanded {
+            for (entity_ref, name) in todays_items {
+                rows.push(TreeRow {
+                    id: TreeNodeId::InTodays(entity_ref),
+                    name,
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                });
+            }
+        }
+
+        // 2. events section
+        let events_id = TreeNodeId::Section(SectionKind::Events);
+        let events_expanded = self.expanded.contains(&events_id);
+        rows.push(TreeRow {
+            id: events_id,
+            name: SectionKind::Events.label().to_string(),
+            depth: 0,
+            has_children: !self.data.events.is_empty(),
+            expanded: events_expanded,
+        });
+        if events_expanded {
+            for event in &self.data.events {
+                rows.push(TreeRow {
+                    id: TreeNodeId::Entity(EntityRef::Event {
+                        slug: event.slug.clone(),
+                    }),
+                    name: event.name.clone(),
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                });
+            }
+        }
+
+        // 3. projects section
+        let projects_id = TreeNodeId::Section(SectionKind::Projects);
+        let projects_expanded = self.expanded.contains(&projects_id);
+        rows.push(TreeRow {
+            id: projects_id,
+            name: SectionKind::Projects.label().to_string(),
+            depth: 0,
+            has_children: !self.data.projects.is_empty(),
+            expanded: projects_expanded,
+        });
+        if projects_expanded {
+            for project in &self.data.projects {
+                let project_id = TreeNodeId::Entity(EntityRef::Project {
+                    slug: project.slug.clone(),
+                });
+                let project_expanded = self.expanded.contains(&project_id);
+                rows.push(TreeRow {
+                    id: project_id,
+                    name: project.name.clone(),
+                    depth: 1,
+                    has_children: !project.tasks.is_empty(),
+                    expanded: project_expanded,
+                });
+                if project_expanded {
+                    for task in &project.tasks {
+                        self.push_task_rows(&project.slug, Vec::new(), task, 2, &mut rows);
+                    }
+                }
+            }
+        }
+
+        self.rows = rows;
+        if self.rows.is_empty() {
+            self.selected_index = 0;
+            return;
+        }
+
+        if let Some(target) = previous_id {
+            if let Some(pos) = self.rows.iter().position(|r| r.id == target) {
+                self.selected_index = pos;
+                return;
+            }
+            if let Some(target_entity) = target.entity_ref()
+                && let Some(pos) = self
+                    .rows
+                    .iter()
+                    .position(|r| r.id.entity_ref() == Some(target_entity))
+            {
+                self.selected_index = pos;
+                return;
+            }
+        }
+
+        self.selected_index = self.selected_index.min(self.rows.len() - 1);
+    }
+
+    fn push_task_rows(
+        &self,
+        project_slug: &str,
+        mut parent_path: Vec<String>,
+        task: &TaskItem,
+        depth: usize,
+        out: &mut Vec<TreeRow>,
+    ) {
+        parent_path.push(task.slug.clone());
+        let id = TreeNodeId::Entity(EntityRef::Task {
+            project: project_slug.to_string(),
+            path: parent_path.clone(),
+        });
+        let expanded = self.expanded.contains(&id);
+        out.push(TreeRow {
+            id,
+            name: task.name.clone(),
+            depth,
+            has_children: !task.subtasks.is_empty(),
+            expanded,
+        });
+        if expanded {
+            for sub in &task.subtasks {
+                self.push_task_rows(project_slug, parent_path.clone(), sub, depth + 1, out);
+            }
+        }
+    }
+
+    fn collect_todays_items(&self) -> Vec<(EntityRef, String)> {
+        let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
+        for event in &self.data.events {
+            if event_is_today(event, self.today) {
+                items.push((
+                    effective_event_datetime(event, self.today),
+                    EntityRef::Event {
+                        slug: event.slug.clone(),
+                    },
+                    event.name.clone(),
+                ));
+            }
+        }
+        for project in &self.data.projects {
+            for task in &project.tasks {
+                collect_todays_tasks(&project.slug, Vec::new(), task, self.today, &mut items);
+            }
+        }
+        items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
+        items
+            .into_iter()
+            .map(|(_, entity, name)| (entity, name))
+            .collect()
+    }
+
+    pub fn reload_from_disk(&mut self, preferred_selection: Option<TreeNodeId>) -> Result<()> {
+        self.data = self.storage.load_all_with_date(self.today)?;
+        self.rebuild_rows(preferred_selection);
+        Ok(())
+    }
+
+    pub fn find_event(&self, slug: &str) -> Option<&EventItem> {
+        self.data.events.iter().find(|e| e.slug == slug)
+    }
+
+    pub fn find_project(&self, slug: &str) -> Option<&ProjectItem> {
+        self.data.projects.iter().find(|p| p.slug == slug)
+    }
+
+    pub fn find_task(&self, project_slug: &str, path: &[String]) -> Option<&TaskItem> {
+        let project = self.find_project(project_slug)?;
+        let mut current_list = &project.tasks;
+        let mut found: Option<&TaskItem> = None;
+        for slug in path {
+            let item = current_list.iter().find(|t| t.slug == *slug)?;
+            found = Some(item);
+            current_list = &item.subtasks;
+        }
+        found
+    }
+
+    /// Returns display name and raw Markdown for an `EntityRef`.
+    pub fn entity_details(&self, entity: &EntityRef) -> Option<(&str, &PathBuf, &str)> {
+        match entity {
+            EntityRef::Event { slug } => self
+                .find_event(slug)
+                .map(|e| (e.name.as_str(), &e.file_path, e.raw_markdown.as_str())),
+            EntityRef::Project { slug } => self
+                .find_project(slug)
+                .map(|p| (p.name.as_str(), &p.file_path, p.raw_markdown.as_str())),
+            EntityRef::Task { project, path } => self
+                .find_task(project, path)
+                .map(|t| (t.name.as_str(), &t.file_path, t.raw_markdown.as_str())),
+        }
+    }
+
+    /// Returns a human-readable path breadcrumb for the status bar.
+    pub fn target_breadcrumb(&self) -> String {
+        let Some(row) = self.selected_row() else {
+            return "none".to_string();
+        };
+        match &row.id {
+            TreeNodeId::Section(sec) => sec.label().to_string(),
+            TreeNodeId::InTodays(entity) => {
+                format!("todays > {}", self.entity_breadcrumb(entity))
+            }
+            TreeNodeId::Entity(entity) => self.entity_breadcrumb(entity),
+        }
+    }
+
+    fn entity_breadcrumb(&self, entity: &EntityRef) -> String {
+        match entity {
+            EntityRef::Event { slug } => {
+                let name = self.find_event(slug).map(|e| e.name.as_str()).unwrap_or(slug);
+                format!("events > {name}")
+            }
+            EntityRef::Project { slug } => {
+                let name = self
+                    .find_project(slug)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(slug);
+                format!("projects > {name}")
+            }
+            EntityRef::Task { project, path } => {
+                let mut parts = vec!["projects".to_string()];
+                if let Some(proj) = self.find_project(project) {
+                    parts.push(proj.name.clone());
+                    let mut list = &proj.tasks;
+                    for slug in path {
+                        if let Some(task) = list.iter().find(|t| t.slug == *slug) {
+                            parts.push(task.name.clone());
+                            list = &task.subtasks;
+                        } else {
+                            parts.push(slug.clone());
+                            break;
+                        }
+                    }
+                } else {
+                    parts.push(project.clone());
+                    parts.extend(path.iter().cloned());
+                }
+                parts.join(" > ")
+            }
+        }
+    }
+
+    fn focus_mode(&self) -> AppMode {
+        if self.panel_mode == PanelMode::Details {
+            AppMode::Details
+        } else {
+            AppMode::Normal
+        }
+    }
+
+    /// Handles a keyboard event according to the active `AppMode`.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        match self.mode.clone() {
+            AppMode::Normal => self.handle_normal_key(key),
+            AppMode::Details => self.handle_details_key(key),
+            AppMode::Command => self.handle_command_key(key),
+            AppMode::Edit { vim_mode } => self.handle_edit_key(key, vim_mode),
+            AppMode::ConfirmDelete { target, label } => {
+                self.handle_confirm_delete_key(key, target, label)
+            }
+        }
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let mods = key.modifiers;
+
+        if code != KeyCode::Char('g') {
+            self.pending_g = false;
+        }
+
+        match (code, mods) {
+            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                self.move_selection(1);
+            }
+            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                self.move_selection(-1);
+            }
+            (KeyCode::Char('l'), KeyModifiers::NONE)
+            | (KeyCode::Right, _)
+            | (KeyCode::Enter, _) => {
+                self.expand_or_toggle_selected(code == KeyCode::Enter);
+            }
+            (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                self.collapse_or_parent();
+            }
+            (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                if self.pending_g {
+                    self.selected_index = 0;
+                    self.details_scroll = 0;
+                    self.pending_g = false;
+                } else {
+                    self.pending_g = true;
+                }
+            }
+            (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::Char('G'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    self.selected_index = self.rows.len() - 1;
+                    self.details_scroll = 0;
+                }
+            }
+            (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
+                self.enter_command_mode("/");
+            }
+            (KeyCode::Char('q'), KeyModifiers::NONE) => {
+                self.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_details_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let mods = key.modifiers;
+
+        if code != KeyCode::Char('g') {
+            self.pending_g = false;
+        }
+
+        match (code, mods) {
+            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                self.details_scroll = self.details_scroll.saturating_add(1);
+            }
+            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                self.details_scroll = self.details_scroll.saturating_sub(1);
+            }
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _) => {
+                self.details_scroll = self.details_scroll.saturating_add(5);
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) | (KeyCode::PageUp, _) => {
+                self.details_scroll = self.details_scroll.saturating_sub(5);
+            }
+            (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                if self.pending_g {
+                    self.details_scroll = 0;
+                    self.pending_g = false;
+                } else {
+                    self.pending_g = true;
+                }
+            }
+            (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::Char('G'), KeyModifiers::NONE) => {
+                self.details_scroll = u16::MAX;
+            }
+            (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
+                self.enter_command_mode("/");
+            }
+            (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+                self.panel_mode = PanelMode::Hidden;
+                self.mode = AppMode::Normal;
+                self.details_scroll = 0;
+                self.pending_g = false;
+                self.clear_status();
+            }
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max_idx = self.rows.len() - 1;
+        let next = if delta < 0 {
+            self.selected_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.selected_index + delta as usize).min(max_idx)
+        };
+        if next != self.selected_index {
+            self.selected_index = next;
+            self.details_scroll = 0;
+        }
+    }
+
+    fn expand_or_toggle_selected(&mut self, toggle_if_open: bool) {
+        let Some(row) = self.selected_row().cloned() else {
+            return;
+        };
+        if !row.has_children {
+            return;
+        }
+        if self.expanded.contains(&row.id) {
+            if toggle_if_open {
+                self.expanded.remove(&row.id);
+                self.rebuild_rows(Some(row.id));
+            }
+        } else {
+            self.expanded.insert(row.id.clone());
+            self.rebuild_rows(Some(row.id));
+        }
+    }
+
+    fn collapse_or_parent(&mut self) {
+        let Some(row) = self.selected_row().cloned() else {
+            return;
+        };
+        if row.has_children && self.expanded.contains(&row.id) {
+            self.expanded.remove(&row.id);
+            self.rebuild_rows(Some(row.id));
+            return;
+        }
+        if row.depth == 0 {
+            return;
+        }
+        for idx in (0..self.selected_index).rev() {
+            if self.rows[idx].depth < row.depth {
+                self.selected_index = idx;
+                self.details_scroll = 0;
+                break;
+            }
+        }
+    }
+
+    fn enter_command_mode(&mut self, initial: &str) {
+        self.mode = AppMode::Command;
+        self.command_input = initial.to_string();
+        self.command_cursor = self.command_input.chars().count();
+        self.clear_status();
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.command_input.clear();
+                self.command_cursor = 0;
+                self.mode = self.focus_mode();
+            }
+            KeyCode::Enter => {
+                if let Some(spec) = autocomplete_candidate(&self.command_input) {
+                    self.command_input = format!("{} ", spec.name);
+                    self.command_cursor = self.command_input.chars().count();
+                    return;
+                }
+                let raw = self.command_input.clone();
+                self.command_input.clear();
+                self.command_cursor = 0;
+                self.mode = self.focus_mode();
+                self.execute_command_line(&raw);
+            }
+            KeyCode::Tab => {
+                let matches = matching_commands(&self.command_input);
+                if let Some(first) = matches.first() {
+                    self.command_input = format!("{} ", first.name);
+                    self.command_cursor = self.command_input.chars().count();
+                }
+            }
+            KeyCode::Backspace => {
+                if self.command_cursor > 0 {
+                    let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor - 1);
+                    self.command_input.remove(idx);
+                    self.command_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.command_input.chars().count();
+                if self.command_cursor < len {
+                    let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor);
+                    self.command_input.remove(idx);
+                }
+            }
+            KeyCode::Left => {
+                self.command_cursor = self.command_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let len = self.command_input.chars().count();
+                self.command_cursor = (self.command_cursor + 1).min(len);
+            }
+            KeyCode::Home => {
+                self.command_cursor = 0;
+            }
+            KeyCode::End => {
+                self.command_cursor = self.command_input.chars().count();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor);
+                self.command_input.insert(idx, ch);
+                self.command_cursor += 1;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn execute_command_line(&mut self, raw: &str) {
+        let parsed = match parse_command(raw) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.set_status(err, true);
+                return;
+            }
+        };
+
+        match parsed {
+            ParsedCommand::Project(name) => match self.storage.create_project(&name) {
+                Ok(entity) => {
+                    self.expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+                    let node_id = TreeNodeId::Entity(entity);
+                    self.expanded.insert(node_id.clone());
+                    if let Err(err) = self.reload_from_disk(Some(node_id)) {
+                        self.set_status(format!("Created project, reload failed: {err}"), true);
+                    } else {
+                        self.panel_mode = PanelMode::Hidden;
+                        self.mode = AppMode::Normal;
+                        self.set_status(format!("Created project \"{name}\""), false);
+                    }
+                }
+                Err(err) => self.set_status(err.to_string(), true),
+            },
+            ParsedCommand::Event(name) => match self.storage.create_event(&name) {
+                Ok(entity) => {
+                    self.expanded.insert(TreeNodeId::Section(SectionKind::Events));
+                    let node_id = TreeNodeId::Entity(entity);
+                    if let Err(err) = self.reload_from_disk(Some(node_id)) {
+                        self.set_status(format!("Created event, reload failed: {err}"), true);
+                    } else {
+                        self.panel_mode = PanelMode::Hidden;
+                        self.mode = AppMode::Normal;
+                        self.set_status(format!("Created event \"{name}\""), false);
+                    }
+                }
+                Err(err) => self.set_status(err.to_string(), true),
+            },
+            ParsedCommand::Task(name) => {
+                let target = self.selected_entity().cloned();
+                match target {
+                    Some(EntityRef::Project { slug }) => {
+                        self.create_task_under(&slug, &[], &name);
+                    }
+                    Some(EntityRef::Task { project, path }) => {
+                        self.create_task_under(&project, &path, &name);
+                    }
+                    _ => {
+                        self.set_status("Select a project or task first", true);
+                    }
+                }
+            }
+            ParsedCommand::Details => {
+                if self.selected_row().is_none() {
+                    self.set_status("No item selected", true);
+                    return;
+                }
+                self.panel_mode = PanelMode::Details;
+                self.mode = AppMode::Details;
+                self.details_scroll = 0;
+                self.pending_g = false;
+                self.set_status("Read-only details (Esc/q to close)", false);
+            }
+            ParsedCommand::Edit => {
+                let Some(entity) = self.selected_entity().cloned() else {
+                    self.set_status("Select an event, project, or task to edit", true);
+                    return;
+                };
+                let Some((_, path, raw_md)) = self.entity_details(&entity) else {
+                    self.set_status("Selected entity could not be loaded", true);
+                    return;
+                };
+                let path = path.clone();
+                let raw_md = raw_md.to_string();
+                self.editor.load(entity, path, &raw_md);
+                self.panel_mode = PanelMode::Edit;
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                self.set_status("Vim editor (i insert, :w save, :wq save & exit)", false);
+            }
+            ParsedCommand::Del => {
+                let Some(entity) = self.selected_entity().cloned() else {
+                    self.set_status("Select an event, project, or task to delete", true);
+                    return;
+                };
+                let label = self
+                    .entity_details(&entity)
+                    .map(|(name, _, _)| name.to_string())
+                    .unwrap_or_else(|| "item".to_string());
+                self.mode = AppMode::ConfirmDelete {
+                    target: entity,
+                    label,
+                };
+                self.clear_status();
+            }
+        }
+    }
+
+    fn create_task_under(&mut self, project_slug: &str, parent_path: &[String], name: &str) {
+        match self.storage.create_task(project_slug, parent_path, name) {
+            Ok(entity) => {
+                self.expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+                self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+                    slug: project_slug.to_string(),
+                }));
+                for len in 1..=parent_path.len() {
+                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Task {
+                        project: project_slug.to_string(),
+                        path: parent_path[..len].to_vec(),
+                    }));
+                }
+
+                let node_id = TreeNodeId::Entity(entity);
+                if let Err(err) = self.reload_from_disk(Some(node_id)) {
+                    self.set_status(format!("Created task, reload failed: {err}"), true);
+                } else {
+                    self.panel_mode = PanelMode::Hidden;
+                    self.mode = AppMode::Normal;
+                    self.set_status(format!("Created task \"{name}\""), false);
+                }
+            }
+            Err(err) => self.set_status(err.to_string(), true),
+        }
+    }
+
+    fn handle_edit_key(&mut self, key: KeyEvent, vim_mode: VimMode) {
+        match vim_mode {
+            VimMode::Normal => self.handle_vim_normal_key(key),
+            VimMode::Insert => self.handle_vim_insert_key(key),
+            VimMode::Command => self.handle_vim_command_key(key),
+        }
+    }
+
+    fn handle_vim_normal_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let mods = key.modifiers;
+
+        if let Some(pending) = self.editor.pending_op.take() {
+            match (pending, code) {
+                ('g', KeyCode::Char('g')) => {
+                    self.editor.cursor_row = 0;
+                    self.editor.clamp_normal_col();
+                    return;
+                }
+                ('d', KeyCode::Char('d')) => {
+                    self.editor.delete_line();
+                    self.clear_status();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match (code, mods) {
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                self.save_editor();
+            }
+            (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                self.editor.move_left_normal();
+            }
+            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                self.editor.move_down(true);
+            }
+            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                self.editor.move_up(true);
+            }
+            (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
+                self.editor.move_right_normal();
+            }
+            (KeyCode::Char('w'), KeyModifiers::NONE) => {
+                self.editor.move_word_forward();
+            }
+            (KeyCode::Char('b'), KeyModifiers::NONE) => {
+                self.editor.move_word_backward();
+            }
+            (KeyCode::Char('0'), KeyModifiers::NONE) | (KeyCode::Home, _) => {
+                self.editor.home();
+            }
+            (KeyCode::Char('$'), _) | (KeyCode::End, _) => {
+                self.editor.end_normal();
+            }
+            (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some('g');
+            }
+            (KeyCode::Char('G'), _) => {
+                self.editor.cursor_row = self.editor.lines.len().saturating_sub(1);
+                self.editor.clamp_normal_col();
+            }
+            (KeyCode::Char('x'), KeyModifiers::NONE) => {
+                self.editor.delete_char_normal();
+                self.clear_status();
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some('d');
+            }
+            (KeyCode::Char('u'), KeyModifiers::NONE) => {
+                if self.editor.undo() {
+                    self.set_status("Undid change", false);
+                } else {
+                    self.set_status("Already at oldest change", false);
+                }
+            }
+            (KeyCode::Char('i'), KeyModifiers::NONE) => {
+                self.editor.push_undo();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('a'), KeyModifiers::NONE) => {
+                self.editor.push_undo();
+                if self.editor.current_line_chars() > 0 {
+                    self.editor.cursor_col += 1;
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('I'), _) => {
+                self.editor.push_undo();
+                self.editor.cursor_col = self.editor.first_non_whitespace_col();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('A'), _) => {
+                self.editor.push_undo();
+                self.editor.end();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => {
+                self.editor.open_line_below();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('O'), _) => {
+                self.editor.open_line_above();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char(':'), _) => {
+                self.editor.ex_input.clear();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Command,
+                };
+                self.clear_status();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_vim_insert_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                self.save_editor();
+            }
+            (KeyCode::Esc, _) => {
+                if self.editor.cursor_col > 0 {
+                    self.editor.cursor_col -= 1;
+                }
+                self.editor.clamp_normal_col();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Enter, _) => self.editor.newline(),
+            (KeyCode::Tab, _) => self.editor.insert_tab(),
+            (KeyCode::Backspace, _) => self.editor.backspace(),
+            (KeyCode::Delete, _) => self.editor.delete(),
+            (KeyCode::Left, _) => self.editor.move_left(),
+            (KeyCode::Right, _) => self.editor.move_right(),
+            (KeyCode::Up, _) => self.editor.move_up(false),
+            (KeyCode::Down, _) => self.editor.move_down(false),
+            (KeyCode::Home, _) => self.editor.home(),
+            (KeyCode::End, _) => self.editor.end(),
+            (KeyCode::Char(ch), m) if !m.contains(KeyModifiers::CONTROL) => {
+                self.editor.insert_char(ch);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_vim_command_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.editor.ex_input.clear();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+            }
+            KeyCode::Enter => {
+                let cmd = self.editor.ex_input.trim().to_string();
+                self.editor.ex_input.clear();
+                self.execute_vim_ex_command(&cmd);
+            }
+            KeyCode::Backspace => {
+                if self.editor.ex_input.pop().is_none() {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.editor.ex_input.push(ch);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_vim_ex_command(&mut self, cmd: &str) {
+        match cmd {
+            "w" | "write" => {
+                self.save_editor();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+            }
+            "q" | "quit" | "/details" => {
+                if self.editor.dirty {
+                    self.set_status(
+                        "No write since last change (use :q! to discard or :wq to save)",
+                        true,
+                    );
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                } else {
+                    self.exit_edit_to_details("Read-only details mode");
+                }
+            }
+            "q!" | "quit!" | "/details!" => {
+                self.exit_edit_to_details("Discarded unsaved edits");
+            }
+            "wq" | "x" => {
+                if self.save_editor() {
+                    self.exit_edit_to_details("Saved markdown");
+                } else {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                }
+            }
+            "" => {
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+            }
+            other => {
+                self.set_status(format!("Not an editor command: :{other}"), true);
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+            }
+        }
+    }
+
+    fn exit_edit_to_details(&mut self, status: &str) {
+        self.panel_mode = PanelMode::Details;
+        self.mode = AppMode::Details;
+        self.details_scroll = 0;
+        self.pending_g = false;
+        self.editor.pending_op = None;
+        self.editor.ex_input.clear();
+        self.set_status(status, false);
+    }
+
+    fn save_editor(&mut self) -> bool {
+        let Some(path) = self.editor.file_path.clone() else {
+            return false;
+        };
+        let content = self.editor.text();
+        if let Err(err) = self.storage.save_markdown(&path, &content) {
+            self.set_status(format!("Save failed: {err}"), true);
+            return false;
+        }
+        self.editor.dirty = false;
+        let preferred = self.selected_row().map(|r| r.id.clone());
+        if let Err(err) = self.reload_from_disk(preferred) {
+            self.set_status(format!("Saved, reload failed: {err}"), true);
+            return false;
+        }
+        self.set_status("Saved markdown", false);
+        true
+    }
+
+    fn handle_confirm_delete_key(&mut self, key: KeyEvent, target: EntityRef, label: String) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Err(err) = self.storage.delete_entity(&target) {
+                    self.set_status(format!("Delete failed: {err}"), true);
+                    self.mode = self.focus_mode();
+                    return;
+                }
+                let fallback_idx = self.selected_index.saturating_sub(1);
+                if let Err(err) = self.reload_from_disk(None) {
+                    self.set_status(format!("Deleted, reload failed: {err}"), true);
+                } else {
+                    if !self.rows.is_empty() {
+                        self.selected_index = fallback_idx.min(self.rows.len() - 1);
+                    }
+                    self.details_scroll = 0;
+                    self.set_status(format!("Deleted \"{label}\""), false);
+                }
+                self.panel_mode = PanelMode::Hidden;
+                self.mode = AppMode::Normal;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.mode = self.focus_mode();
+                self.set_status("Delete cancelled", false);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_todays_tasks(
+    project_slug: &str,
+    mut parent_path: Vec<String>,
+    task: &TaskItem,
+    today: NaiveDate,
+    out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
+) {
+    parent_path.push(task.slug.clone());
+    if task_is_due_today(task, today) {
+        out.push((
+            parse_datetime_prefix(&task.due),
+            EntityRef::Task {
+                project: project_slug.to_string(),
+                path: parent_path.clone(),
+            },
+            task.name.clone(),
+        ));
+    }
+    for sub in &task.subtasks {
+        collect_todays_tasks(project_slug, parent_path.clone(), sub, today, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "copitask_app_test_{prefix}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_str(app: &mut AppState, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+    }
+
+    #[test]
+    fn vim_navigation_and_crud_workflow() {
+        let tmp = TempDir::new("workflow");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Initially 3 root sections: todays, events, projects (right panel hidden)
+        assert_eq!(app.rows.len(), 3);
+        assert_eq!(app.panel_mode, PanelMode::Hidden);
+        assert_eq!(app.selected_row().unwrap().name, "todays");
+
+        // Move down with j into events, try /task (should error)
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_row().unwrap().name, "events");
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        type_str(&mut app, "task Invalid");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.status_message.as_ref().unwrap().1);
+
+        // Create project via Command mode
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project Backend");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.selected_row().unwrap().name, "Backend");
+
+        // Create task under selected project
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "task Auth API");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.selected_row().unwrap().name, "Auth API");
+
+        // Create nested subtask under selected task
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "task OAuth Tokens");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
+
+        // Edit subtask via right-pane Vim editor (`j j A <date> Esc :wq`)
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "edit");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+        assert_eq!(app.panel_mode, PanelMode::Edit);
+
+        // Move in VimNormal to `due:` line (row 2), append with `A`, Esc -> VimNormal, `:wq`
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        type_str(&mut app, " 2026-12-17");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+        app.handle_key(key(KeyCode::Char(':')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Command
+            }
+        );
+        type_str(&mut app, "wq");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.editor.dirty);
+        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+
+        // Close right details panel with Esc, then jump to top with gg and move to todays child
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Hidden);
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.selected_row().unwrap().name, "todays");
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
+
+        // Delete subtask while selected from todays
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "del");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, AppMode::ConfirmDelete { .. }));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.data.projects[0].tasks[0].subtasks.is_empty());
+    }
+
+    #[test]
+    fn vim_right_pane_motions_operators_and_ex_commands() {
+        let tmp = TempDir::new("vim_ops");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Standup");
+        app.execute_command_line("/edit");
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+
+        // Jump to last line with G, open line below with o, type note, Esc, undo with u
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Char('o')));
+        type_str(&mut app, "- temp line");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.editor.dirty);
+        assert!(app.editor.text().contains("- temp line"));
+
+        // `:q` while dirty should refuse and return to VimNormal with error
+        app.handle_key(key(KeyCode::Char(':')));
+        type_str(&mut app, "q");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+        assert!(app.status_message.as_ref().unwrap().1);
+
+        // `dd` deletes current line, `u` undoes it, `:q!` discards all changes
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(!app.editor.text().contains("- temp line"));
+        app.handle_key(key(KeyCode::Char('u')));
+        assert!(app.editor.text().contains("- temp line"));
+
+        // Test word forward/backward (`w` / `b`) and char delete (`x`)
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.editor.cursor_col, 2);
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(app.editor.text().contains("- emp line"));
+        app.handle_key(key(KeyCode::Char('u')));
+        app.handle_key(key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.editor.cursor_col, 2);
+
+        app.handle_key(key(KeyCode::Char(':')));
+        type_str(&mut app, "q!");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        // Reloaded event should not contain discarded line
+        assert!(!app.data.events[0].raw_markdown.contains("- temp line"));
+        // Pressing q in Details closes right panel without quitting app
+        app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Hidden);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn details_opens_focuses_scrolls_and_closes_right_panel() {
+        let tmp = TempDir::new("details_focus");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Design Sync");
+        assert_eq!(app.panel_mode, PanelMode::Hidden);
+        assert_eq!(app.mode, AppMode::Normal);
+
+        // /details opens the right panel and focuses it
+        app.execute_command_line("/details");
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.details_scroll, 0);
+
+        // Scrolling inside focused Details mode
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.details_scroll, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.details_scroll, 6);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.details_scroll, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.details_scroll, 0);
+
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.details_scroll, u16::MAX);
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.details_scroll, 0);
+
+        // Command mode Esc from Details returns to Details
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Details);
+
+        // Deleting from Details closes the panel back to Normal
+        app.execute_command_line("/del");
+        assert!(matches!(app.mode, AppMode::ConfirmDelete { .. }));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.panel_mode, PanelMode::Hidden);
+        assert!(app.data.events.is_empty());
+    }
+
+    #[test]
+    fn command_enter_completes_longest_match_with_space_then_confirms() {
+        let tmp = TempDir::new("cmd_enter_complete");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Typing /de + Enter -> completes to "/details " and stays in Command mode
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "de");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_input, "/details ");
+        assert_eq!(app.command_cursor, "/details ".len());
+
+        // Pressing Enter again confirms and runs /details
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Details);
+        assert_eq!(app.panel_mode, PanelMode::Details);
+
+        // Esc closes Details; typing /pr + Enter -> "/project ", type "Web" + Enter -> creates project
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "pr");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_input, "/project ");
+        type_str(&mut app, "Web");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.data.projects.len(), 1);
+        assert_eq!(app.data.projects[0].name, "Web");
+    }
+
+    #[test]
+    fn markdown_editor_handles_utf8_and_multiline() {
+        let mut editor = MarkdownEditor::default();
+        editor.load(
+            EntityRef::Event {
+                slug: "demo".into(),
+            },
+            PathBuf::from("demo.md"),
+            "hello",
+        );
+        editor.end();
+        editor.insert_char('!');
+        editor.newline();
+        editor.insert_char('ü');
+        editor.backspace();
+        assert_eq!(editor.text(), "hello!\n");
+    }
+
+    #[test]
+    fn todays_interleaves_events_and_tasks_by_time() {
+        let tmp = TempDir::new("todays_interleave");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.ensure_dirs().unwrap();
+
+        fs::write(
+            tmp.path.join("events").join("standup.md"),
+            "---\nname: Standup\nstart: 2026-12-17 09:30\nend: 2026-12-17 10:00\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path.join("events").join("sync.md"),
+            "---\nname: Design Sync\nstart: 2026-12-17 14:00\nend: 2026-12-17 15:00\n---\n",
+        )
+        .unwrap();
+
+        let EntityRef::Project { slug: proj_slug } = storage.create_project("Backend").unwrap() else {
+            panic!("expected project");
+        };
+        let EntityRef::Task { path: t1, .. } = storage.create_task(&proj_slug, &[], "Midday Task").unwrap() else {
+            panic!("expected task");
+        };
+        let EntityRef::Task { path: t2, .. } = storage.create_task(&proj_slug, &[], "All Day Task").unwrap() else {
+            panic!("expected task");
+        };
+
+        let p_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+        fs::write(
+            p_dir.join(format!("{}.md", t1[0])),
+            "---\nname: Midday Task\ndue: 2026-12-17 11:00\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            p_dir.join(format!("{}.md", t2[0])),
+            "---\nname: All Day Task\ndue: 2026-12-17\n---\n",
+        )
+        .unwrap();
+
+        let app = AppState::load_with_date(storage, today).unwrap();
+        let todays_rows: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InTodays(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+
+        assert_eq!(
+            todays_rows,
+            vec!["All Day Task", "Standup", "Midday Task", "Design Sync"]
+        );
+    }
+}
