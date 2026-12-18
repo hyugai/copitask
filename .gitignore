@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Local copitask store & sync metadata (stored externally in ~/.local/share/copitask)
+.copitask/
+.sync_manifest.json
+
 # Editor / OS files
 *.swp
 *.swo

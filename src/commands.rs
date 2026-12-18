@@ -20,7 +20,7 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/task",
         usage: "/task <names>",
-        description: "Create task(s)/subtask(s) under selected event, project, or task",
+        description: "Create task(s)/subtask(s) under Today, event, project, or task",
     },
     CommandSpec {
         name: "/details",
@@ -42,6 +42,16 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         usage: "/del",
         description: "Delete selected entity",
     },
+    CommandSpec {
+        name: "/login",
+        usage: "/login",
+        description: "Sign in to Google Drive auto-sync",
+    },
+    CommandSpec {
+        name: "/logout",
+        usage: "/logout",
+        description: "Sign out of Google Drive auto-sync",
+    },
 ];
 
 /// Parsed CRUD command entered in Command mode.
@@ -54,6 +64,8 @@ pub enum ParsedCommand {
     Edit,
     Done,
     Del,
+    Login,
+    Logout,
 }
 
 fn parse_name_list(arg: &str, usage: &str) -> Result<Vec<String>, String> {
@@ -124,6 +136,20 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
                 Err("Usage: /del (takes no arguments)".to_string())
             } else {
                 Ok(ParsedCommand::Del)
+            }
+        }
+        "/login" => {
+            if !arg.is_empty() {
+                Err("Usage: /login (takes no arguments)".to_string())
+            } else {
+                Ok(ParsedCommand::Login)
+            }
+        }
+        "/logout" => {
+            if !arg.is_empty() {
+                Err("Usage: /logout (takes no arguments)".to_string())
+            } else {
+                Ok(ParsedCommand::Logout)
             }
         }
         other => Err(format!("Unknown command: {other}")),
@@ -215,6 +241,8 @@ mod tests {
         assert_eq!(parse_command("/edit"), Ok(ParsedCommand::Edit));
         assert_eq!(parse_command("/done"), Ok(ParsedCommand::Done));
         assert_eq!(parse_command("/del"), Ok(ParsedCommand::Del));
+        assert_eq!(parse_command("/login"), Ok(ParsedCommand::Login));
+        assert_eq!(parse_command("/logout"), Ok(ParsedCommand::Logout));
     }
 
     #[test]
@@ -230,6 +258,8 @@ mod tests {
         assert!(parse_command("/edit extra").is_err());
         assert!(parse_command("/done extra").is_err());
         assert!(parse_command("/del extra").is_err());
+        assert!(parse_command("/login extra").is_err());
+        assert!(parse_command("/logout extra").is_err());
     }
 
     #[test]

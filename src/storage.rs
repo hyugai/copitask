@@ -18,6 +18,10 @@ impl Storage {
         Self { root }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn events_dir(&self) -> PathBuf {
         self.root.join("events")
     }
@@ -127,8 +131,33 @@ impl Storage {
         Ok(EntityRef::Project { slug })
     }
 
+    /// Ensures a project directory with `_project.md` exists for `slug`, returning `slug`.
+    pub fn ensure_project(&self, slug: &str, name: &str) -> Result<String> {
+        self.ensure_dirs()?;
+        let project_dir = self.projects_dir().join(slug);
+        fs::create_dir_all(project_dir.join("tasks"))?;
+        let md_path = project_dir.join("_project.md");
+        if !md_path.is_file() {
+            fs::write(&md_path, project_template(name))
+                .with_context(|| format!("failed to write {}", md_path.display()))?;
+        }
+        Ok(slug.to_string())
+    }
+
     /// Creates a new Task under an Event or Project, or nested Subtask under an existing Task.
+    #[cfg(test)]
     pub fn create_task(&self, owner: &TaskOwner, parent_path: &[String], name: &str) -> Result<EntityRef> {
+        self.create_task_with_due(owner, parent_path, name, None)
+    }
+
+    /// Creates a new Task or Subtask with an optional initial `due` frontmatter value.
+    pub fn create_task_with_due(
+        &self,
+        owner: &TaskOwner,
+        parent_path: &[String],
+        name: &str,
+        due: Option<&str>,
+    ) -> Result<EntityRef> {
         let name = name.trim();
         if name.is_empty() {
             bail!("task name cannot be empty");
@@ -143,7 +172,7 @@ impl Storage {
                 || container_dir.join(candidate).exists()
         });
         let task_file = container_dir.join(format!("{slug}.md"));
-        fs::write(&task_file, task_template(name))
+        fs::write(&task_file, task_template_with_due(name, due))
             .with_context(|| format!("failed to write {}", task_file.display()))?;
 
         let mut path = parent_path.to_vec();
@@ -652,10 +681,12 @@ pub fn project_template(name: &str) -> String {
     format!("---\nname: {name}\n---\n\n## Docs\n- \n")
 }
 
-pub fn task_template(name: &str) -> String {
-    format!(
-        "---\nname: {name}\ndue:\nremaining:\nestimated:\n---\n\n## Docs\n- \n"
-    )
+pub fn task_template_with_due(name: &str, due: Option<&str>) -> String {
+    let due_line = match due.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => format!("due: {d}"),
+        None => "due:".to_string(),
+    };
+    format!("---\nname: {name}\n{due_line}\nremaining:\nestimated:\n---\n\n## Docs\n- \n")
 }
 
 pub fn slugify(name: &str) -> String {

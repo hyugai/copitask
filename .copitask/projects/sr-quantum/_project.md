@@ -1,6 +1,0 @@
----
-name: sr-quantum
----
-
-## Docs
-- 

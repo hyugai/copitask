@@ -12,21 +12,13 @@ echo "Installing copitask from $REPO_DIR..."
 cargo install --path "$REPO_DIR"
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-TARGET_DIR="$REPO_DIR/.copitask"
-LINK_PATH="$DATA_HOME/copitask"
+DATA_DIR="$DATA_HOME/copitask"
 
-mkdir -p "$DATA_HOME" "$TARGET_DIR/events" "$TARGET_DIR/projects"
-
-if [ -L "$LINK_PATH" ]; then
-  ln -sfn "$TARGET_DIR" "$LINK_PATH"
-  echo "Linked $LINK_PATH -> $TARGET_DIR"
-elif [ -e "$LINK_PATH" ]; then
-  echo "Warning: $LINK_PATH already exists and is not a symlink; leaving it untouched." >&2
-  echo "Back it up or remove it if you want global copitask runs to use $TARGET_DIR." >&2
-else
-  ln -s "$TARGET_DIR" "$LINK_PATH"
-  echo "Linked $LINK_PATH -> $TARGET_DIR"
+if [ -L "$DATA_DIR" ]; then
+  rm "$DATA_DIR"
 fi
+mkdir -p "$DATA_DIR/events" "$DATA_DIR/projects"
+echo "Initialized data directory at $DATA_DIR"
 
 case ":${PATH}:" in
   *":$HOME/.cargo/bin:"*) ;;

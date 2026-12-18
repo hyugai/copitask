@@ -11,7 +11,7 @@ pub enum SectionKind {
 impl SectionKind {
     pub fn label(self) -> &'static str {
         match self {
-            SectionKind::Todays => "today",
+            SectionKind::Todays => "Today",
             SectionKind::Events => "events",
             SectionKind::Projects => "projects",
         }

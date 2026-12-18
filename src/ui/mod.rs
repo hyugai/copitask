@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{AppMode, AppState, PanelMode, VimMode};
+use crate::sync::SyncStatus;
 use command::{render_command_box, render_command_popup};
 use hierarchy::render_hierarchy;
 use markdown::render_markdown_panel;
@@ -77,6 +78,8 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
+        sync_badge_span(&app.sync_status),
+        Span::raw(" "),
         Span::styled(breadcrumb, Style::default().fg(Color::White)),
     ];
 
@@ -116,6 +119,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn sync_badge_span(status: &SyncStatus) -> Span<'static> {
+    match status {
+        SyncStatus::Synced => Span::styled("[GDrive]", Style::default().fg(Color::Green)),
+        SyncStatus::Syncing => Span::styled("[Syncing]", Style::default().fg(Color::Yellow)),
+        SyncStatus::Offline(_) => Span::styled("[Offline]", Style::default().fg(Color::Red)),
+        SyncStatus::LocalOnly => Span::styled("[Local]", Style::default().fg(Color::DarkGray)),
+    }
 }
 
 #[cfg(test)]

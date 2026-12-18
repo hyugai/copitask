@@ -2,6 +2,7 @@ mod app;
 mod commands;
 mod model;
 mod storage;
+mod sync;
 mod ui;
 
 use std::env;
@@ -79,11 +80,10 @@ fn desired_cursor_shape(mode: &AppMode) -> CursorShape {
     }
 }
 
-fn resolve_data_dir() -> Option<PathBuf> {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn resolve_data_dir(args: &[String]) -> Option<PathBuf> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     resolve_data_dir_with(
-        &args,
+        args,
         &cwd,
         env::var("COPITASK_DATA_DIR").ok().as_deref(),
         env::var("XDG_DATA_HOME").ok().as_deref(),
@@ -102,7 +102,7 @@ fn resolve_data_dir_with(
     while let Some(arg) = iter.next() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "copitask {} - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>]\n\nOptions:\n  --data-dir <PATH>  Override data directory (default: ./.copitask if present, else $XDG_DATA_HOME/copitask or ~/.local/share/copitask)\n  -V, --version      Print version\n  -h, --help         Print help\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /del)\n  q        Quit",
+                "copitask {} - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>] [login | logout | sync]\n\nOptions:\n  --data-dir <PATH>  Override data directory (default: $XDG_DATA_HOME/copitask or ~/.local/share/copitask)\n  -V, --version      Print version\n  -h, --help         Print help\n\nSubcommands:\n  login              Sign in to Google Drive for implicit auto-sync\n  logout             Sign out of Google Drive\n  sync               Run one immediate Google Drive sync pass\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /done, /del, /login, /logout)\n  q        Quit",
                 env!("CARGO_PKG_VERSION")
             );
             return None;
@@ -140,17 +140,53 @@ fn resolve_data_dir_with(
     Some(local_dir)
 }
 
+fn cli_subcommand(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--data-dir=") || arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 fn main() -> Result<()> {
-    let Some(data_dir) = resolve_data_dir() else {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(data_dir) = resolve_data_dir(&args) else {
         return Ok(());
     };
+
+    match cli_subcommand(&args) {
+        Some("login") => return sync::cli_login(&data_dir),
+        Some("logout") => return sync::cli_logout(),
+        Some("sync") => {
+            let storage = Storage::new(data_dir.clone());
+            storage.ensure_dirs()?;
+            let stats = sync::cli_sync(&data_dir)?;
+            println!(
+                "Synced with Google Drive (pulled: {}, pushed: {}, conflicts: {}).",
+                stats.pulled, stats.pushed, stats.conflicts
+            );
+            return Ok(());
+        }
+        Some(other) => anyhow::bail!("Unknown subcommand: {other} (run `copitask --help`)"),
+        None => {}
+    }
+
     let storage = Storage::new(data_dir);
     let mut app = AppState::load(storage)?;
+    app.start_auto_sync();
 
     let mut guard = TerminalGuard::new()?;
     let mut last_cursor_shape: Option<CursorShape> = None;
 
     while !app.should_quit {
+        app.poll_sync_events();
         let shape = desired_cursor_shape(&app.mode);
         if last_cursor_shape != Some(shape) {
             execute!(guard.terminal.backend_mut(), shape.to_crossterm())?;
@@ -166,6 +202,7 @@ fn main() -> Result<()> {
         }
     }
 
+    app.sync.shutdown();
     Ok(())
 }
 
@@ -253,6 +290,10 @@ mod tests {
             ),
             Some(PathBuf::from("/cli/eq"))
         );
+
+        assert_eq!(cli_subcommand(&["--data-dir".into(), "/p".into(), "login".into()]), Some("login"));
+        assert_eq!(cli_subcommand(&["sync".into()]), Some("sync"));
+        assert_eq!(cli_subcommand(&["--data-dir=/p".into()]), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

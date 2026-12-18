@@ -3,7 +3,7 @@
 
 # expected features
 - hierarchical style with following entities and their level
-    - todays 
+    - Today 
         - tasks/events due today
     - events
         - metadata
@@ -13,7 +13,7 @@
             - related docs/notes
     - projects, events
         - tasks (can be nested to create subtasks)
-            - metadata as as markdown file in a right-sided panel
+            - metadata as a markdown file in a right-sided panel
                 - name
                 - due date + estimated remaining time
                 - estimated time to complete
@@ -28,7 +28,7 @@
         - /project
         - /event
         - /task
-            - effective for projects (currently selected or under)
+            - effective for projects, events, tasks and Today (currently selected or under)
     - read
         - /details
             - read-only mode
@@ -40,6 +40,14 @@
     - update
         - /edit
             - effective for any currently selected entity
+
+- storage
+    - local
+        - detect $XDG_DATA_HOME/copitask/ folder
+            - create one if not detected
+    - cloud
+        - sign-in to Google Drive via web browser when entering `copitask login` from terminal
+        - local storage as fallback
 
 # expected UI/UX
 - Vim style

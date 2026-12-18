@@ -16,6 +16,7 @@ use crate::storage::{
     Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today,
     parse_datetime_prefix, task_is_due_today,
 };
+use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 
 /// Vim modal sub-states active only inside the right-hand Markdown editor (`/edit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,6 +885,8 @@ pub struct AppState {
     pub pending_g: bool,
     pub editor: MarkdownEditor,
     pub yank_register: YankRegister,
+    pub sync_status: SyncStatus,
+    pub sync: SyncHandle,
     pub should_quit: bool,
 }
 
@@ -916,10 +919,56 @@ impl AppState {
             pending_g: false,
             editor: MarkdownEditor::default(),
             yank_register: YankRegister::default(),
+            sync_status: SyncStatus::LocalOnly,
+            sync: SyncHandle::inert(),
             should_quit: false,
         };
         app.rebuild_rows(None);
         Ok(app)
+    }
+
+    /// Starts the implicit background Google Drive auto-sync worker.
+    pub fn start_auto_sync(&mut self) {
+        self.sync = SyncHandle::spawn(self.storage.root().to_path_buf());
+    }
+
+    /// Applies any pending background sync status or remote file updates.
+    pub fn poll_sync_events(&mut self) {
+        for event in self.sync.drain_events() {
+            match event {
+                SyncEvent::Status(status) => {
+                    self.sync_status = status;
+                }
+                SyncEvent::AuthMessage { message, is_error } => {
+                    self.set_status(message, is_error);
+                }
+                SyncEvent::PulledUpdates { pulled, conflicts } => {
+                    let preferred = self.selected_row().map(|r| r.id.clone());
+                    let _ = self.reload_from_disk(preferred);
+                    if self.panel_mode == PanelMode::Edit {
+                        if self.editor.dirty {
+                            self.set_status(
+                                "Auto-synced remote updates (unsaved editor kept)",
+                                false,
+                            );
+                        } else if let Some(entity) = self.editor.entity.clone()
+                            && let Some((_, path, raw_md)) = self.entity_details(&entity)
+                        {
+                            let path = path.clone();
+                            let raw_md = raw_md.to_string();
+                            self.editor.load(entity, path, &raw_md);
+                        }
+                    } else if conflicts > 0 {
+                        self.set_status(
+                            format!("Auto-synced with {conflicts} conflict copy(s)"),
+                            true,
+                        );
+                    } else if pulled > 0 {
+                        self.set_status("Auto-synced updates from Google Drive", false);
+                    }
+                }
+            }
+        }
     }
 
     pub fn selected_row(&self) -> Option<&TreeRow> {
@@ -1185,7 +1234,11 @@ impl AppState {
         match &row.id {
             TreeNodeId::Section(sec) => sec.label().to_string(),
             TreeNodeId::InTodays(entity) => {
-                format!("today > {}", self.entity_breadcrumb(entity))
+                format!(
+                    "{} > {}",
+                    SectionKind::Todays.label(),
+                    self.entity_breadcrumb(entity)
+                )
             }
             TreeNodeId::Entity(entity) => self.entity_breadcrumb(entity),
         }
@@ -1568,6 +1621,7 @@ impl AppState {
                         expanded.insert(TreeNodeId::Section(SectionKind::Projects));
                         expanded.insert(TreeNodeId::Entity(entity.clone()));
                     },
+                    |entity| TreeNodeId::Entity(entity.clone()),
                 );
             }
             ParsedCommand::Event(names) => {
@@ -1578,22 +1632,37 @@ impl AppState {
                     |expanded, _| {
                         expanded.insert(TreeNodeId::Section(SectionKind::Events));
                     },
+                    |entity| TreeNodeId::Entity(entity.clone()),
                 );
             }
             ParsedCommand::Task(names) => {
-                let target = self.selected_entity().cloned();
-                match target {
-                    Some(EntityRef::Event { slug }) => {
-                        self.create_tasks_under(&TaskOwner::Event(slug), &[], &names);
+                let selected_id = self.selected_row().map(|r| r.id.clone());
+                let today_str = self.today.format("%Y-%m-%d").to_string();
+                match selected_id {
+                    Some(TreeNodeId::Section(SectionKind::Todays)) => {
+                        match self.storage.ensure_project("inbox", "Inbox") {
+                            Ok(slug) => {
+                                self.create_tasks_under(
+                                    &TaskOwner::Project(slug),
+                                    &[],
+                                    &names,
+                                    Some(&today_str),
+                                    true,
+                                );
+                            }
+                            Err(err) => {
+                                self.set_status(format!("Failed to prepare Inbox: {err}"), true);
+                            }
+                        }
                     }
-                    Some(EntityRef::Project { slug }) => {
-                        self.create_tasks_under(&TaskOwner::Project(slug), &[], &names);
+                    Some(TreeNodeId::InTodays(entity)) => {
+                        self.create_tasks_for_entity(entity, &names, Some(&today_str), true);
                     }
-                    Some(EntityRef::Task { owner, path }) => {
-                        self.create_tasks_under(&owner, &path, &names);
+                    Some(TreeNodeId::Entity(entity)) => {
+                        self.create_tasks_for_entity(entity, &names, None, false);
                     }
                     _ => {
-                        self.set_status("Select an event, project, or task first", true);
+                        self.set_status("Select Today, an event, project, or task first", true);
                     }
                 }
             }
@@ -1648,6 +1717,7 @@ impl AppState {
                     return;
                 }
                 self.details_scroll = 0;
+                self.sync.notify_local_change();
                 if next_done {
                     self.set_status(format!("Marked \"{label}\" as done"), false);
                 } else {
@@ -1669,15 +1739,64 @@ impl AppState {
                 };
                 self.clear_status();
             }
+            ParsedCommand::Login => {
+                self.sync.trigger_login();
+                self.set_status("Starting Google Drive sign-in...", false);
+            }
+            ParsedCommand::Logout => {
+                self.sync.trigger_logout();
+            }
         }
     }
 
-    fn create_tasks_under(&mut self, owner: &TaskOwner, parent_path: &[String], names: &[String]) {
+    fn create_tasks_for_entity(
+        &mut self,
+        target: EntityRef,
+        names: &[String],
+        due: Option<&str>,
+        select_in_todays: bool,
+    ) {
+        match target {
+            EntityRef::Event { slug } => {
+                self.create_tasks_under(
+                    &TaskOwner::Event(slug),
+                    &[],
+                    names,
+                    due,
+                    select_in_todays,
+                );
+            }
+            EntityRef::Project { slug } => {
+                self.create_tasks_under(
+                    &TaskOwner::Project(slug),
+                    &[],
+                    names,
+                    due,
+                    select_in_todays,
+                );
+            }
+            EntityRef::Task { owner, path } => {
+                self.create_tasks_under(&owner, &path, names, due, select_in_todays);
+            }
+        }
+    }
+
+    fn create_tasks_under(
+        &mut self,
+        owner: &TaskOwner,
+        parent_path: &[String],
+        names: &[String],
+        due: Option<&str>,
+        select_in_todays: bool,
+    ) {
         self.create_batch(
             names,
             "task",
-            |storage, name| storage.create_task(owner, parent_path, name),
+            |storage, name| storage.create_task_with_due(owner, parent_path, name, due),
             |expanded, _| {
+                if select_in_todays {
+                    expanded.insert(TreeNodeId::Section(SectionKind::Todays));
+                }
                 match owner {
                     TaskOwner::Event(slug) => {
                         expanded.insert(TreeNodeId::Section(SectionKind::Events));
@@ -1699,6 +1818,13 @@ impl AppState {
                     }));
                 }
             },
+            |entity| {
+                if select_in_todays {
+                    TreeNodeId::InTodays(entity.clone())
+                } else {
+                    TreeNodeId::Entity(entity.clone())
+                }
+            },
         );
     }
 
@@ -1708,6 +1834,7 @@ impl AppState {
         noun: &str,
         mut create_one: impl FnMut(&Storage, &str) -> Result<EntityRef>,
         mut expand_for: impl FnMut(&mut HashSet<TreeNodeId>, &EntityRef),
+        select_node: impl Fn(&EntityRef) -> TreeNodeId,
     ) {
         let mut created = Vec::with_capacity(names.len());
         for name in names {
@@ -1717,8 +1844,8 @@ impl AppState {
                     created.push(entity);
                 }
                 Err(err) => {
-                    if let Some(last) = created.last().cloned() {
-                        let _ = self.reload_from_disk(Some(TreeNodeId::Entity(last)));
+                    if let Some(last) = created.last() {
+                        let _ = self.reload_from_disk(Some(select_node(last)));
                     }
                     self.set_status(err.to_string(), true);
                     return;
@@ -1726,15 +1853,16 @@ impl AppState {
             }
         }
 
-        let Some(last) = created.last().cloned() else {
+        let Some(last) = created.last() else {
             return;
         };
-        if let Err(err) = self.reload_from_disk(Some(TreeNodeId::Entity(last))) {
+        if let Err(err) = self.reload_from_disk(Some(select_node(last))) {
             self.set_status(format!("Created {noun}, reload failed: {err}"), true);
             return;
         }
         self.panel_mode = PanelMode::Hidden;
         self.mode = AppMode::Normal;
+        self.sync.notify_local_change();
         if names.len() == 1 {
             self.set_status(format!("Created {noun} \"{}\"", names[0]), false);
         } else {
@@ -2287,6 +2415,7 @@ impl AppState {
             return false;
         }
         self.editor.dirty = false;
+        self.sync.notify_local_change();
         let preferred = self.selected_row().map(|r| r.id.clone());
         if let Err(err) = self.reload_from_disk(preferred) {
             self.set_status(format!("Saved, reload failed: {err}"), true);
@@ -2312,6 +2441,7 @@ impl AppState {
                         self.selected_index = fallback_idx.min(self.rows.len() - 1);
                     }
                     self.details_scroll = 0;
+                    self.sync.notify_local_change();
                     self.set_status(format!("Deleted \"{label}\""), false);
                 }
                 self.panel_mode = PanelMode::Hidden;
@@ -2471,10 +2601,10 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
 
-        // Initially 3 root sections: todays, events, projects (right panel hidden)
+        // Initially 3 root sections: Today, events, projects (right panel hidden)
         assert_eq!(app.rows.len(), 3);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
-        assert_eq!(app.selected_row().unwrap().name, "today");
+        assert_eq!(app.selected_row().unwrap().name, "Today");
 
         // Move down with j into events, try /task (should error)
         app.handle_key(key(KeyCode::Char('j')));
@@ -2553,7 +2683,7 @@ mod tests {
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(app.selected_row().unwrap().name, "today");
+        assert_eq!(app.selected_row().unwrap().name, "Today");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
 
@@ -3012,15 +3142,15 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Esc));
 
-        // Jump to top (todays) -> child should be Prepare Slides
+        // Jump to top (Today) -> child should be Prepare Slides
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(app.selected_row().unwrap().name, "today");
+        assert_eq!(app.selected_row().unwrap().name, "Today");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Prepare Slides");
         assert_eq!(
             app.target_breadcrumb(),
-            "today > events > Design Sync > Prepare Slides"
+            "Today > events > Design Sync > Prepare Slides"
         );
     }
 
@@ -3393,5 +3523,32 @@ mod tests {
         app.handle_key(key(KeyCode::Char('z')));
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.editor.lines, vec!["z"]);
+    }
+
+    #[test]
+    fn task_command_on_today_header_and_item_sets_due_today() {
+        let tmp = TempDir::new("task_on_today");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Select `Today` header and create a task -> lands in Inbox with due=2026-12-17 and selected under Today
+        assert_eq!(app.selected_row().unwrap().name, "Today");
+        app.execute_command_line("/task Pay Rent, Buy Milk");
+        assert!(app.data.projects.iter().any(|p| p.name == "Inbox"));
+        assert_eq!(app.selected_row().unwrap().name, "Buy Milk");
+        assert!(matches!(app.selected_row().unwrap().id, TreeNodeId::InTodays(_)));
+        assert_eq!(
+            app.target_breadcrumb(),
+            "Today > projects > Inbox > Buy Milk"
+        );
+
+        let inbox = app.find_project("inbox").unwrap();
+        assert_eq!(inbox.tasks.len(), 2);
+        assert!(inbox.tasks.iter().all(|t| t.due == "2026-12-17"));
+
+        // Creating a subtask while an item under `Today` is selected also sets due=2026-12-17
+        app.execute_command_line("/task Confirm Receipt");
+        assert_eq!(app.selected_row().unwrap().name, "Confirm Receipt");
+        assert!(matches!(app.selected_row().unwrap().id, TreeNodeId::InTodays(_)));
     }
 }

@@ -7,7 +7,7 @@
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`today`, `events`, `projects`) and entity names with fold indicators (`▾`/`▸`) and indentation—no inline dates, durations, counts, or parent tags. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
+- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Today`, `events`, `projects`) and entity names with fold indicators (`▾`/`▸`) and indentation—no inline dates, durations, counts, or parent tags. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
 - **Date/Time-to-Today Sorting**:
   - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items are ordered by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
   - `today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `today`.
@@ -62,7 +62,7 @@
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
 +--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
-| ▼ today                               | Design API Schema                            |
+| ▼ Today                               | Design API Schema                            |
 |     Standup                           |                                              |
 |     Design API Schema                 | Due:         2026-12-17                    |
 |                                       | Remaining:   2h                              |
@@ -164,18 +164,19 @@ name: Backend
 - Project overview and notes.
 ```
 
-### Suggested On-Disk Layout, Persistence & Global CLI
-Install globally in one command via `./install.sh` (which runs `cargo install --path .` to install `copitask` into `~/.cargo/bin/copitask` and symlinks `~/.local/share/copitask` → `./.copitask`; supports `--data-dir <PATH>`, `-V`/`--version`, and `-h`/`--help`).
+### On-Disk Layout, Persistence & Google Drive Auto-Sync
+Install globally in one command via `./install.sh` (which runs `cargo install --path .` to install `copitask` into `~/.cargo/bin/copitask` and initializes `$XDG_DATA_HOME/copitask` / `~/.local/share/copitask`; supports `--data-dir <PATH>`, `login`, `logout`, `sync`, `-V`/`--version`, and `-h`/`--help`).
 
 Data directory resolution order (`resolve_data_dir`):
 1. `--data-dir <PATH>` / `--data-dir=<PATH>`
 2. `COPITASK_DATA_DIR` environment variable
 3. Local `./.copitask/` if it already exists in the current working directory
-4. Global `$XDG_DATA_HOME/copitask` (or `~/.local/share/copitask`, which can be symlinked to this repo's `./.copitask/` so global runs stay Git-tracked).
+4. Global `$XDG_DATA_HOME/copitask` (or `~/.local/share/copitask`, auto-created on startup if missing).
 
-Because this repository is private, `./.copitask/` is **tracked in Git** (not gitignored in `.gitignore`) so tasks and events persist when cloning or syncing across machines:
+User task/event data is **not** stored inside the repository (`.copitask/` and `.sync_manifest.json` are gitignored). When signed in via `copitask login` or `/login` (OAuth 2.0 PKCE + tokens stored in `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`), a background worker (`src/sync/`) implicitly syncs local `.md` files with a `copitask/` folder in Google Drive on startup, after local mutations (debounced ~1.5s), every 60s, and on quit—falling back seamlessly to local storage when offline or unauthenticated:
 ```text
-.copitask/
+~/.local/share/copitask/
+├── .sync_manifest.json
 ├── events/
 │   ├── standup.md
 │   └── design-sync/
@@ -243,11 +244,12 @@ Commands are entered in the bottom input box in **Command mode**:
 | :--- | :--- | :--- | :--- |
 | **Create** | `/project <names>` | Global | Creates one or more projects under `projects` (comma-separated, e.g. `/project Backend, Web`), expands `projects`, selects the last created project, and keeps focus in `Normal` (`PanelMode::Hidden`). |
 | **Create** | `/event <names>` | Global | Creates one or more events under `events` with default template (comma-separated, e.g. `/event Standup, Sync`), expands `events`, selects the last created event, and keeps focus in `Normal` (`PanelMode::Hidden`). |
-| **Create** | `/task <names>` | Must have an `Event`, `Project`, or `Task` selected (including items viewed via `today`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`).<br>If an `Event` or `Project` is selected → adds sibling top-level tasks under it (promoting flat `events/<slug>.md` to `events/<slug>/_event.md` when needed).<br>If a `Task`/`Subtask` is selected → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select an event, project, or task first"` in the status bar.<br>Selects the last created task and keeps focus in `Normal` (`PanelMode::Hidden`). |
+| **Create** | `/task <names>` | Must have `Today`, an `Event`, `Project`, or `Task` selected (including items viewed via `Today`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`).<br>If `Today` header is selected → ensures an `Inbox` project exists and creates task(s) under it with `due: YYYY-MM-DD` set to today.<br>If an `Event` or `Project` is selected (including via `Today`) → adds sibling top-level tasks under it (promoting flat `events/<slug>.md` to `events/<slug>/_event.md` when needed, setting `due` to today when invoked from `Today`).<br>If a `Task`/`Subtask` is selected → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select Today, an event, project, or task first"` in the status bar.<br>Selects the last created task and keeps focus in `Normal` (`PanelMode::Hidden`). |
 | **Read** | `/details` | Any selected entity (or section) | Opens the right-sided panel (`PanelMode::Details`) in **Read-Only** mode (40%/60% split) while keeping focus on Left Hierarchy (`AppMode::Normal`) for live browsing (`Tab` switches focus to the right panel). |
 | **Update** | `/edit` | Any selected entity | Opens/focuses the right-sided panel directly (`PanelMode::Edit`) and loads the selected entity's `.md` file into the Vim editor in `VimNormal` mode. |
 | **Update / Complete** | `/done` | Any selected entity (not root section headers `today`, `events`, `projects`) | Sets `done: true` in the entity's YAML frontmatter (or toggles back to `done: false` if already done), excludes completed items from `today`, sorts them after active siblings, styles them dimmed/crossed-out in `Hierarchy`, and reloads the tree immediately without confirmation. |
 | **Delete** | `/del` | Any selected entity (not root section headers `today`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). On confirm, removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
+| **Cloud Auth** | `/login` / `/logout` | Global | Starts interactive browser Google Drive OAuth sign-in (`/login`) or clears saved tokens (`/logout`); syncing runs implicitly in the background when signed in. |
 
 > **Note on `today`**: Completing (`/done`), editing (`/edit`), or deleting (`/del`) an item while selected under `today` operates on the underlying `Event` or `Task` so there is a single source of truth. Saving an edit or toggling `/done` that changes `name`, `due`, `start`, `end`, or `done` immediately re-sorts the tree and updates `today` membership.
 
@@ -257,11 +259,15 @@ Commands are entered in the bottom input box in **Command mode**:
 
 ```text
 src/
-├── main.rs          # CLI flags/data-dir resolution, terminal cursor & setup/teardown, event loop
-├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting & selection state
+├── main.rs          # CLI flags/subcommands, data-dir resolution, terminal cursor & setup/teardown, event loop
+├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting & sync hooks
 ├── model.rs         # Entity structs (Event, Project, Task), EntityRef, TreeNodeId, TreeRow
 ├── storage.rs       # Load/save Markdown files, frontmatter parsing/updates, date/time & done sorting
-├── commands.rs      # /project, /event, /task, /details, /edit, /done, /del parser & executor
+├── commands.rs      # /project, /event, /task, /details, /edit, /done, /del, /login, /logout parser
+├── sync/
+│   ├── mod.rs       # Implicit background auto-sync worker, two-way manifest diffing & conflict handling
+│   ├── auth.rs      # Google OAuth 2.0 PKCE loopback sign-in, token persistence & refresh
+│   └── gdrive.rs    # DriveBackend trait & Google Drive v3 REST API client
 └── ui/
     ├── mod.rs       # Root Ratatui layout (workspace, status bar, command box, popup)
     ├── hierarchy.rs # Left pane names-only tree renderer (with dimmed/crossed-out done styling)

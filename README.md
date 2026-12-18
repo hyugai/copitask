@@ -5,7 +5,7 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
 ## Features
 
 - **Hierarchical Tree (`Hierarchy`)**:
-  - `today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day.
+  - `Today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day.
   - `events`: Scheduled events sorted relative to today (today & upcoming ascending, past most-recent first, undated last), also supporting nested tasks and subtasks.
   - `projects`: Alphabetical projects containing arbitrarily nested tasks and subtasks, sorted at each level by `due` date/time relative to today.
 - **On-Demand Right Panel**:
@@ -31,7 +31,7 @@ cd copitask
 
 `./install.sh`:
 1. Installs the `copitask` binary to `~/.cargo/bin/copitask` via `cargo install --path .`.
-2. Symlinks `~/.local/share/copitask` (or `$XDG_DATA_HOME/copitask`) to `./.copitask` inside the cloned repository so running `copitask` from any directory shares the same Git-tracked store.
+2. Initializes the local store at `$XDG_DATA_HOME/copitask` (default `~/.local/share/copitask`, creating `events/` and `projects/` if absent).
 
 Make sure `~/.cargo/bin` is in your `PATH`.
 
@@ -39,6 +39,7 @@ Make sure `~/.cargo/bin` is in your `PATH`.
 
 ```text
 copitask [--data-dir <PATH>]
+copitask [--data-dir <PATH>] login | logout | sync
 copitask -V | --version
 copitask -h | --help
 ```
@@ -47,19 +48,60 @@ Data directory resolution order:
 1. `--data-dir <PATH>` / `--data-dir=<PATH>`
 2. `COPITASK_DATA_DIR` environment variable
 3. Local `./.copitask` if it exists in the current working directory
-4. `$XDG_DATA_HOME/copitask` or `~/.local/share/copitask`
+4. `$XDG_DATA_HOME/copitask` or `~/.local/share/copitask` (auto-created if missing)
 
-## Syncing Data Across Machines
+## Google Drive Auto-Sync (with Local Fallback)
 
-Because `./.copitask/` is tracked in this repository:
+Tasks and events are stored locally outside this repository (default `$XDG_DATA_HOME/copitask` or `~/.local/share/copitask`) and automatically synced with a `copitask/` folder in Google Drive when signed in.
 
-```bash
-# Pull updates from another machine
-git pull
+### 1. Create Google Cloud OAuth Credentials
 
-# Save changes made on this machine
-git add .copitask && git commit -m "Update tasks/events" && git push
-```
+1. **Create a Google Cloud Project:**
+   - Open [Google Cloud Console](https://console.cloud.google.com/).
+   - Click the project dropdown in the top bar → **New Project**, enter a name (e.g., `copitask`), click **Create**, and select the newly created project.
+2. **Enable Google Drive API:**
+   - Go to **APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
+3. **Configure OAuth Consent Screen & Add Yourself as a Tester:**
+   - Open **Google Auth platform** (or **APIs & Services → OAuth consent screen**) and click **Get Started** if prompted:
+     - Set **App name** (e.g., `copitask`) and **User support email**.
+     - Set **Audience** to **External**, enter your contact email, and click **Create**.
+   - Go to **Audience** in the left sidebar → under **Test users**, click **+ Add users**, add your Gmail address, and save *(required while the app is in Testing mode so Google allows sign-in)*.
+   - *(Optional)* Under **Data Access → Add or remove scopes**, include `https://www.googleapis.com/auth/drive.file`.
+4. **Create a Desktop OAuth Client:**
+   - Go to **Clients → Create Client** (or **APIs & Services → Credentials → + Create Credentials → OAuth client ID**).
+   - Set **Application type** to **Desktop app** *(required so Google accepts the local `http://127.0.0.1:<port>/callback` redirect)* and click **Create**.
+   - Copy the **Client ID** (`.apps.googleusercontent.com`) and **Client Secret**.
+
+### 2. Configure `copitask` & Sign In
+
+Choose any of the following ways to provide your OAuth credentials:
+
+- **Option A — Interactive setup (recommended):**
+  Run `copitask login` in your terminal. When no client config exists yet, `copitask` prompts for your **Client ID** and **Client Secret**, saves them to `~/.config/copitask/gdrive_client.json` (`0600`), and opens your web browser to sign in:
+  ```bash
+  copitask login
+  ```
+- **Option B — Pre-configured JSON file:**
+  Save your credentials to `$XDG_CONFIG_HOME/copitask/gdrive_client.json` (`~/.config/copitask/gdrive_client.json`), then run `copitask login` (or `/login` in Command mode):
+  ```json
+  {
+    "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+    "client_secret": "YOUR_CLIENT_SECRET"
+  }
+  ```
+- **Option C — Environment variables** *(overrides `gdrive_client.json`)*:
+  ```bash
+  export COPITASK_GDRIVE_CLIENT_ID="YOUR_CLIENT_ID.apps.googleusercontent.com"
+  export COPITASK_GDRIVE_CLIENT_SECRET="YOUR_CLIENT_SECRET"
+  copitask login
+  ```
+
+OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json` (`0600`), and sync state is tracked in `.sync_manifest.json` inside your data directory.
+
+### 3. How Implicit Auto-Sync & Fallback Work
+- **Automatic triggers**: Once signed in, `copitask` syncs implicitly on startup, ~1.5s after local mutations (`/project`, `/event`, `/task`, `/done`, `/del`, `:w`/`:wq`/`Ctrl+S`), every 60s in the background, and on quit (`copitask sync` also triggers a one-off CLI sync; `copitask logout` or `/logout` signs out).
+- **Local fallback**: If not signed in or offline, `copitask` runs normally on local storage (`[Local]` or `[Offline]` in the status bar; `[GDrive]` / `[Syncing]` when connected) and pushes pending changes once reconnected.
+- **Conflict & editor safety**: If both local and remote changed since the last sync, `copitask` keeps your local file and saves the remote copy alongside as `<slug>.conflict-<timestamp>.md`. Unsaved buffers in `/edit` are never overwritten by background pulls.
 
 ## Keybindings & Commands
 
@@ -95,8 +137,10 @@ git add .copitask && git commit -m "Update tasks/events" && git push
 | :--- | :--- |
 | `/project <names>` | Create one or more projects (comma-separated) |
 | `/event <names>` | Create one or more events (comma-separated) |
-| `/task <names>` | Create task(s) under selected event or project, or subtask(s) under selected task |
+| `/task <names>` | Create task(s) under `Today` (`Inbox`, due today), selected event/project, or subtask(s) under selected task |
 | `/details` | Open read-only Markdown right panel (browse left, `Tab` to focus right) |
 | `/edit` | Open & focus right-pane Vim editor on selected entity |
-| `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `today`) |
+| `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `Today`) |
 | `/del` | Delete selected entity (with confirmation) |
+| `/login` | Sign in to Google Drive for implicit auto-sync |
+| `/logout` | Sign out of Google Drive (keeps local storage) |
