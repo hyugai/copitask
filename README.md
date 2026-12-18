@@ -39,7 +39,7 @@ Make sure `~/.cargo/bin` is in your `PATH`.
 
 ```text
 copitask [--data-dir <PATH>]
-copitask [--data-dir <PATH>] login | logout | sync
+copitask [--data-dir <PATH>] login | logout | sync | update
 copitask -V | --version
 copitask -h | --help
 ```
@@ -144,3 +144,10 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 | `/del` | Delete selected entity (with confirmation) |
 | `/login` | Sign in to Google Drive for implicit auto-sync |
 | `/logout` | Sign out of Google Drive (keeps local storage) |
+| `/update` | Update `copitask` from `main` branch and restart |
+
+## Updating `copitask`
+
+`copitask` checks the `main` branch in the background when launching the TUI:
+- If a newer commit is available on `main`, a **pop-up notification** appears (`[Enter / u]` to update & restart, `[Esc / d]` to dismiss).
+- You can also update anytime from the terminal with `copitask update` (or `/update` in Command mode).

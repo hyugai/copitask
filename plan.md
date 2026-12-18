@@ -49,6 +49,11 @@
         - sign-in to Google Drive via web browser when entering `copitask login` from terminal
         - local storage as fallback
 
+- app update
+    - via `copitask update`
+    - via `pop-up notification`
+    - triggered by the `main` branch
+
 # expected UI/UX
 - Vim style
     - Normal mode

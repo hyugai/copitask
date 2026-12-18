@@ -5,8 +5,8 @@ pub mod markdown;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{AppMode, AppState, PanelMode, VimMode};
 use crate::sync::SyncStatus;
@@ -42,6 +42,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     render_status_bar(frame, root_chunks[1], app);
     render_command_box(frame, root_chunks[2], app);
     render_command_popup(frame, root_chunks[2], app);
+    render_update_popup(frame, frame.area(), app);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -128,6 +129,79 @@ fn sync_badge_span(status: &SyncStatus) -> Span<'static> {
         SyncStatus::Offline(_) => Span::styled("[Offline]", Style::default().fg(Color::Red)),
         SyncStatus::LocalOnly => Span::styled("[Local]", Style::default().fg(Color::DarkGray)),
     }
+}
+
+fn render_update_popup(frame: &mut Frame, area: Rect, app: &AppState) {
+    if !app.show_update_popup {
+        return;
+    }
+    let Some(info) = app.available_update.as_ref() else {
+        return;
+    };
+    if area.width < 24 || area.height < 8 {
+        return;
+    }
+
+    let popup_w = area.width.min(62);
+    let popup_h = 8u16.min(area.height);
+    let x = area.x + (area.width - popup_w) / 2;
+    let y = area.y + (area.height - popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    let summary = if info.summary.is_empty() {
+        "New commit on main branch".to_string()
+    } else {
+        info.summary.clone()
+    };
+
+    let text = Text::from(vec![
+        Line::from(vec![
+            Span::styled(
+                "A newer build on ",
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                "main",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({}) is available.", info.short_sha),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(summary, Style::default().fg(Color::Yellow))),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "[Enter / u]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Update & restart    "),
+            Span::styled(
+                "[Esc / d]",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Dismiss"),
+        ]),
+    ]);
+
+    frame.render_widget(Clear, popup_area);
+    let popup = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Green))
+                .title(" Update Available "),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(popup, popup_area);
 }
 
 #[cfg(test)]
@@ -327,5 +401,23 @@ mod tests {
         assert_eq!(vbuf[(h_x, ed_y)].bg, Color::Blue);
         assert_eq!(vbuf[(h_x + 2, ed_y)].bg, Color::Blue);
         assert_ne!(vbuf[(h_x + 3, ed_y)].bg, Color::Blue);
+
+        // Update pop-up notification renders when available
+        app.set_available_update(crate::update::UpdateInfo {
+            remote_sha: "abcdef1234567890".to_string(),
+            short_sha: "abcdef1".to_string(),
+            summary: "Fix sync bug".to_string(),
+        });
+        // Exit Visual -> VimNormal -> Details so popup is shown
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let update_screen = buffer_text(&terminal);
+        assert!(update_screen.contains("Update Available"));
+        assert!(update_screen.contains("abcdef1"));
+        assert!(update_screen.contains("Fix sync bug"));
     }
 }

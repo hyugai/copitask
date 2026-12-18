@@ -4,6 +4,7 @@ mod model;
 mod storage;
 mod sync;
 mod ui;
+mod update;
 
 use std::env;
 use std::io::{self, Stdout};
@@ -102,13 +103,22 @@ fn resolve_data_dir_with(
     while let Some(arg) = iter.next() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "copitask {} - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>] [login | logout | sync]\n\nOptions:\n  --data-dir <PATH>  Override data directory (default: $XDG_DATA_HOME/copitask or ~/.local/share/copitask)\n  -V, --version      Print version\n  -h, --help         Print help\n\nSubcommands:\n  login              Sign in to Google Drive for implicit auto-sync\n  logout             Sign out of Google Drive\n  sync               Run one immediate Google Drive sync pass\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /done, /del, /login, /logout)\n  q        Quit",
+                "copitask {} - Vim-style TUI task & event manager\n\nUsage:\n  copitask [--data-dir <PATH>] [login | logout | sync | update]\n\nOptions:\n  --data-dir <PATH>  Override data directory (default: $XDG_DATA_HOME/copitask or ~/.local/share/copitask)\n  -V, --version      Print version\n  -h, --help         Print help\n\nSubcommands:\n  login              Sign in to Google Drive for implicit auto-sync\n  logout             Sign out of Google Drive\n  sync               Run one immediate Google Drive sync pass\n  update             Update copitask from the main branch and reinstall\n\nKeys:\n  j/k      Move selection\n  h/l      Collapse / expand\n  /        Command mode (/project, /event, /task, /details, /edit, /done, /del, /login, /logout, /update)\n  q        Quit",
                 env!("CARGO_PKG_VERSION")
             );
             return None;
         }
         if arg == "-V" || arg == "--version" {
-            println!("copitask {}", env!("CARGO_PKG_VERSION"));
+            let commit = update::build_commit();
+            if commit.is_empty() {
+                println!("copitask {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!(
+                    "copitask {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    update::short_sha(commit)
+                );
+            }
             return None;
         }
         if arg == "--data-dir" {
@@ -174,6 +184,7 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
+        Some("update") => return update::run_update(),
         Some(other) => anyhow::bail!("Unknown subcommand: {other} (run `copitask --help`)"),
         None => {}
     }
@@ -181,12 +192,14 @@ fn main() -> Result<()> {
     let storage = Storage::new(data_dir);
     let mut app = AppState::load(storage)?;
     app.start_auto_sync();
+    app.start_update_check();
 
     let mut guard = TerminalGuard::new()?;
     let mut last_cursor_shape: Option<CursorShape> = None;
 
     while !app.should_quit {
         app.poll_sync_events();
+        app.poll_update_check();
         let shape = desired_cursor_shape(&app.mode);
         if last_cursor_shape != Some(shape) {
             execute!(guard.terminal.backend_mut(), shape.to_crossterm())?;
@@ -203,6 +216,13 @@ fn main() -> Result<()> {
     }
 
     app.sync.shutdown();
+    let should_update = app.pending_update;
+    drop(guard);
+
+    if should_update {
+        update::run_update()?;
+        update::restart_after_update(&args)?;
+    }
     Ok(())
 }
 
@@ -293,6 +313,7 @@ mod tests {
 
         assert_eq!(cli_subcommand(&["--data-dir".into(), "/p".into(), "login".into()]), Some("login"));
         assert_eq!(cli_subcommand(&["sync".into()]), Some("sync"));
+        assert_eq!(cli_subcommand(&["update".into()]), Some("update"));
         assert_eq!(cli_subcommand(&["--data-dir=/p".into()]), None);
 
         let _ = std::fs::remove_dir_all(&tmp);

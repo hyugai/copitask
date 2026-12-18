@@ -52,6 +52,11 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         usage: "/logout",
         description: "Sign out of Google Drive auto-sync",
     },
+    CommandSpec {
+        name: "/update",
+        usage: "/update",
+        description: "Update copitask from main branch and restart",
+    },
 ];
 
 /// Parsed CRUD command entered in Command mode.
@@ -66,6 +71,7 @@ pub enum ParsedCommand {
     Del,
     Login,
     Logout,
+    Update,
 }
 
 fn parse_name_list(arg: &str, usage: &str) -> Result<Vec<String>, String> {
@@ -150,6 +156,13 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
                 Err("Usage: /logout (takes no arguments)".to_string())
             } else {
                 Ok(ParsedCommand::Logout)
+            }
+        }
+        "/update" => {
+            if !arg.is_empty() {
+                Err("Usage: /update (takes no arguments)".to_string())
+            } else {
+                Ok(ParsedCommand::Update)
             }
         }
         other => Err(format!("Unknown command: {other}")),
@@ -243,6 +256,7 @@ mod tests {
         assert_eq!(parse_command("/del"), Ok(ParsedCommand::Del));
         assert_eq!(parse_command("/login"), Ok(ParsedCommand::Login));
         assert_eq!(parse_command("/logout"), Ok(ParsedCommand::Logout));
+        assert_eq!(parse_command("/update"), Ok(ParsedCommand::Update));
     }
 
     #[test]
@@ -260,6 +274,7 @@ mod tests {
         assert!(parse_command("/del extra").is_err());
         assert!(parse_command("/login extra").is_err());
         assert!(parse_command("/logout extra").is_err());
+        assert!(parse_command("/update extra").is_err());
     }
 
     #[test]

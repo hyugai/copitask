@@ -250,6 +250,7 @@ Commands are entered in the bottom input box in **Command mode**:
 | **Update / Complete** | `/done` | Any selected entity (not root section headers `today`, `events`, `projects`) | Sets `done: true` in the entity's YAML frontmatter (or toggles back to `done: false` if already done), excludes completed items from `today`, sorts them after active siblings, styles them dimmed/crossed-out in `Hierarchy`, and reloads the tree immediately without confirmation. |
 | **Delete** | `/del` | Any selected entity (not root section headers `today`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). On confirm, removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
 | **Cloud Auth** | `/login` / `/logout` | Global | Starts interactive browser Google Drive OAuth sign-in (`/login`) or clears saved tokens (`/logout`); syncing runs implicitly in the background when signed in. |
+| **App Update** | `/update` | Global | Rebuilds/reinstalls `copitask` from `main` and restarts (also triggered via the startup `Update Available` pop-up notification when `main` has newer commits, or `copitask update` from CLI). |
 
 > **Note on `today`**: Completing (`/done`), editing (`/edit`), or deleting (`/del`) an item while selected under `today` operates on the underlying `Event` or `Task` so there is a single source of truth. Saving an edit or toggling `/done` that changes `name`, `due`, `start`, `end`, or `done` immediately re-sorts the tree and updates `today` membership.
 
@@ -260,10 +261,11 @@ Commands are entered in the bottom input box in **Command mode**:
 ```text
 src/
 ├── main.rs          # CLI flags/subcommands, data-dir resolution, terminal cursor & setup/teardown, event loop
-├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting & sync hooks
+├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting, sync & update hooks
 ├── model.rs         # Entity structs (Event, Project, Task), EntityRef, TreeNodeId, TreeRow
 ├── storage.rs       # Load/save Markdown files, frontmatter parsing/updates, date/time & done sorting
-├── commands.rs      # /project, /event, /task, /details, /edit, /done, /del, /login, /logout parser
+├── commands.rs      # /project, /event, /task, /details, /edit, /done, /del, /login, /logout, /update parser
+├── update.rs        # Embedded main SHA check (GitHub API / git ls-remote), `copitask update` & restart
 ├── sync/
 │   ├── mod.rs       # Implicit background auto-sync worker, two-way manifest diffing & conflict handling
 │   ├── auth.rs      # Google OAuth 2.0 PKCE loopback sign-in, token persistence & refresh

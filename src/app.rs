@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, NaiveDateTime};
@@ -17,6 +18,7 @@ use crate::storage::{
     parse_datetime_prefix, task_is_due_today,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
+use crate::update::{self, UpdateInfo};
 
 /// Vim modal sub-states active only inside the right-hand Markdown editor (`/edit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,6 +889,11 @@ pub struct AppState {
     pub yank_register: YankRegister,
     pub sync_status: SyncStatus,
     pub sync: SyncHandle,
+    pub available_update: Option<UpdateInfo>,
+    pub show_update_popup: bool,
+    pub update_dismissed: bool,
+    pub pending_update: bool,
+    update_rx: Option<Receiver<Option<UpdateInfo>>>,
     pub should_quit: bool,
 }
 
@@ -921,6 +928,11 @@ impl AppState {
             yank_register: YankRegister::default(),
             sync_status: SyncStatus::LocalOnly,
             sync: SyncHandle::inert(),
+            available_update: None,
+            show_update_popup: false,
+            update_dismissed: false,
+            pending_update: false,
+            update_rx: None,
             should_quit: false,
         };
         app.rebuild_rows(None);
@@ -930,6 +942,35 @@ impl AppState {
     /// Starts the implicit background Google Drive auto-sync worker.
     pub fn start_auto_sync(&mut self) {
         self.sync = SyncHandle::spawn(self.storage.root().to_path_buf());
+    }
+
+    /// Starts a non-blocking background check for newer commits on `main`.
+    pub fn start_update_check(&mut self) {
+        self.update_rx = Some(update::spawn_update_check());
+    }
+
+    /// Polls the background `main` update check and triggers the pop-up notification when ready.
+    pub fn poll_update_check(&mut self) {
+        let Some(rx) = self.update_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(info)) => {
+                self.set_available_update(info);
+                self.update_rx = None;
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => {
+                self.update_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    pub fn set_available_update(&mut self, info: UpdateInfo) {
+        self.available_update = Some(info);
+        if !self.update_dismissed && !matches!(self.mode, AppMode::Edit { .. }) {
+            self.show_update_popup = true;
+        }
     }
 
     /// Applies any pending background sync status or remote file updates.
@@ -1302,6 +1343,31 @@ impl AppState {
 
     /// Handles a keyboard event according to the active `AppMode`.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.show_update_popup {
+            match key.code {
+                KeyCode::Enter
+                | KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Char('u')
+                | KeyCode::Char('U') => {
+                    self.show_update_popup = false;
+                    self.pending_update = true;
+                    self.should_quit = true;
+                }
+                KeyCode::Esc
+                | KeyCode::Char('n')
+                | KeyCode::Char('N')
+                | KeyCode::Char('d')
+                | KeyCode::Char('D')
+                | KeyCode::Char('q') => {
+                    self.show_update_popup = false;
+                    self.update_dismissed = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match self.mode.clone() {
             AppMode::Normal => self.handle_normal_key(key),
             AppMode::Details => self.handle_details_key(key),
@@ -1745,6 +1811,11 @@ impl AppState {
             }
             ParsedCommand::Logout => {
                 self.sync.trigger_logout();
+            }
+            ParsedCommand::Update => {
+                self.show_update_popup = false;
+                self.pending_update = true;
+                self.should_quit = true;
             }
         }
     }
@@ -2403,6 +2474,9 @@ impl AppState {
         self.editor.pending_op = None;
         self.editor.ex_input.clear();
         self.set_status(status, false);
+        if self.available_update.is_some() && !self.update_dismissed {
+            self.show_update_popup = true;
+        }
     }
 
     fn save_editor(&mut self) -> bool {
@@ -3550,5 +3624,42 @@ mod tests {
         app.execute_command_line("/task Confirm Receipt");
         assert_eq!(app.selected_row().unwrap().name, "Confirm Receipt");
         assert!(matches!(app.selected_row().unwrap().id, TreeNodeId::InTodays(_)));
+    }
+
+    #[test]
+    fn update_popup_handles_dismiss_and_confirm() {
+        let tmp = TempDir::new("update_popup");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        let info = UpdateInfo {
+            remote_sha: "abcdef1234567890".to_string(),
+            short_sha: "abcdef1".to_string(),
+            summary: "Add feature X".to_string(),
+        };
+
+        // Receiving update info in Normal mode opens the pop-up notification
+        app.set_available_update(info.clone());
+        assert!(app.show_update_popup);
+        assert!(!app.pending_update);
+
+        // Dismissing with Esc hides popup without quitting
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_update_popup);
+        assert!(app.update_dismissed);
+        assert!(!app.should_quit);
+
+        // Re-opening via /update command schedules pending_update and exits cleanly
+        app.execute_command_line("/update");
+        assert!(app.pending_update);
+        assert!(app.should_quit);
+
+        // Confirming directly from popup with Enter also schedules update
+        let mut app2 = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app2.set_available_update(info);
+        app2.handle_key(key(KeyCode::Enter));
+        assert!(!app2.show_update_popup);
+        assert!(app2.pending_update);
+        assert!(app2.should_quit);
     }
 }
