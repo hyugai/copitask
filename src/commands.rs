@@ -33,6 +33,11 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         description: "Edit selected entity markdown",
     },
     CommandSpec {
+        name: "/done",
+        usage: "/done",
+        description: "Toggle done status on selected entity",
+    },
+    CommandSpec {
         name: "/del",
         usage: "/del",
         description: "Delete selected entity",
@@ -47,6 +52,7 @@ pub enum ParsedCommand {
     Task(Vec<String>),
     Details,
     Edit,
+    Done,
     Del,
 }
 
@@ -104,6 +110,13 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
                 Err("Usage: /edit (takes no arguments)".to_string())
             } else {
                 Ok(ParsedCommand::Edit)
+            }
+        }
+        "/done" => {
+            if !arg.is_empty() {
+                Err("Usage: /done (takes no arguments)".to_string())
+            } else {
+                Ok(ParsedCommand::Done)
             }
         }
         "/del" => {
@@ -200,6 +213,7 @@ mod tests {
         );
         assert_eq!(parse_command("/details"), Ok(ParsedCommand::Details));
         assert_eq!(parse_command("/edit"), Ok(ParsedCommand::Edit));
+        assert_eq!(parse_command("/done"), Ok(ParsedCommand::Done));
         assert_eq!(parse_command("/del"), Ok(ParsedCommand::Del));
     }
 
@@ -214,6 +228,7 @@ mod tests {
         assert!(parse_command("/task").is_err());
         assert!(parse_command("/details extra").is_err());
         assert!(parse_command("/edit extra").is_err());
+        assert!(parse_command("/done extra").is_err());
         assert!(parse_command("/del extra").is_err());
     }
 
@@ -239,6 +254,12 @@ mod tests {
         assert_eq!(e_matches, vec!["/event", "/edit"]);
 
         assert_eq!(autocomplete_candidate("/de").map(|c| c.name), Some("/details"));
+        assert_eq!(autocomplete_candidate("/do").map(|c| c.name), Some("/done"));
+        let all_d: Vec<_> = matching_commands("/d")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(all_d, vec!["/details", "/done", "/del"]);
         assert_eq!(autocomplete_candidate("/details"), None);
         assert_eq!(autocomplete_candidate("/details "), None);
         assert_eq!(autocomplete_candidate("/"), None);

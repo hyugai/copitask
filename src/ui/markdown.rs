@@ -63,9 +63,23 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
     let start = app.editor.scroll_row;
     let end = (start + text_area.height as usize).min(app.editor.lines.len());
 
-    let visible_lines: Vec<Line> = app.editor.lines[start..end]
-        .iter()
-        .map(|line| Line::from(Span::raw(line.as_str())))
+    let visual_bounds = match vim_mode {
+        VimMode::Visual => app
+            .editor
+            .visual_char_bounds()
+            .map(|(s, e)| (false, s.0, s.1, e.0, e.1)),
+        VimMode::VisualLine => app
+            .editor
+            .visual_line_range()
+            .map(|(sr, er)| (true, sr, 0, er, usize::MAX)),
+        _ => None,
+    };
+
+    let visible_lines: Vec<Line> = (start..end)
+        .map(|row_idx| {
+            let line = app.editor.lines[row_idx].as_str();
+            render_editor_line(line, row_idx, visual_bounds)
+        })
         .collect();
 
     let paragraph = Paragraph::new(Text::from(visible_lines));
@@ -92,6 +106,58 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
             .saturating_add((rel_row as u16).min(text_area.height.saturating_sub(1)));
         frame.set_cursor_position(Position::new(x, y));
     }
+}
+
+fn render_editor_line(
+    line: &str,
+    row_idx: usize,
+    visual_bounds: Option<(bool, usize, usize, usize, usize)>,
+) -> Line<'static> {
+    let Some((linewise, sr, sc, er, ec)) = visual_bounds else {
+        return Line::from(Span::raw(line.to_string()));
+    };
+    if row_idx < sr || row_idx > er {
+        return Line::from(Span::raw(line.to_string()));
+    }
+
+    let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+    let char_count = line.chars().count();
+    if char_count == 0 {
+        return Line::from(Span::styled(" ", sel_style));
+    }
+
+    let (c_start, c_end_excl) = if linewise {
+        (0, char_count)
+    } else {
+        let s = if row_idx == sr { sc.min(char_count) } else { 0 };
+        let e = if row_idx == er {
+            ec.saturating_add(1).min(char_count)
+        } else {
+            char_count
+        };
+        (s, e.max(s))
+    };
+
+    let byte_at = |col: usize| -> usize {
+        line.char_indices()
+            .nth(col)
+            .map(|(i, _)| i)
+            .unwrap_or(line.len())
+    };
+    let sb = byte_at(c_start);
+    let eb = byte_at(c_end_excl);
+
+    let mut spans = Vec::new();
+    if sb > 0 {
+        spans.push(Span::raw(line[..sb].to_string()));
+    }
+    if eb > sb {
+        spans.push(Span::styled(line[sb..eb].to_string(), sel_style));
+    }
+    if eb < line.len() {
+        spans.push(Span::raw(line[eb..].to_string()));
+    }
+    Line::from(spans)
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
@@ -168,7 +234,7 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
                 "Lists events occurring today and tasks whose due date matches today.",
             ));
             lines.push(Line::from(
-                "Move with j/k to inspect, or press / then run /edit or /del on any item.",
+                "Move with j/k to inspect, or press / then run /done, /edit, or /del on any item.",
             ));
         }
         SectionKind::Events => {

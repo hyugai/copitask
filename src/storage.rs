@@ -164,6 +164,23 @@ impl Storage {
         Ok(())
     }
 
+    /// Updates the `done` YAML frontmatter field on an existing entity's `.md` file.
+    pub fn set_markdown_done(&self, file_path: &Path, done: bool) -> Result<()> {
+        let raw = if file_path.is_file() {
+            fs::read_to_string(file_path)
+                .with_context(|| format!("failed to read {}", file_path.display()))?
+        } else {
+            let fallback_name = file_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("item");
+            project_template(fallback_name)
+        };
+        let updated = set_frontmatter_field(&raw, "done", if done { "true" } else { "false" });
+        self.save_markdown(file_path, &updated)
+    }
+
     /// Deletes an entity (and any nested subtasks/tasks) from disk.
     pub fn delete_entity(&self, entity: &EntityRef) -> Result<()> {
         match entity {
@@ -301,6 +318,7 @@ fn load_event_file(slug: &str, path: &Path, tasks: Vec<TaskItem>) -> Result<Even
         start: field_or(&fields, "start", ""),
         end: field_or(&fields, "end", ""),
         estimated: field_or(&fields, "estimated", ""),
+        done: field_bool(&fields, "done"),
         file_path: path.to_path_buf(),
         raw_markdown,
         tasks,
@@ -326,6 +344,7 @@ fn load_project(slug: &str, dir: &Path) -> Result<ProjectItem> {
     Ok(ProjectItem {
         slug: slug.to_string(),
         name: field_or(&fields, "name", slug),
+        done: field_bool(&fields, "done"),
         file_path: md_path,
         raw_markdown,
         tasks,
@@ -370,6 +389,7 @@ fn load_task_file(slug: &str, md_path: &Path, subtasks: Vec<TaskItem>) -> Result
         due: field_or(&fields, "due", ""),
         remaining: field_or(&fields, "remaining", ""),
         estimated: field_or(&fields, "estimated", ""),
+        done: field_bool(&fields, "done"),
         file_path: md_path.to_path_buf(),
         raw_markdown,
         subtasks,
@@ -435,6 +455,65 @@ fn field_or(fields: &[(String, String)], key: &str, default: &str) -> String {
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.to_string())
+}
+
+fn field_bool(fields: &[(String, String)], key: &str) -> bool {
+    fields
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
+        .unwrap_or(false)
+}
+
+/// Inserts or updates `key: value` inside a document's leading YAML frontmatter block.
+pub fn set_frontmatter_field(raw: &str, key: &str, value: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let had_trailing_newline = normalized.ends_with('\n');
+    let lines: Vec<&str> = normalized.lines().collect();
+
+    if lines.first().map(|l| l.trim()) == Some("---")
+        && let Some(close_idx) = lines.iter().skip(1).position(|l| l.trim() == "---")
+    {
+        let close_pos = close_idx + 1;
+        let target_key = key.to_ascii_lowercase();
+        let new_line = format!("{key}: {value}");
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+        let mut replaced = false;
+
+        out_lines.push(lines[0].to_string());
+        for line in &lines[1..close_pos] {
+            if let Some((k, _)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case(&target_key)
+            {
+                if !replaced {
+                    out_lines.push(new_line.clone());
+                    replaced = true;
+                }
+                continue;
+            }
+            out_lines.push((*line).to_string());
+        }
+        if !replaced {
+            out_lines.push(new_line);
+        }
+        for line in &lines[close_pos..] {
+            out_lines.push((*line).to_string());
+        }
+
+        let mut joined = out_lines.join("\n");
+        if had_trailing_newline || !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        return joined;
+    }
+
+    let trimmed = normalized.trim_start_matches('\n');
+    if trimmed.is_empty() {
+        format!("---\n{key}: {value}\n---\n")
+    } else {
+        format!("---\n{key}: {value}\n---\n\n{trimmed}")
+    }
 }
 
 /// Parses a leading `YYYY-MM-DD` date and optional `HH:MM[:SS]` time from strings
@@ -505,21 +584,25 @@ pub fn cmp_by_date_to_today(
     primary.then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
 }
 
-/// Sorts events, projects, and nested tasks/subtasks relative to `today`.
+/// Sorts events, projects, and nested tasks/subtasks relative to `today`,
+/// placing completed (`done: true`) items after active items within each level.
 pub fn sort_store_data(data: &mut StoreData, today: NaiveDate) {
     data.events.sort_by(|a, b| {
-        cmp_by_date_to_today(
-            effective_event_datetime(a, today),
-            &a.name,
-            effective_event_datetime(b, today),
-            &b.name,
-            today,
-        )
+        a.done.cmp(&b.done).then_with(|| {
+            cmp_by_date_to_today(
+                effective_event_datetime(a, today),
+                &a.name,
+                effective_event_datetime(b, today),
+                &b.name,
+                today,
+            )
+        })
     });
     for event in &mut data.events {
         sort_tasks_recursive(&mut event.tasks, today);
     }
-    data.projects.sort_by_key(|a| a.name.to_lowercase());
+    data.projects
+        .sort_by(|a, b| a.done.cmp(&b.done).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     for project in &mut data.projects {
         sort_tasks_recursive(&mut project.tasks, today);
     }
@@ -530,13 +613,15 @@ fn sort_tasks_recursive(tasks: &mut [TaskItem], today: NaiveDate) {
         sort_tasks_recursive(&mut task.subtasks, today);
     }
     tasks.sort_by(|a, b| {
-        cmp_by_date_to_today(
-            parse_datetime_prefix(&a.due),
-            &a.name,
-            parse_datetime_prefix(&b.due),
-            &b.name,
-            today,
-        )
+        a.done.cmp(&b.done).then_with(|| {
+            cmp_by_date_to_today(
+                parse_datetime_prefix(&a.due),
+                &a.name,
+                parse_datetime_prefix(&b.due),
+                &b.name,
+                today,
+            )
+        })
     });
 }
 
@@ -703,6 +788,7 @@ mod tests {
             start: "2026-12-16 09:00".into(),
             end: "2026-12-18 17:00".into(),
             estimated: "16h".into(),
+            done: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             tasks: Vec::new(),
@@ -715,6 +801,7 @@ mod tests {
             due: "2026-12-17".into(),
             remaining: "1h".into(),
             estimated: "2h".into(),
+            done: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             subtasks: Vec::new(),
@@ -911,5 +998,65 @@ mod tests {
         let after_ev_del = storage.load_all_with_date(today).unwrap();
         assert!(after_ev_del.events.is_empty());
         assert!(!tmp.path.join("events").join("summit").exists());
+    }
+
+    #[test]
+    fn set_frontmatter_done_and_sort_completed_last() {
+        let tmp = TempDir::new("done_storage");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let inserted = set_frontmatter_field(
+            "---\nname: Alpha\ndue: 2026-12-17\n---\n\n## Docs\n- Note\n",
+            "done",
+            "true",
+        );
+        assert_eq!(
+            inserted,
+            "---\nname: Alpha\ndue: 2026-12-17\ndone: true\n---\n\n## Docs\n- Note\n"
+        );
+        let toggled_back = set_frontmatter_field(&inserted, "done", "false");
+        assert_eq!(
+            toggled_back,
+            "---\nname: Alpha\ndue: 2026-12-17\ndone: false\n---\n\n## Docs\n- Note\n"
+        );
+
+        storage.create_project("Beta").unwrap();
+        storage.create_project("Alpha").unwrap();
+        storage
+            .set_markdown_done(&tmp.path.join("projects").join("alpha").join("_project.md"), true)
+            .unwrap();
+
+        let owner = TaskOwner::Project("beta".to_string());
+        storage.create_task(&owner, &[], "Active Task").unwrap();
+        storage.create_task(&owner, &[], "Done Task").unwrap();
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join("beta")
+                    .join("tasks")
+                    .join("done-task.md"),
+                true,
+            )
+            .unwrap();
+
+        let data = storage.load_all_with_date(today).unwrap();
+        let proj_names: Vec<(&str, bool)> = data
+            .projects
+            .iter()
+            .map(|p| (p.name.as_str(), p.done))
+            .collect();
+        assert_eq!(proj_names, vec![("Beta", false), ("Alpha", true)]);
+
+        let task_names: Vec<(&str, bool)> = data.projects[0]
+            .tasks
+            .iter()
+            .map(|t| (t.name.as_str(), t.done))
+            .collect();
+        assert_eq!(
+            task_names,
+            vec![("Active Task", false), ("Done Task", true)]
+        );
     }
 }

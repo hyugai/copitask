@@ -35,6 +35,9 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 TreeNodeId::Section(_) => Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
+                _ if row.done => Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::CROSSED_OUT),
                 _ => Style::default().fg(Color::Gray),
             };
             let line = Line::from(vec![

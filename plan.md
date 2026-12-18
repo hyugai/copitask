@@ -1,7 +1,7 @@
 # AGENTS
 - do NOT modify this file
 
-# expected mechanism
+# expected features
 - hierarchical style with following entities and their level
     - todays 
         - tasks/events due today
@@ -33,11 +33,14 @@
         - /details
             - read-only mode
     - delete
+        - /done
+            - mark an entity as done
         - /del
             - effective for any currently selected entity
     - update
         - /edit
             - effective for any currently selected entity
+
 # expected UI/UX
 - Vim style
     - Normal mode

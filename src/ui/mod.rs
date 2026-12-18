@@ -57,6 +57,12 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Edit {
             vim_mode: VimMode::Command,
         } => (" VIM CMD ", Color::Yellow),
+        AppMode::Edit {
+            vim_mode: VimMode::Visual,
+        } => (" VIM VISUAL ", Color::LightMagenta),
+        AppMode::Edit {
+            vim_mode: VimMode::VisualLine,
+        } => (" VIM V-LINE ", Color::LightMagenta),
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
     };
 
@@ -94,13 +100,16 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b x/X D d* yy/p u  i: insert  :: ex (:w :wq :q!)",
+            } => "  |  h/j/k/l w/b x/X s/S D d* yy/p u  v/V: visual  i: insert  :: ex",
             AppMode::Edit {
                 vim_mode: VimMode::Insert,
             } => "  |  Esc: Vim normal  Ctrl+S: save",
             AppMode::Edit {
                 vim_mode: VimMode::Command,
             } => "  |  :w save  :q quit  :q! discard  :wq save & quit",
+            AppMode::Edit {
+                vim_mode: VimMode::Visual | VimMode::VisualLine,
+            } => "  |  h/j/k/l w/b 0/$ gg/G  y: yank  d/x: del  c/s: change  o: swap  Esc: normal",
             AppMode::ConfirmDelete { .. } => "  |  y: confirm  n/Esc: cancel",
         };
         spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
@@ -258,5 +267,53 @@ mod tests {
         let suggest_screen = buffer_text(&terminal);
         assert!(suggest_screen.contains("/details"));
         assert!(suggest_screen.contains("> /details"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Marking Design Sync done via /done styles it CROSSED_OUT in Hierarchy and shows Done: true in /details
+        app.selected_index = 1; // Design Sync under today
+        app.execute_command_line("/details");
+        app.execute_command_line("/done");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let done_screen = buffer_text(&terminal);
+        assert!(done_screen.contains("Design Sync [READ-ONLY]"));
+        assert!(done_screen.contains("Done:"));
+        assert!(done_screen.contains("true"));
+        let buf = terminal.backend().buffer();
+        let row_y = (0..buf.area.height)
+            .find(|&y| {
+                let line: String = (0..38).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("Design Sync")
+            })
+            .unwrap();
+        let cell_x = (0..38)
+            .find(|&x| buf[(x, row_y)].symbol() == "D")
+            .unwrap();
+        assert!(buf[(cell_x, row_y)].modifier.contains(Modifier::CROSSED_OUT));
+
+        // Visual selection in /edit highlights selected characters with Blue background and shows VIM VISUAL
+        app.execute_command_line("/edit");
+        app.editor.lines = vec!["hello world".to_string()];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let vis_screen = buffer_text(&terminal);
+        assert!(vis_screen.contains("Design Sync* [VIM VISUAL]") || vis_screen.contains("Design Sync [VIM VISUAL]"));
+        assert!(vis_screen.contains("VIM VISUAL"));
+        let vbuf = terminal.backend().buffer();
+        let ed_y = (0..vbuf.area.height)
+            .find(|&y| {
+                let line: String = (40..vbuf.area.width).map(|x| vbuf[(x, y)].symbol()).collect();
+                line.contains("hello world")
+            })
+            .unwrap();
+        let h_x = (40..vbuf.area.width)
+            .find(|&x| vbuf[(x, ed_y)].symbol() == "h")
+            .unwrap();
+        assert_eq!(vbuf[(h_x, ed_y)].bg, Color::Blue);
+        assert_eq!(vbuf[(h_x + 2, ed_y)].bg, Color::Blue);
+        assert_ne!(vbuf[(h_x + 3, ed_y)].bg, Color::Blue);
     }
 }

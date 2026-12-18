@@ -73,7 +73,7 @@ fn desired_cursor_shape(mode: &AppMode) -> CursorShape {
         }
         | AppMode::Command => CursorShape::Bar,
         AppMode::Edit {
-            vim_mode: VimMode::Normal,
+            vim_mode: VimMode::Normal | VimMode::Visual | VimMode::VisualLine,
         } => CursorShape::Block,
         _ => CursorShape::Default,
     }

@@ -80,11 +80,12 @@ git add .copitask && git commit -m "Update tasks/events" && git push
 | | `/` or `:` | Enter Command mode |
 | | `Esc` or `q` | Close right panel |
 | **`Edit (VimNormal)`** | `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G` | Motions |
-| | `i`/`a`/`I`/`A`/`o`/`O` | Enter `VimInsert` |
+| | `i`/`a`/`I`/`A`/`o`/`O`, `s`/`S` | Enter `VimInsert` (`s`/`S` substitutes char/line) |
+| | `v` / `V` | Enter Visual / Visual-Line selection (`y`, `d`/`x`, `c`/`s`, `o`, `Esc`) |
 | | `x`, `X`, `D`, `d{w,b,$,0,d,j,k,G,gg}`, `u` | Delete chars, ranges, or lines; undo |
 | | `yy`/`Y`, `yw`/`yb`/`y$`/`y0`, `p`/`P` | Yank & paste (linewise or inline) |
 | | `Ctrl+S` | Quick save |
-| | `:` | Enter `VimCommand` (`:w`, `:q`, `:q!`, `:wq`) |
+| | `:` | Enter `VimCommand` (`:w`, `:q`, `:q!`, `:wq`, `:[%]s/old/new/[g]`) |
 | **`Command`** | `Tab` | Complete top match + space |
 | | `Enter` | Complete partial prefix + space, or run command |
 | | `Esc` | Cancel |
@@ -97,4 +98,5 @@ git add .copitask && git commit -m "Update tasks/events" && git push
 | `/task <names>` | Create task(s) under selected event or project, or subtask(s) under selected task |
 | `/details` | Open read-only Markdown right panel (browse left, `Tab` to focus right) |
 | `/edit` | Open & focus right-pane Vim editor on selected entity |
+| `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `today`) |
 | `/del` | Delete selected entity (with confirmation) |

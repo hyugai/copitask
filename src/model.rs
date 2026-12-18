@@ -63,6 +63,7 @@ pub struct TreeRow {
     pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
+    pub done: bool,
 }
 
 /// Parsed metadata, raw Markdown content, and recursive tasks for an Event.
@@ -73,6 +74,7 @@ pub struct EventItem {
     pub start: String,
     pub end: String,
     pub estimated: String,
+    pub done: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
     pub tasks: Vec<TaskItem>,
@@ -86,6 +88,7 @@ pub struct TaskItem {
     pub due: String,
     pub remaining: String,
     pub estimated: String,
+    pub done: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
     pub subtasks: Vec<TaskItem>,
@@ -96,6 +99,7 @@ pub struct TaskItem {
 pub struct ProjectItem {
     pub slug: String,
     pub name: String,
+    pub done: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
     pub tasks: Vec<TaskItem>,

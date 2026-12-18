@@ -43,7 +43,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
             Style::default().fg(Color::DarkGray),
             " Command ",
             Line::from(Span::styled(
-                "Press / to enter Command mode (/project, /event, /task, /details, /edit, /del)",
+                "Press / to enter Command mode (/project, /event, /task, /details, /edit, /done, /del)",
                 Style::default().fg(Color::DarkGray),
             )),
         ),

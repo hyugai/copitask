@@ -23,6 +23,8 @@ pub enum VimMode {
     Normal,
     Insert,
     Command,
+    Visual,
+    VisualLine,
 }
 
 impl VimMode {
@@ -31,6 +33,8 @@ impl VimMode {
             VimMode::Normal => "VIM NORMAL",
             VimMode::Insert => "VIM INSERT",
             VimMode::Command => "VIM CMD",
+            VimMode::Visual => "VIM VISUAL",
+            VimMode::VisualLine => "VIM V-LINE",
         }
     }
 }
@@ -89,6 +93,7 @@ pub struct MarkdownEditor {
     pub entity: Option<EntityRef>,
     pub file_path: Option<PathBuf>,
     pub pending_op: Option<PendingOp>,
+    pub visual_anchor: Option<(usize, usize)>,
     pub ex_input: String,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
 }
@@ -108,6 +113,7 @@ impl MarkdownEditor {
         self.entity = Some(entity);
         self.file_path = Some(file_path);
         self.pending_op = None;
+        self.visual_anchor = None;
         self.ex_input.clear();
         self.undo_stack.clear();
     }
@@ -228,6 +234,249 @@ impl MarkdownEditor {
             self.lines[self.cursor_row].push_str(&next);
             self.dirty = true;
         }
+    }
+
+    pub fn substitute_char(&mut self) -> Option<YankRegister> {
+        self.push_undo();
+        let len = self.current_line_chars();
+        if self.cursor_col >= len {
+            return None;
+        }
+        let line = self.lines.get_mut(self.cursor_row)?;
+        let remove_at = Self::byte_index(line, self.cursor_col);
+        let ch = line.remove(remove_at);
+        self.dirty = true;
+        Some(YankRegister {
+            text: ch.to_string(),
+            linewise: false,
+        })
+    }
+
+    pub fn substitute_line(&mut self) -> Option<YankRegister> {
+        self.push_undo();
+        let line = self.lines.get_mut(self.cursor_row)?;
+        self.cursor_col = 0;
+        if line.is_empty() {
+            return None;
+        }
+        let removed = std::mem::take(line);
+        self.dirty = true;
+        Some(YankRegister {
+            text: removed,
+            linewise: true,
+        })
+    }
+
+    pub fn substitute_pattern(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        all_lines: bool,
+        global: bool,
+    ) -> usize {
+        if pattern.is_empty() || self.lines.is_empty() {
+            return 0;
+        }
+        let row_range = if all_lines {
+            0..self.lines.len()
+        } else {
+            let r = self.cursor_row.min(self.lines.len() - 1);
+            r..(r + 1)
+        };
+
+        let mut total_hits = 0usize;
+        for row in row_range.clone() {
+            let line = &self.lines[row];
+            if global {
+                total_hits += line.matches(pattern).count();
+            } else if line.contains(pattern) {
+                total_hits += 1;
+            }
+        }
+        if total_hits == 0 {
+            return 0;
+        }
+
+        self.push_undo();
+        for row in row_range {
+            if let Some(line) = self.lines.get_mut(row) {
+                let updated = if global {
+                    line.replace(pattern, replacement)
+                } else {
+                    line.replacen(pattern, replacement, 1)
+                };
+                if updated != *line {
+                    *line = updated;
+                }
+            }
+        }
+        self.clamp_normal_col();
+        self.dirty = true;
+        total_hits
+    }
+
+    pub fn visual_line_range(&self) -> Option<(usize, usize)> {
+        let (ar, _) = self.visual_anchor?;
+        if self.lines.is_empty() {
+            return None;
+        }
+        let max_row = self.lines.len() - 1;
+        let r1 = ar.min(max_row);
+        let r2 = self.cursor_row.min(max_row);
+        Some((r1.min(r2), r1.max(r2)))
+    }
+
+    pub fn visual_char_bounds(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (ar, ac) = self.visual_anchor?;
+        if self.lines.is_empty() {
+            return None;
+        }
+        let max_row = self.lines.len() - 1;
+        let r1 = ar.min(max_row);
+        let r2 = self.cursor_row.min(max_row);
+        let c1 = ac.min(self.lines[r1].chars().count().saturating_sub(1));
+        let c2 = self
+            .cursor_col
+            .min(self.lines[r2].chars().count().saturating_sub(1));
+        if (r1, c1) <= (r2, c2) {
+            Some(((r1, c1), (r2, c2)))
+        } else {
+            Some(((r2, c2), (r1, c1)))
+        }
+    }
+
+    pub fn swap_visual_anchor(&mut self) {
+        if let Some((ar, ac)) = self.visual_anchor {
+            self.visual_anchor = Some((self.cursor_row, self.cursor_col));
+            self.cursor_row = ar.min(self.lines.len().saturating_sub(1));
+            self.cursor_col = ac;
+            self.clamp_normal_col();
+        }
+    }
+
+    fn extract_visual_char_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        let (sr, sc) = start;
+        let (er, ec) = end;
+        if sr == er {
+            let line = &self.lines[sr];
+            if line.is_empty() {
+                return String::new();
+            }
+            let sb = Self::byte_index(line, sc);
+            let eb = Self::byte_index(line, ec + 1);
+            return line[sb..eb].to_string();
+        }
+        let mut out = Vec::with_capacity(er - sr + 1);
+        let first = &self.lines[sr];
+        out.push(if first.is_empty() {
+            String::new()
+        } else {
+            first[Self::byte_index(first, sc)..].to_string()
+        });
+        for row in (sr + 1)..er {
+            out.push(self.lines[row].clone());
+        }
+        let last = &self.lines[er];
+        out.push(if last.is_empty() {
+            String::new()
+        } else {
+            last[..Self::byte_index(last, ec + 1)].to_string()
+        });
+        out.join("\n")
+    }
+
+    pub fn yank_visual(&mut self, linewise: bool) -> Option<YankRegister> {
+        let reg = if linewise {
+            let (sr, er) = self.visual_line_range()?;
+            self.cursor_row = sr;
+            self.clamp_normal_col();
+            YankRegister {
+                text: self.lines[sr..=er].join("\n"),
+                linewise: true,
+            }
+        } else {
+            let (start, end) = self.visual_char_bounds()?;
+            let text = self.extract_visual_char_text(start, end);
+            self.cursor_row = start.0;
+            self.cursor_col = start.1;
+            self.clamp_normal_col();
+            YankRegister {
+                text,
+                linewise: false,
+            }
+        };
+        self.visual_anchor = None;
+        self.pending_op = None;
+        Some(reg)
+    }
+
+    pub fn delete_visual(&mut self, linewise: bool, for_change: bool) -> Option<YankRegister> {
+        let reg = if linewise {
+            let (sr, er) = self.visual_line_range()?;
+            if for_change {
+                self.push_undo();
+                let removed: Vec<String> = self.lines.drain(sr..=er).collect();
+                self.lines.insert(sr, String::new());
+                self.cursor_row = sr;
+                self.cursor_col = 0;
+                self.dirty = true;
+                YankRegister {
+                    text: removed.join("\n"),
+                    linewise: true,
+                }
+            } else {
+                self.delete_line_range(sr, er)
+            }
+        } else {
+            let (start, end) = self.visual_char_bounds()?;
+            let (sr, sc) = start;
+            let (er, ec) = end;
+            let deleted = self.extract_visual_char_text(start, end);
+            self.push_undo();
+            if sr == er {
+                if let Some(line) = self.lines.get_mut(sr)
+                    && !line.is_empty()
+                {
+                    let sb = Self::byte_index(line, sc);
+                    let eb = Self::byte_index(line, ec + 1);
+                    line.drain(sb..eb);
+                }
+            } else {
+                let prefix = {
+                    let first = &self.lines[sr];
+                    if first.is_empty() {
+                        String::new()
+                    } else {
+                        first[..Self::byte_index(first, sc)].to_string()
+                    }
+                };
+                let suffix = {
+                    let last = &self.lines[er];
+                    if last.is_empty() {
+                        String::new()
+                    } else {
+                        last[Self::byte_index(last, ec + 1)..].to_string()
+                    }
+                };
+                self.lines[sr] = format!("{prefix}{suffix}");
+                self.lines.drain((sr + 1)..=er);
+            }
+            self.cursor_row = sr;
+            self.cursor_col = sc;
+            if for_change {
+                self.cursor_col = self.cursor_col.min(self.current_line_chars());
+            } else {
+                self.clamp_normal_col();
+            }
+            self.dirty = true;
+            YankRegister {
+                text: deleted,
+                linewise: false,
+            }
+        };
+        self.visual_anchor = None;
+        self.pending_op = None;
+        Some(reg)
     }
 
     pub fn delete_char_normal(&mut self) -> Option<YankRegister> {
@@ -704,6 +953,7 @@ impl AppState {
             depth: 0,
             has_children: !todays_items.is_empty(),
             expanded: todays_expanded,
+            done: false,
         });
         if todays_expanded {
             for (entity_ref, name) in todays_items {
@@ -713,6 +963,7 @@ impl AppState {
                     depth: 1,
                     has_children: false,
                     expanded: false,
+                    done: false,
                 });
             }
         }
@@ -726,6 +977,7 @@ impl AppState {
             depth: 0,
             has_children: !self.data.events.is_empty(),
             expanded: events_expanded,
+            done: false,
         });
         if events_expanded {
             for event in &self.data.events {
@@ -739,6 +991,7 @@ impl AppState {
                     depth: 1,
                     has_children: !event.tasks.is_empty(),
                     expanded: event_expanded,
+                    done: event.done,
                 });
                 if event_expanded {
                     let owner = TaskOwner::Event(event.slug.clone());
@@ -758,6 +1011,7 @@ impl AppState {
             depth: 0,
             has_children: !self.data.projects.is_empty(),
             expanded: projects_expanded,
+            done: false,
         });
         if projects_expanded {
             for project in &self.data.projects {
@@ -771,6 +1025,7 @@ impl AppState {
                     depth: 1,
                     has_children: !project.tasks.is_empty(),
                     expanded: project_expanded,
+                    done: project.done,
                 });
                 if project_expanded {
                     let owner = TaskOwner::Project(project.slug.clone());
@@ -826,6 +1081,7 @@ impl AppState {
             depth,
             has_children: !task.subtasks.is_empty(),
             expanded,
+            done: task.done,
         });
         if expanded {
             for sub in &task.subtasks {
@@ -837,6 +1093,9 @@ impl AppState {
     fn collect_todays_items(&self) -> Vec<(EntityRef, String)> {
         let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
         for event in &self.data.events {
+            if event.done {
+                continue;
+            }
             if event_is_today(event, self.today) {
                 items.push((
                     effective_event_datetime(event, self.today),
@@ -852,6 +1111,9 @@ impl AppState {
             }
         }
         for project in &self.data.projects {
+            if project.done {
+                continue;
+            }
             let owner = TaskOwner::Project(project.slug.clone());
             for task in &project.tasks {
                 collect_todays_tasks(&owner, Vec::new(), task, self.today, &mut items);
@@ -892,7 +1154,7 @@ impl AppState {
         found
     }
 
-    /// Returns display name and raw Markdown for an `EntityRef`.
+    /// Returns display name, file path, and raw Markdown for an `EntityRef`.
     pub fn entity_details(&self, entity: &EntityRef) -> Option<(&str, &PathBuf, &str)> {
         match entity {
             EntityRef::Event { slug } => self
@@ -904,6 +1166,14 @@ impl AppState {
             EntityRef::Task { owner, path } => self
                 .find_task(owner, path)
                 .map(|t| (t.name.as_str(), &t.file_path, t.raw_markdown.as_str())),
+        }
+    }
+
+    fn entity_done_status(&self, entity: &EntityRef) -> Option<bool> {
+        match entity {
+            EntityRef::Event { slug } => self.find_event(slug).map(|e| e.done),
+            EntityRef::Project { slug } => self.find_project(slug).map(|p| p.done),
+            EntityRef::Task { owner, path } => self.find_task(owner, path).map(|t| t.done),
         }
     }
 
@@ -1356,6 +1626,34 @@ impl AppState {
                 };
                 self.set_status("Vim editor (i insert, :w save, :wq save & exit)", false);
             }
+            ParsedCommand::Done => {
+                let Some(entity) = self.selected_entity().cloned() else {
+                    self.set_status("Select an event, project, or task to mark done", true);
+                    return;
+                };
+                let Some((name, path, _)) = self.entity_details(&entity) else {
+                    self.set_status("Selected entity could not be loaded", true);
+                    return;
+                };
+                let label = name.to_string();
+                let path = path.clone();
+                let next_done = !self.entity_done_status(&entity).unwrap_or(false);
+                if let Err(err) = self.storage.set_markdown_done(&path, next_done) {
+                    self.set_status(format!("Failed to update status: {err}"), true);
+                    return;
+                }
+                let preferred = self.selected_row().map(|r| r.id.clone());
+                if let Err(err) = self.reload_from_disk(preferred) {
+                    self.set_status(format!("Updated, reload failed: {err}"), true);
+                    return;
+                }
+                self.details_scroll = 0;
+                if next_done {
+                    self.set_status(format!("Marked \"{label}\" as done"), false);
+                } else {
+                    self.set_status(format!("Reopened \"{label}\""), false);
+                }
+            }
             ParsedCommand::Del => {
                 let Some(entity) = self.selected_entity().cloned() else {
                     self.set_status("Select an event, project, or task to delete", true);
@@ -1449,7 +1747,47 @@ impl AppState {
             VimMode::Normal => self.handle_vim_normal_key(key),
             VimMode::Insert => self.handle_vim_insert_key(key),
             VimMode::Command => self.handle_vim_command_key(key),
+            VimMode::Visual => self.handle_vim_visual_key(key, false),
+            VimMode::VisualLine => self.handle_vim_visual_key(key, true),
         }
+    }
+
+    fn handle_vim_motion_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        match (code, mods) {
+            (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                self.editor.move_left_normal();
+            }
+            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                self.editor.move_down(true);
+            }
+            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                self.editor.move_up(true);
+            }
+            (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
+                self.editor.move_right_normal();
+            }
+            (KeyCode::Char('w'), KeyModifiers::NONE) => {
+                self.editor.move_word_forward();
+            }
+            (KeyCode::Char('b'), KeyModifiers::NONE) => {
+                self.editor.move_word_backward();
+            }
+            (KeyCode::Char('0'), KeyModifiers::NONE) | (KeyCode::Home, _) => {
+                self.editor.home();
+            }
+            (KeyCode::Char('$'), _) | (KeyCode::End, _) => {
+                self.editor.end_normal();
+            }
+            (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some(PendingOp::Goto);
+            }
+            (KeyCode::Char('G'), _) => {
+                self.editor.cursor_row = self.editor.lines.len().saturating_sub(1);
+                self.editor.clamp_normal_col();
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn handle_vim_normal_key(&mut self, key: KeyEvent) {
@@ -1557,40 +1895,27 @@ impl AppState {
             }
         }
 
+        if self.handle_vim_motion_key(code, mods) {
+            return;
+        }
+
         match (code, mods) {
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                 self.save_editor();
             }
-            (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
-                self.editor.move_left_normal();
+            (KeyCode::Char('v'), KeyModifiers::NONE) => {
+                self.editor.visual_anchor = Some((self.editor.cursor_row, self.editor.cursor_col));
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Visual,
+                };
+                self.clear_status();
             }
-            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
-                self.editor.move_down(true);
-            }
-            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
-                self.editor.move_up(true);
-            }
-            (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
-                self.editor.move_right_normal();
-            }
-            (KeyCode::Char('w'), KeyModifiers::NONE) => {
-                self.editor.move_word_forward();
-            }
-            (KeyCode::Char('b'), KeyModifiers::NONE) => {
-                self.editor.move_word_backward();
-            }
-            (KeyCode::Char('0'), KeyModifiers::NONE) | (KeyCode::Home, _) => {
-                self.editor.home();
-            }
-            (KeyCode::Char('$'), _) | (KeyCode::End, _) => {
-                self.editor.end_normal();
-            }
-            (KeyCode::Char('g'), KeyModifiers::NONE) => {
-                self.editor.pending_op = Some(PendingOp::Goto);
-            }
-            (KeyCode::Char('G'), _) => {
-                self.editor.cursor_row = self.editor.lines.len().saturating_sub(1);
-                self.editor.clamp_normal_col();
+            (KeyCode::Char('V'), _) => {
+                self.editor.visual_anchor = Some((self.editor.cursor_row, self.editor.cursor_col));
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::VisualLine,
+                };
+                self.clear_status();
             }
             (KeyCode::Char('x'), KeyModifiers::NONE) => {
                 if let Some(reg) = self.editor.delete_char_normal() {
@@ -1688,12 +2013,127 @@ impl AppState {
                 };
                 self.clear_status();
             }
+            (KeyCode::Char('s'), KeyModifiers::NONE) => {
+                if let Some(reg) = self.editor.substitute_char() {
+                    self.yank_register = reg;
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('S'), _) => {
+                if let Some(reg) = self.editor.substitute_line() {
+                    self.yank_register = reg;
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
             (KeyCode::Char(':'), _) => {
                 self.editor.ex_input.clear();
                 self.mode = AppMode::Edit {
                     vim_mode: VimMode::Command,
                 };
                 self.clear_status();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_vim_visual_key(&mut self, key: KeyEvent, linewise: bool) {
+        let code = key.code;
+        let mods = key.modifiers;
+
+        if let Some(PendingOp::Goto) = self.editor.pending_op.take()
+            && code == KeyCode::Char('g')
+        {
+            self.editor.cursor_row = 0;
+            self.editor.clamp_normal_col();
+            return;
+        }
+
+        if self.handle_vim_motion_key(code, mods) {
+            return;
+        }
+
+        match (code, mods) {
+            (KeyCode::Esc, _) => {
+                self.editor.visual_anchor = None;
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('v'), KeyModifiers::NONE) => {
+                if !linewise {
+                    self.editor.visual_anchor = None;
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                } else {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Visual,
+                    };
+                }
+                self.clear_status();
+            }
+            (KeyCode::Char('V'), _) => {
+                if linewise {
+                    self.editor.visual_anchor = None;
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                } else {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::VisualLine,
+                    };
+                }
+                self.clear_status();
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => {
+                self.editor.swap_visual_anchor();
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) | (KeyCode::Char('Y'), _) => {
+                if let Some(reg) = self.editor.yank_visual(linewise) {
+                    let msg = if linewise {
+                        let count = reg.text.lines().count().max(1);
+                        format!("Yanked {count} line{}", if count == 1 { "" } else { "s" })
+                    } else {
+                        "Yanked selection".to_string()
+                    };
+                    self.yank_register = reg;
+                    self.set_status(msg, false);
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE)
+            | (KeyCode::Char('x'), KeyModifiers::NONE)
+            | (KeyCode::Char('X'), _) => {
+                if let Some(reg) = self.editor.delete_visual(linewise, false) {
+                    self.yank_register = reg;
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('c'), KeyModifiers::NONE)
+            | (KeyCode::Char('s'), KeyModifiers::NONE)
+            | (KeyCode::Char('S'), _) => {
+                if let Some(reg) = self.editor.delete_visual(linewise, true) {
+                    self.yank_register = reg;
+                }
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Insert,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                self.save_editor();
             }
             _ => {}
         }
@@ -1797,7 +2237,29 @@ impl AppState {
                 };
             }
             other => {
-                self.set_status(format!("Not an editor command: :{other}"), true);
+                if let Some(sub_res) = parse_ex_substitute(other) {
+                    match sub_res {
+                        Ok(sub) => {
+                            let count = self.editor.substitute_pattern(
+                                &sub.pattern,
+                                &sub.replacement,
+                                sub.all_lines,
+                                sub.global,
+                            );
+                            if count == 0 {
+                                self.set_status(format!("Pattern not found: {}", sub.pattern), true);
+                            } else {
+                                let noun = if count == 1 { "substitution" } else { "substitutions" };
+                                self.set_status(format!("{count} {noun}"), false);
+                            }
+                        }
+                        Err(err) => {
+                            self.set_status(err, true);
+                        }
+                    }
+                } else {
+                    self.set_status(format!("Not an editor command: :{other}"), true);
+                }
                 self.mode = AppMode::Edit {
                     vim_mode: VimMode::Normal,
                 };
@@ -1864,6 +2326,76 @@ impl AppState {
     }
 }
 
+struct ExSubstitute {
+    all_lines: bool,
+    pattern: String,
+    replacement: String,
+    global: bool,
+}
+
+fn parse_ex_substitute(cmd: &str) -> Option<Result<ExSubstitute, String>> {
+    let (all_lines, rest) = if let Some(after_pct) = cmd.strip_prefix('%') {
+        (true, after_pct)
+    } else {
+        (false, cmd)
+    };
+
+    let after_s = rest.strip_prefix('s')?;
+    let Some(delim) = after_s.chars().next() else {
+        return Some(Err("Usage: :[%]s/pattern/replacement/[g]".to_string()));
+    };
+    if delim.is_ascii_alphanumeric() {
+        return None;
+    }
+
+    let body = &after_s[delim.len_utf8()..];
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+
+    for ch in body.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == delim && parts.len() < 2 {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    parts.push(current);
+
+    if parts.len() < 2 {
+        return Some(Err("Usage: :[%]s/pattern/replacement/[g]".to_string()));
+    }
+
+    let pattern = parts[0].clone();
+    if pattern.is_empty() {
+        return Some(Err("Empty substitute pattern".to_string()));
+    }
+    let replacement = parts[1].clone();
+    let flags = parts.get(2).map(String::as_str).unwrap_or("");
+    let mut global = false;
+    for flag in flags.chars() {
+        match flag {
+            'g' => global = true,
+            other => return Some(Err(format!("Unknown substitute flag: {other}"))),
+        }
+    }
+
+    Some(Ok(ExSubstitute {
+        all_lines,
+        pattern,
+        replacement,
+        global,
+    }))
+}
+
 fn collect_todays_tasks(
     owner: &TaskOwner,
     mut parent_path: Vec<String>,
@@ -1871,6 +2403,9 @@ fn collect_todays_tasks(
     today: NaiveDate,
     out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
 ) {
+    if task.done {
+        return;
+    }
     parent_path.push(task.slug.clone());
     if task_is_due_today(task, today) {
         out.push((
@@ -2582,5 +3117,281 @@ mod tests {
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.editor.lines, vec!["line 5"]);
         assert_eq!(app.yank_register.text, "gamma\nline 4");
+    }
+
+    #[test]
+    fn done_command_toggles_frontmatter_and_updates_today() {
+        let tmp = TempDir::new("done_cmd");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let EntityRef::Project { slug: proj_slug } = storage.create_project("Work").unwrap() else {
+            panic!("expected project");
+        };
+        let owner = TaskOwner::Project(proj_slug);
+        let EntityRef::Task { path: t1_path, .. } = storage.create_task(&owner, &[], "Alpha").unwrap() else {
+            panic!("expected task");
+        };
+        let EntityRef::Task { path: t2_path, .. } = storage.create_task(&owner, &[], "Beta").unwrap() else {
+            panic!("expected task");
+        };
+        let tasks_dir = tmp.path.join("projects").join("work").join("tasks");
+        storage
+            .save_markdown(
+                &tasks_dir.join(format!("{}.md", t1_path[0])),
+                "---\nname: Alpha\ndue: 2026-12-17 09:00\nremaining: 1h\nestimated: 2h\n---\n\n## Docs\n- Do alpha\n",
+            )
+            .unwrap();
+        storage
+            .save_markdown(
+                &tasks_dir.join(format!("{}.md", t2_path[0])),
+                "---\nname: Beta\ndue: 2026-12-17 11:00\nremaining: 1h\nestimated: 1h\n---\n\n## Docs\n- Do beta\n",
+            )
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+
+        // Calling /done on section header reports error
+        app.selected_index = 0;
+        app.execute_command_line("/done");
+        assert!(app.status_message.as_ref().is_some_and(|(_, err)| *err));
+
+        // Expand Work under projects so fallback selection lands on canonical Alpha
+        let work_id = TreeNodeId::Entity(EntityRef::Project {
+            slug: "work".to_string(),
+        });
+        app.expanded.insert(work_id);
+        app.rebuild_rows(None);
+
+        // Select Alpha under `today` and open /details
+        let alpha_today_idx = app
+            .rows
+            .iter()
+            .position(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Alpha")
+            .unwrap();
+        app.selected_index = alpha_today_idx;
+        app.execute_command_line("/details");
+
+        // Mark Alpha as done: excluded from `today`, marked done in `projects`, details updated
+        app.execute_command_line("/done");
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        assert!(app.data.projects[0].tasks.iter().find(|t| t.name == "Alpha").unwrap().done);
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Alpha")
+        );
+        // Active Beta sorts before done Alpha under Work
+        let work_tasks: Vec<(&str, bool)> = app.data.projects[0]
+            .tasks
+            .iter()
+            .map(|t| (t.name.as_str(), t.done))
+            .collect();
+        assert_eq!(work_tasks, vec![("Beta", false), ("Alpha", true)]);
+
+        let alpha_canonical = app
+            .rows
+            .iter()
+            .position(|r| matches!(r.id, TreeNodeId::Entity(EntityRef::Task { .. })) && r.name == "Alpha")
+            .unwrap();
+        assert_eq!(app.selected_index, alpha_canonical);
+        assert!(app.rows[alpha_canonical].done);
+
+        // Running /done again reopens Alpha and restores it to `today`
+        app.execute_command_line("/done");
+        assert!(!app.data.projects[0].tasks.iter().find(|t| t.name == "Alpha").unwrap().done);
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Alpha")
+        );
+    }
+
+    #[test]
+    fn vim_substitute_normal_s_and_ex_commands() {
+        let tmp = TempDir::new("vim_sub");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Demo");
+        app.execute_command_line("/edit");
+
+        app.editor.lines = vec![
+            "abc".to_string(),
+            "foo bar foo".to_string(),
+            "foo baz".to_string(),
+            "".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 2; // at last char 'c'
+
+        // `s` at end of line deletes 'c' without stepping back and enters VimInsert
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        assert_eq!(app.editor.lines[0], "ab");
+        assert_eq!(app.editor.cursor_col, 2);
+        assert_eq!(app.yank_register.text, "c");
+        assert!(!app.yank_register.linewise);
+
+        app.handle_key(key(KeyCode::Char('Z')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "abZ");
+
+        // `u` restores "abc"
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines[0], "abc");
+
+        // `s` on empty line enters VimInsert safely
+        app.editor.cursor_row = 3;
+        app.editor.cursor_col = 0;
+        app.handle_key(key(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Char('X')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[3], "X");
+
+        // `S` substitutes whole line and saves it linewise
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        assert_eq!(app.yank_register.text, "abc");
+        assert!(app.yank_register.linewise);
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_key(key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "new");
+
+        // `:s/foo/qux` replaces first occurrence on current line
+        app.editor.cursor_row = 1;
+        app.execute_vim_ex_command("s/foo/qux");
+        assert_eq!(app.editor.lines[1], "qux bar foo");
+        assert_eq!(app.editor.lines[2], "foo baz");
+
+        // `:%s/foo/oof/g` replaces remaining occurrences across all lines
+        app.execute_vim_ex_command("%s/foo/oof/g");
+        assert_eq!(app.editor.lines[1], "qux bar oof");
+        assert_eq!(app.editor.lines[2], "oof baz");
+
+        // Escaped delimiter and custom delimiter work
+        app.editor.lines[0] = "a/b a/b".to_string();
+        app.editor.cursor_row = 0;
+        app.execute_vim_ex_command("s/a\\/b/c\\/d/g");
+        assert_eq!(app.editor.lines[0], "c/d c/d");
+        app.execute_vim_ex_command("s|c/d|x|");
+        assert_eq!(app.editor.lines[0], "x c/d");
+
+        // Missing pattern sets error status without marking dirty/crashing
+        app.execute_vim_ex_command("s/nope/yes");
+        assert!(app.status_message.as_ref().is_some_and(|(_, err)| *err));
+    }
+
+    #[test]
+    fn vim_visual_and_visual_line_selection_yank_delete_and_change() {
+        let tmp = TempDir::new("vim_visual");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Demo");
+        app.execute_command_line("/edit");
+
+        app.editor.lines = vec![
+            "alpha beta".to_string(),
+            "gamma delta".to_string(),
+            "epsilon".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 6; // at 'b' in "alpha beta"
+
+        // Charwise visual yank across 2 lines (`v` -> `j` -> `0` -> `y`)
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Visual
+            }
+        );
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+        assert_eq!(app.editor.visual_anchor, None);
+        assert!(!app.yank_register.linewise);
+        assert_eq!(app.yank_register.text, "beta\ng");
+
+        // Backward charwise visual delete (`$` -> `v` -> `b` -> `d`)
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 9; // at 'a' in "beta"
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.editor.lines[0], "alpha ");
+        assert_eq!(app.yank_register.text, "beta");
+
+        // Undo restores "alpha beta"
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines[0], "alpha beta");
+
+        // Visual change (`v` -> `o` swap anchor -> `c`) replaces selection and enters Insert
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 5; // at ' '
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Char('l'))); // 'b'
+        app.handle_key(key(KeyCode::Char('o'))); // swap anchor to 'b', cursor to ' '
+        assert_eq!(app.editor.cursor_col, 5);
+        app.handle_key(key(KeyCode::Char('h'))); // extend left to 'a' (col 4)
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        app.handle_key(key(KeyCode::Char('_')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "alph_eta");
+
+        // Visual-line (`V` -> `j` -> `y`, then `V` -> `d`, then `V` -> `c`)
+        app.editor.cursor_row = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::VisualLine
+            }
+        );
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.yank_register.linewise);
+        assert_eq!(app.yank_register.text, "alph_eta\ngamma delta");
+
+        // `V` then `j` then `d` removes lines 0 and 1
+        app.editor.cursor_row = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.editor.lines, vec!["epsilon"]);
+
+        // `V` then `c` replaces current line with typed text
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('z')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines, vec!["z"]);
     }
 }

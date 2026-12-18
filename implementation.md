@@ -7,11 +7,11 @@
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`today`, `events`, `projects`) and entity names with fold indicators (`▾`/`▸`) and indentation—no inline dates, durations, counts, or parent tags.
+- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`today`, `events`, `projects`) and entity names with fold indicators (`▾`/`▸`) and indentation—no inline dates, durations, counts, or parent tags. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
 - **Date/Time-to-Today Sorting**:
-  - `events`, `tasks`, and `subtasks` are sorted by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` remain sorted alphabetically by `name`.
-  - `today` interleaves today's events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking).
-- **Markdown Metadata (Right Pane, On-Demand via `/details` and `/edit`)**: All entity metadata (`name`, `start`–`end`, `due date`, `estimated remaining time`, `estimated time to complete`, `docs` / `related docs/notes`) lives in an editable Markdown file. The right-sided panel starts hidden (`Hierarchy` at 100% width) and opens in a 40%/60% split when `/details` or `/edit` is run.
+  - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items are ordered by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
+  - `today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `today`.
+- **Markdown Metadata (Right Pane, On-Demand via `/details` and `/edit`)**: All entity metadata (`name`, `start`–`end`, `due date`, `estimated remaining time`, `estimated time to complete`, `done`, `docs` / `related docs/notes`) lives in an editable Markdown file. The right-sided panel starts hidden (`Hierarchy` at 100% width) and opens in a 40%/60% split when `/details` or `/edit` is run.
 - **Vim-Style Modal Flow**:
   - **Normal mode**: Browse the left hierarchy (`j`/`k` movement, `h`/`l` fold/unfold). Right panel starts hidden (`PanelMode::Hidden`, 100% width), or stays open in a 40%/60% split when `/details` is active so browsing live-updates the read-only preview.
   - **Details mode**: Triggered by `Tab` while `/details` is open—focuses the right-sided read-only panel for scrolling (`j`/`k`, `Ctrl+d`/`Ctrl+u`, `gg`/`G`) and yanking (`y`); `Tab`/`h`/`Left` returns focus to `Normal` (Hierarchy), and `Esc` or `q` closes the panel back to `Normal` (`PanelMode::Hidden`).
@@ -28,7 +28,7 @@
 | Terminal backend | `crossterm` | Raw mode, alternate screen, keyboard events |
 | In-pane Vim editor | Built-in `MarkdownEditor` | Multi-line Vim modal buffer (`Normal` / `Insert` / `:ex`) inside the right panel for `/edit` |
 | Markdown rendering | Built-in styled parser | Styled read-only rendering (`#`, `##`, bullets, `` `code` ``, `**bold**`) in `/details` mode |
-| Metadata parsing | Built-in YAML frontmatter parser | Syncing frontmatter fields (`name`, `due`, `start`, `end`, `remaining`, `estimated`) |
+| Metadata parsing | Built-in YAML frontmatter parser | Syncing frontmatter fields (`name`, `due`, `start`, `end`, `remaining`, `estimated`, `done`) |
 | Date/time handling | `chrono` | Computing `today` membership and sorting events/tasks by date/time relative to `today` |
 | Error handling | `anyhow` | Ergonomic filesystem and CLI error propagation |
 
@@ -59,28 +59,28 @@
 +--------------------------------------------------------------------------------------+
 ```
 
-**Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
+- **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
-+--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] (Active) ---+
-| ▼ today                               | # Design API Schema                          |
++--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
+| ▼ today                               | Design API Schema                            |
 |     Standup                           |                                              |
-|     Design API Schema                 |   Due:        2026-12-17                     |
-|                                       |   Remaining:  2h                             |
-| ▼ events                              |   Estimated:  4h                             |
+|     Design API Schema                 | Due:         2026-12-17                    |
+|                                       | Remaining:   2h                              |
+| ▼ events                              | Estimated:   4h                              |
 |     Standup                           |                                              |
-|     Design Sync                       | ## Docs                                      |
-|                                       | - Finalize OAuth2 scopes before kickoff.     |
-| ▼ projects                            | - See `auth-flow.md` for sequence notes.     |
+|     Design Sync                       | Docs                                         |
+|                                       | • Finalize OAuth2 scopes before kickoff.     |
+| ▼ projects                            | • See auth-flow.md for sequence notes.       |
 |   ▼ Backend                           |                                              |
 |     ▸ Setup DB                        |                                              |
-|   > ▾ Design API Schema               |                                              |
-|         Write OpenAPI spec            |                                              |
-|         Validate payloads             |                                              |
+|   ▾ Design API Schema                 |                                              |
+|       Write OpenAPI spec              |                                              |
+|       Validate payloads               |                                              |
 |   ▸ Web                               |                                              |
 +---------------------------------------+----------------------------------------------+
-| DETAILS | projects > Backend > Design API Schema | j/k: scroll  /: cmd  Esc/q: close |
+| DETAILS  projects > Backend > Design API Schema  |  j/k: scroll  Tab/h: left pane    |
 +--- Command --------------------------------------------------------------------------+
-| /_                                                                                   |
+| Press / to enter Command mode (/project, /event, /task, /details, /edit, /done, /del)|
 +--------------------------------------------------------------------------------------+
 ```
 
@@ -93,30 +93,31 @@
    - When `PanelMode::Hidden`:
      - `Constraint::Percentage(100)` → **Left Pane (Hierarchy)**
    - When `PanelMode::Details` or `PanelMode::Edit`:
-     - `Constraint::Percentage(40)` (min ~34 cols) → **Left Pane (Hierarchy)**
+     - `Constraint::Percentage(40)` → **Left Pane (Hierarchy)**
      - `Constraint::Percentage(60)` → **Right Pane (Markdown Metadata)**
 
-### Focus Indicators
-- **Normal mode**: Left pane border highlighted (`Color::Cyan`), bottom border `Color::DarkGray` (right pane hidden).
+### Focus & Cursor Indicators
+- **Normal mode**: Left pane border highlighted (`Color::Cyan`), bottom border `Color::DarkGray` (right pane hidden or unfocused), default terminal cursor.
 - **Details mode**: Right pane border highlighted (`Color::Cyan`), left & bottom borders `Color::DarkGray`, title shows `[READ-ONLY]`.
-- **Command mode**: Bottom input box border highlighted (`Color::Yellow`).
-- **Edit mode**: Right pane border highlighted (`Color::Magenta`), title switches from `[READ-ONLY]` to `[VIM NORMAL]`, `[VIM INSERT]`, or `[VIM CMD]`.
+- **Command mode**: Bottom input box border highlighted (`Color::Yellow`), terminal cursor switched to `SteadyBar`.
+- **Edit mode**: Right pane border highlighted (`Color::Magenta`), title switches from `[READ-ONLY]` to `[VIM NORMAL]`, `[VIM INSERT]`, `[VIM VISUAL]`, `[VIM V-LINE]`, or `[VIM CMD]`; status badge uses `Color::Magenta` (`VIM NORMAL`), `Color::Green` (`VIM INSERT`), `Color::LightMagenta` (`VIM VISUAL` / `VIM V-LINE`), or `Color::Yellow` (`VIM CMD`); terminal cursor switches between `SteadyBlock` (`VimNormal` / `VimVisual` / `VimVisualLine`) and `SteadyBar` (`VimInsert` / `VimCommand`).
 
 ---
 
 ## 4. Data Model & Markdown Storage
 
 ### Entity Hierarchy
-- **`today`**: Virtual aggregated section listing events occurring today and event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `today` targets the underlying `Event` or `Task` directly.
+- **`today`**: Virtual aggregated section listing active (`done: false`) events occurring today and active event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `today` targets the underlying `Event` or `Task` directly. Items marked `done: true` (or inside a `done: true` event/project/parent task) are excluded from `today`.
 - **`events`**: Top-level scheduled events (sorted by date/time relative to `today`), which can also contain recursive `tasks` and nested `subtasks` (sorted at each level by `due` date/time relative to `today`).
-- **`projects`**: Top-level projects (sorted alphabetically by `name`) containing recursive `tasks` (which can nest arbitrarily to form subtasks, sorted at each level by `due` date/time relative to `today`).
+- **`projects`**: Top-level projects (active first, then completed, sorted alphabetically by `name`) containing recursive `tasks` (which can nest arbitrarily to form subtasks, sorted at each level by completion and `due` date/time relative to `today`).
 
 ### Sorting Rules (Relative to `today`)
+- **Completion Grouping**: At every level (`events`, `projects`, `tasks`, `subtasks`), active items (`done: false` or omitted) are ordered before completed items (`done: true`).
 - **Date/Time Parsing**:
   - **Events**: Parse `start` (falling back to `end` if `start` is empty or unparseable). Multi-day events spanning `today` (`start <= today <= end`) use `today` at `00:00` as their effective sort timestamp when `start < today`, or `start` when `start == today`.
   - **Tasks & Subtasks**: Parse `due`.
   - **Supported Formats**: `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`), and date-only `YYYY-MM-DD` (defaulting time to `00:00`).
-- **Ordering Buckets**:
+- **Ordering Buckets (within active and completed groups)**:
   1. **Today & Upcoming (`date >= today`)**: Chronological ascending (closest to `today` first; earlier time first within the same day).
   2. **Past / Overdue (`date < today`)**: Most-recent first (chronological descending, closest to `today` first).
   3. **Undated / Unparseable**: Placed last.
@@ -125,7 +126,7 @@
 
 ### Markdown File Templates
 
-Each entity's metadata is stored as a Markdown document with YAML frontmatter so structured fields can be parsed without losing freeform Markdown editing.
+Each entity's metadata is stored as a Markdown document with YAML frontmatter so structured fields can be parsed without losing freeform Markdown editing. Running `/done` sets or toggles `done: true` / `done: false` in frontmatter (omitted in initial templates and treated as `false` when absent).
 
 #### Event `.md`
 ```markdown
@@ -202,6 +203,8 @@ pub enum VimMode {
     Normal,
     Insert,
     Command,
+    Visual,
+    VisualLine,
 }
 
 pub enum PanelMode {
@@ -223,10 +226,11 @@ pub enum AppMode {
 | :--- | :--- | :--- | :--- |
 | **`Normal`** | Left Hierarchy `List` (100% when hidden; 40% when `/details` open) | `j` / `k`: move down/up (live-updates open `/details`)<br>`h` / `l` or `Enter`: collapse/expand node<br>`gg` / `G`: jump to top/bottom<br>`Ctrl+d` / `Ctrl+u`: scroll open `/details`<br>`Tab`: focus open right pane<br>`Esc`: close open `/details`<br>`q`: quit | `Tab` (when `/details` open) → `Details`<br>`/` (or `:`) → `Command` |
 | **`Details`** | Right Read-Only Panel (40%/60% split) | `j` / `k`: scroll down/up<br>`Ctrl+d` / `Ctrl+u`: page scroll<br>`gg` / `G`: top/bottom<br>`y`: yank document markdown<br>`Tab` / `h` / `Left`: focus left Hierarchy<br>`Esc` / `q`: close right panel | `Tab` / `h` / `Left` → `Normal` (panel stays open)<br>`Esc` / `q` → `Normal` (`PanelMode::Hidden`)<br>`/` (or `:`) → `Command` |
-| **`Command`** | Bottom input box | Type `/command [args]`<br>`Tab`: complete longest match + space<br>`Enter`: complete partial prefix to longest match + space (or run if complete)<br>`Esc`: cancel | `Esc` → previous focus (`Normal` or `Details`)<br>`/details` → `Normal` (`PanelMode::Details`)<br>`/edit` → `Edit { vim_mode: VimMode::Normal }`<br>`/del` → `ConfirmDelete` |
-| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` / `X`, `D` / `d$` / `d0` / `dw` / `db`, `dd` / `dj` / `dk` / `dG` / `dgg`, `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`yb`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O` → `VimInsert`<br>`:` → `VimCommand` |
+| **`Command`** | Bottom input box | Type `/command [args]`<br>`Tab`: complete longest match + space<br>`Enter`: complete partial prefix to longest match + space (or run if complete)<br>`Esc`: cancel | `Esc` → previous focus (`Normal` or `Details`)<br>`/details` → `Normal` (`PanelMode::Details`)<br>`/edit` → `Edit { vim_mode: VimMode::Normal }`<br>`/done` → toggle `done` & reload (`Normal` or `Details`)<br>`/del` → `ConfirmDelete` |
+| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` / `X`, `s` / `S` (substitute char/line → Insert), `D` / `d$` / `d0` / `dw` / `db`, `dd` / `dj` / `dk` / `dG` / `dgg`, `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`yb`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O`/`s`/`S` → `VimInsert`<br>`v` / `V` → `VimVisual` / `VimVisualLine`<br>`:` → `VimCommand` |
+| **`Edit (VimVisual / VimVisualLine)`** | Right `MarkdownEditor` (block cursor + highlighted selection) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`, `o` (swap anchor)<br>Operators: `y`/`Y` (yank selection), `d`/`x`/`X` (delete selection), `c`/`s`/`S` (change selection → Insert)<br>`v`/`V`: switch or toggle off; `Ctrl+S`: quick save | `y`/`d`/`x`/`Esc` → `VimNormal`<br>`c`/`s`/`S` → `VimInsert` |
 | **`Edit (VimInsert)`** | Right `MarkdownEditor` (thin vertical bar cursor) | Type Markdown text, `Enter`, `Tab`, `Backspace`, `Delete`, arrow keys, `Home`/`End`<br>`Ctrl+S`: quick save | `Esc` → `VimNormal` |
-| **`Edit (VimCommand)`** | Right editor ex prompt | `:w` save file & refresh tree<br>`:q` exit if clean (warns if dirty)<br>`:q!` discard edits & exit<br>`:wq` save & exit | `Esc` → `VimNormal`<br>`:q` / `:q!` / `:wq` → `Normal` (`PanelMode::Details` open, Left Hierarchy focused) |
+| **`Edit (VimCommand)`** | Right editor ex prompt | `:w` save file & refresh tree<br>`:q` exit if clean (warns if dirty)<br>`:q!` discard edits & exit<br>`:wq` save & exit<br>`:[%]s/old/new/[g]` substitute text | `Esc` → `VimNormal`<br>`:q` / `:q!` / `:wq` → `Normal` (`PanelMode::Details` open, Left Hierarchy focused) |
 | **`ConfirmDelete`** | Bottom input box | `y` / `Enter`: delete entity & children<br>`n` / `Esc`: cancel | Confirm → `Normal` (`PanelMode::Hidden`)<br>Cancel → previous focus |
 
 ---
@@ -242,24 +246,25 @@ Commands are entered in the bottom input box in **Command mode**:
 | **Create** | `/task <names>` | Must have an `Event`, `Project`, or `Task` selected (including items viewed via `today`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`).<br>If an `Event` or `Project` is selected → adds sibling top-level tasks under it (promoting flat `events/<slug>.md` to `events/<slug>/_event.md` when needed).<br>If a `Task`/`Subtask` is selected → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select an event, project, or task first"` in the status bar.<br>Selects the last created task and keeps focus in `Normal` (`PanelMode::Hidden`). |
 | **Read** | `/details` | Any selected entity (or section) | Opens the right-sided panel (`PanelMode::Details`) in **Read-Only** mode (40%/60% split) while keeping focus on Left Hierarchy (`AppMode::Normal`) for live browsing (`Tab` switches focus to the right panel). |
 | **Update** | `/edit` | Any selected entity | Opens/focuses the right-sided panel directly (`PanelMode::Edit`) and loads the selected entity's `.md` file into the Vim editor in `VimNormal` mode. |
+| **Update / Complete** | `/done` | Any selected entity (not root section headers `today`, `events`, `projects`) | Sets `done: true` in the entity's YAML frontmatter (or toggles back to `done: false` if already done), excludes completed items from `today`, sorts them after active siblings, styles them dimmed/crossed-out in `Hierarchy`, and reloads the tree immediately without confirmation. |
 | **Delete** | `/del` | Any selected entity (not root section headers `today`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). On confirm, removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
 
-> **Note on `today`**: Editing or deleting an item while selected under `today` operates on the underlying `Event` or `Task` so there is a single source of truth. Saving an edit that changes `name`, `due`, `start`, or `end` immediately re-sorts the tree and updates `today` membership.
+> **Note on `today`**: Completing (`/done`), editing (`/edit`), or deleting (`/del`) an item while selected under `today` operates on the underlying `Event` or `Task` so there is a single source of truth. Saving an edit or toggling `/done` that changes `name`, `due`, `start`, `end`, or `done` immediately re-sorts the tree and updates `today` membership.
 
 ---
 
-## 7. Suggested Rust Module Structure
+## 7. Rust Module Structure
 
 ```text
 src/
-├── main.rs          # Terminal setup/teardown (crossterm), main event loop
+├── main.rs          # CLI flags/data-dir resolution, terminal cursor & setup/teardown, event loop
 ├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting & selection state
 ├── model.rs         # Entity structs (Event, Project, Task), EntityRef, TreeNodeId, TreeRow
-├── storage.rs       # Load/save Markdown files, frontmatter parsing, date/time sorting & todays filter
-├── commands.rs      # /project, /event, /task, /details, /edit, /del parser & executor
+├── storage.rs       # Load/save Markdown files, frontmatter parsing/updates, date/time & done sorting
+├── commands.rs      # /project, /event, /task, /details, /edit, /done, /del parser & executor
 └── ui/
     ├── mod.rs       # Root Ratatui layout (workspace, status bar, command box, popup)
-    ├── hierarchy.rs # Left pane names-only tree renderer
+    ├── hierarchy.rs # Left pane names-only tree renderer (with dimmed/crossed-out done styling)
     ├── markdown.rs  # Right pane /details renderer + /edit Vim modal editor renderer
     └── command.rs   # Bottom input box & command autocomplete overlay
 ```
@@ -270,6 +275,6 @@ src/
 
 1. **Scaffold & Data Layer**: Initialize Cargo project, define `Event`/`Project`/`Task` models, Markdown frontmatter parser/serializer, and disk storage.
 2. **Read-Only TUI Shell**: Implement `AppState`, flattened names-only `Hierarchy` tree, `j`/`k`/`h`/`l` Normal mode navigation, and right-pane `/details` Markdown rendering.
-3. **Command Bar & CRUD**: Implement `/` Command mode, parser, autocomplete popup, `/project`, `/event`, `/task`, `/details`, and `/del` confirmation flow.
-4. **In-Pane Vim Editor (`/edit`)**: Upgrade `MarkdownEditor` in `src/app.rs` and `src/ui/markdown.rs` with `VimNormal` (`h/j/k/l`, `w/b`, `0/$`, `gg/G`, `i/a/I/A/o/O`, `x/X`, `D/dw/db/d$/d0/dd/dj/dk/dG/dgg`, `yy/Y/yw/yb/y$/y0/p/P`, `u`), `VimInsert` (`Esc` → `VimNormal`), and `VimCommand` (`:w`, `:q`, `:q!`, `:wq`) + live `today` refresh.
-5. **Tests & Polish**: Unit tests for command parsing (including comma-separated batch creation), target resolution (`/task` nesting, `today` resolution), date/time-relative sorting (`events`, `tasks`, interleaved `today`), full-width `Hierarchy` + `/details` focus/scroll/close/yank flow, Vim motions/full deletion actions/linewise-vs-inline yank-paste/`:wq` workflows, and `TestBackend` UI verification.
+3. **Command Bar & CRUD**: Implement `/` Command mode, parser, autocomplete popup, `/project`, `/event`, `/task`, `/details`, `/done`, and `/del` confirmation flow.
+4. **In-Pane Vim Editor (`/edit`)**: Upgrade `MarkdownEditor` in `src/app.rs` and `src/ui/markdown.rs` with `VimNormal` (`h/j/k/l`, `w/b`, `0/$`, `gg/G`, `i/a/I/A/o/O`, `s/S`, `x/X`, `D/dw/db/d$/d0/dd/dj/dk/dG/dgg`, `yy/Y/yw/yb/y$/y0/p/P`, `u`), `VimVisual`/`VimVisualLine` (`v`/`V`, `o`, `y`, `d`/`x`, `c`/`s`), `VimInsert` (`Esc` → `VimNormal`), and `VimCommand` (`:w`, `:q`, `:q!`, `:wq`, `:[%]s/old/new/[g]`) + live `today` refresh.
+5. **Tests & Polish**: Unit tests for command parsing (including `/done` and comma-separated batch creation), target resolution (`/task` nesting, `today` resolution), date/time-relative sorting and `done` ordering (`events`, `tasks`, interleaved `today`), `/done` frontmatter toggling and `today` exclusion, full-width `Hierarchy` + `/details` focus/scroll/close/yank flow, Vim motions/full deletion actions/substitute (`s`/`S`, `:[%]s/...`)/linewise-vs-inline yank-paste/`:wq` workflows, and `TestBackend` UI verification.
