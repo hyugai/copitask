@@ -49,15 +49,16 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
         return;
     }
 
-    let (text_area, ex_area) = if vim_mode == VimMode::Command && inner.height >= 2 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
-        (chunks[0], Some(chunks[1]))
-    } else {
-        (inner, None)
-    };
+    let (text_area, prompt_area) =
+        if matches!(vim_mode, VimMode::Command | VimMode::Search) && inner.height >= 2 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (inner, None)
+        };
 
     app.editor.ensure_visible(text_area.height as usize);
     let start = app.editor.scroll_row;
@@ -75,27 +76,36 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
         _ => None,
     };
 
+    let active_search = app.editor.active_search.as_deref();
     let visible_lines: Vec<Line> = (start..end)
         .map(|row_idx| {
             let line = app.editor.lines[row_idx].as_str();
-            render_editor_line(line, row_idx, visual_bounds)
+            render_editor_line(line, row_idx, visual_bounds, active_search)
         })
         .collect();
 
     let paragraph = Paragraph::new(Text::from(visible_lines));
     frame.render_widget(paragraph, text_area);
 
-    if let Some(ex_rect) = ex_area {
-        let ex_line = Line::from(vec![
-            Span::styled(":", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw(app.editor.ex_input.as_str()),
+    if let Some(prompt_rect) = prompt_area {
+        let (prefix, color, input) = if vim_mode == VimMode::Search {
+            ("/", Color::Cyan, app.editor.search_input.as_str())
+        } else {
+            (":", Color::Yellow, app.editor.ex_input.as_str())
+        };
+        let prompt_line = Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(input),
         ]);
-        frame.render_widget(Paragraph::new(ex_line), ex_rect);
-        let cursor_offset = (1 + app.editor.ex_input.chars().count()) as u16;
-        let x = ex_rect
+        frame.render_widget(Paragraph::new(prompt_line), prompt_rect);
+        let cursor_offset = (1 + input.chars().count()) as u16;
+        let x = prompt_rect
             .x
-            .saturating_add(cursor_offset.min(ex_rect.width.saturating_sub(1)));
-        frame.set_cursor_position(Position::new(x, ex_rect.y));
+            .saturating_add(cursor_offset.min(prompt_rect.width.saturating_sub(1)));
+        frame.set_cursor_position(Position::new(x, prompt_rect.y));
     } else if matches!(app.mode, AppMode::Edit { .. }) {
         let rel_row = app.editor.cursor_row.saturating_sub(app.editor.scroll_row);
         let x = text_area
@@ -112,8 +122,12 @@ fn render_editor_line(
     line: &str,
     row_idx: usize,
     visual_bounds: Option<(bool, usize, usize, usize, usize)>,
+    active_search: Option<&str>,
 ) -> Line<'static> {
     let Some((linewise, sr, sc, er, ec)) = visual_bounds else {
+        if let Some(pat) = active_search.filter(|p| !p.is_empty()) {
+            return highlight_search_matches(line, pat);
+        }
         return Line::from(Span::raw(line.to_string()));
     };
     if row_idx < sr || row_idx > er {
@@ -156,6 +170,40 @@ fn render_editor_line(
     }
     if eb < line.len() {
         spans.push(Span::raw(line[eb..].to_string()));
+    }
+    Line::from(spans)
+}
+
+fn highlight_search_matches(line: &str, pattern: &str) -> Line<'static> {
+    let needle: Vec<char> = pattern.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Line::from(Span::raw(line.to_string()));
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    if lower.len() != chars.len() || chars.len() < needle.len() {
+        return Line::from(Span::raw(line.to_string()));
+    }
+
+    let hl = Style::default().bg(Color::Yellow).fg(Color::Black);
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + needle.len() <= chars.len() && lower[i..i + needle.len()] == needle[..] {
+            if !buf.is_empty() {
+                spans.push(Span::raw(std::mem::take(&mut buf)));
+            }
+            let matched: String = chars[i..i + needle.len()].iter().collect();
+            spans.push(Span::styled(matched, hl));
+            i += needle.len();
+        } else {
+            buf.push(chars[i]);
+            i += 1;
+        }
+    }
+    if !buf.is_empty() {
+        spans.push(Span::raw(buf));
     }
     Line::from(spans)
 }
@@ -251,7 +299,7 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
                 app.collect_overdue_tasks().len()
             )));
             lines.push(Line::from(
-                "Lists undone tasks and subtasks whose due date is before today.",
+                "Lists undone tasks, subtasks, and events whose date is before today.",
             ));
             lines.push(Line::from(
                 "Creating projects, events, or tasks is disabled in this section; use /done, /edit, or /del on any item.",

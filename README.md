@@ -4,15 +4,15 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
 
 ## Features
 
-- **Hierarchical Tree (`Hierarchy`)** (all sections start collapsed; hybrid relative line numbers with `<number>j`/`<number>k` and `<number>G` navigation; Nerd Font entity icons, no fold triangles):
-  - `Overdue`: Separate section placed above `Today` for undone tasks/subtasks past their due date, with inline `(󰘻 : <count>)` summary when non-empty (most-recent first; creating projects, events, or tasks is disabled here, while `/details`, `/edit`, `/done`, and `/del` act directly on the underlying task).
+- **Hierarchical Tree (`Hierarchy`)** (all sections start collapsed; hybrid relative line numbers with `<number>j`/`<number>k` and `<number>G` navigation; `ff` fuzzy search using the bottom command input box over a dimmed backdrop with live results right above it and `Tab`/`Shift+Tab` cycling; Nerd Font entity icons, no fold triangles):
+  - `Overdue`: Separate section placed above `Today` for undone tasks, subtasks, and events past their date, with inline `(󰘻 : <count>, 󰠠 : <count>)` summary (zero counts omitted; most-recent first; creating projects, events, or tasks is disabled here, while `/details`, `/edit`, `/done`, and `/del` act directly on the underlying entity).
   - `Today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day, with inline `(󰘻 : <count>, 󰠠 : <count>)` summary (zero counts omitted).
   - `events`: Scheduled events sorted relative to today (`󰛕` empty / `󰉁` has tasks; active events missing `start` interleaved A–Z at root level with symlink rows for active undated event tasks/subtasks, then today & upcoming ascending, past most-recent first), with a red inline `(󰚒 : <count>)` missing-date summary and red foreground + `` marker on the root-level undated items only.
   - `projects`: Root-level symlink rows for active undated project tasks/subtasks (sorted A–Z, red foreground + `` marker), followed by alphabetical projects containing arbitrarily nested tasks and subtasks (`` open / `` closed / `` empty; tasks `󰄰` undone / `󱤧` done; canonical nested copies stay unflagged), with a red inline `(󰚒 : <count>)` missing-date summary.
 - **On-Demand Right Panel**:
   - Starts hidden so `Hierarchy` uses full width (`100%`).
   - `/details` opens the read-only Markdown view (`40% / 60%` split) while keeping left-pane browsing active (`Tab` switches focus between left `Hierarchy` and right `Details` for scrolling and `y` yanking; `Esc` closes the panel).
-  - `/edit` opens the built-in Vim modal editor (`VimNormal` block cursor, `VimInsert` thin vertical bar cursor, `:w`, `:q`, `:q!`, `:wq`, `Ctrl+S`).
+  - `/edit` opens the built-in Vim modal editor (`VimNormal` block cursor, `VimInsert` thin vertical bar cursor, inline `f`/`F`/`t`/`T` + `;`/`,` and global `/<pattern>` + `n`/`N` search, `:w`, `:q`, `:q!`, `:wq`, `Ctrl+S`).
 - **Vim Yank & Paste**:
   - Linewise (`yy`, `Y`, `dd`) pastes as full lines below/above (`p` / `P`).
   - Inline (`yw`, `y$`, `y0`, `x`) pastes inline after/before the cursor (`p` / `P`).

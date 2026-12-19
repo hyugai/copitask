@@ -14,8 +14,9 @@ use crate::model::{
     TreeRow,
 };
 use crate::storage::{
-    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today, event_missing_start,
-    parse_datetime_prefix, task_is_due_today, task_is_overdue, task_missing_due,
+    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_overdue, event_is_today,
+    event_missing_start, parse_datetime_prefix, task_is_due_today, task_is_overdue,
+    task_missing_due,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
@@ -26,6 +27,7 @@ pub enum VimMode {
     Normal,
     Insert,
     Command,
+    Search,
     Visual,
     VisualLine,
 }
@@ -36,6 +38,7 @@ impl VimMode {
             VimMode::Normal => "VIM NORMAL",
             VimMode::Insert => "VIM INSERT",
             VimMode::Command => "VIM CMD",
+            VimMode::Search => "VIM SEARCH",
             VimMode::Visual => "VIM VISUAL",
             VimMode::VisualLine => "VIM V-LINE",
         }
@@ -48,6 +51,7 @@ pub enum AppMode {
     Normal,
     Details,
     Command,
+    FuzzySearch,
     Edit { vim_mode: VimMode },
     ConfirmDelete { target: EntityRef, label: String },
 }
@@ -74,6 +78,22 @@ pub enum PendingOp {
     Delete,
     DeleteG,
     Yank,
+    FindChar {
+        forward: bool,
+        till: bool,
+        count: usize,
+    },
+}
+
+/// A ranked item inside the floating `ff` fuzzy-search component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzyMatch {
+    pub name: String,
+    pub breadcrumb: String,
+    pub target: TreeNodeId,
+    pub ancestors: Vec<TreeNodeId>,
+    pub done: bool,
+    pub score: usize,
 }
 
 /// Inline motions shared between yank (`y*`) and delete (`d*`) operators.
@@ -99,6 +119,11 @@ pub struct MarkdownEditor {
     pub pending_count: Option<usize>,
     pub visual_anchor: Option<(usize, usize)>,
     pub ex_input: String,
+    pub last_inline_find: Option<(char, bool, bool)>,
+    pub search_input: String,
+    pub last_search: Option<String>,
+    pub active_search: Option<String>,
+    pub search_origin: Option<(usize, usize, usize)>,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
 }
 
@@ -120,6 +145,10 @@ impl MarkdownEditor {
         self.pending_count = None;
         self.visual_anchor = None;
         self.ex_input.clear();
+        self.last_inline_find = None;
+        self.search_input.clear();
+        self.active_search = None;
+        self.search_origin = None;
         self.undo_stack.clear();
     }
 
@@ -239,6 +268,91 @@ impl MarkdownEditor {
             self.lines[self.cursor_row].push_str(&next);
             self.dirty = true;
         }
+    }
+
+    pub fn find_char_on_line(
+        &mut self,
+        target: char,
+        forward: bool,
+        till: bool,
+        count: usize,
+    ) -> bool {
+        let Some(line) = self.lines.get(self.cursor_row) else {
+            return false;
+        };
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            return false;
+        }
+        let target_n = count.max(1);
+        let mut seen = 0usize;
+        if forward {
+            for (idx, &ch) in chars.iter().enumerate().skip(self.cursor_col + 1) {
+                if ch == target {
+                    seen += 1;
+                    if seen == target_n {
+                        self.cursor_col = if till { idx.saturating_sub(1) } else { idx };
+                        return true;
+                    }
+                }
+            }
+        } else {
+            for idx in (0..self.cursor_col.min(chars.len())).rev() {
+                if chars[idx] == target {
+                    seen += 1;
+                    if seen == target_n {
+                        self.cursor_col = if till {
+                            (idx + 1).min(chars.len().saturating_sub(1))
+                        } else {
+                            idx
+                        };
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn find_pattern(&mut self, pattern: &str, forward: bool, inclusive: bool) -> bool {
+        let needle_chars: Vec<char> = pattern.to_lowercase().chars().collect();
+        if needle_chars.is_empty() {
+            return false;
+        }
+        let mut matches: Vec<(usize, usize)> = Vec::new();
+        for (row_idx, line) in self.lines.iter().enumerate() {
+            let line_lower: Vec<char> = line.to_lowercase().chars().collect();
+            if line_lower.len() < needle_chars.len() {
+                continue;
+            }
+            for col in 0..=(line_lower.len() - needle_chars.len()) {
+                if line_lower[col..col + needle_chars.len()] == needle_chars[..] {
+                    matches.push((row_idx, col));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return false;
+        }
+
+        let cur = (self.cursor_row, self.cursor_col);
+        let chosen = if forward {
+            matches
+                .iter()
+                .copied()
+                .find(|&pos| if inclusive { pos >= cur } else { pos > cur })
+                .unwrap_or(matches[0])
+        } else {
+            matches
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pos| if inclusive { pos <= cur } else { pos < cur })
+                .unwrap_or(*matches.last().unwrap())
+        };
+        self.cursor_row = chosen.0;
+        self.cursor_col = chosen.1;
+        true
     }
 
     pub fn substitute_chars(&mut self, count: usize) -> Option<YankRegister> {
@@ -887,6 +1001,10 @@ pub struct AppState {
     pub details_scroll: u16,
     pub command_input: String,
     pub command_cursor: usize,
+    pub fuzzy_input: String,
+    pub fuzzy_cursor: usize,
+    pub fuzzy_selected: usize,
+    pub pending_f: bool,
     pub status_message: Option<(String, bool)>,
     pub pending_g: bool,
     pub pending_count: Option<usize>,
@@ -924,6 +1042,10 @@ impl AppState {
             details_scroll: 0,
             command_input: String::new(),
             command_cursor: 0,
+            fuzzy_input: String::new(),
+            fuzzy_cursor: 0,
+            fuzzy_selected: 0,
+            pending_f: false,
             status_message: None,
             pending_g: false,
             pending_count: None,
@@ -1343,6 +1465,15 @@ impl AppState {
             if event.done {
                 continue;
             }
+            if event_is_overdue(event, self.today) {
+                items.push((
+                    effective_event_datetime(event, self.today),
+                    EntityRef::Event {
+                        slug: event.slug.clone(),
+                    },
+                    event.name.clone(),
+                ));
+            }
             let owner = TaskOwner::Event(event.slug.clone());
             for task in &event.tasks {
                 collect_matching_tasks(
@@ -1543,6 +1674,7 @@ impl AppState {
             AppMode::Normal => self.handle_normal_key(key),
             AppMode::Details => self.handle_details_key(key),
             AppMode::Command => self.handle_command_key(key),
+            AppMode::FuzzySearch => self.handle_fuzzy_key(key),
             AppMode::Edit { vim_mode } => self.handle_edit_key(key, vim_mode),
             AppMode::ConfirmDelete { target, label } => {
                 self.handle_confirm_delete_key(key, target, label)
@@ -1574,6 +1706,9 @@ impl AppState {
         let count = self.pending_count.take();
         if code != KeyCode::Char('g') {
             self.pending_g = false;
+        }
+        if code != KeyCode::Char('f') {
+            self.pending_f = false;
         }
 
         match (code, mods) {
@@ -1632,6 +1767,13 @@ impl AppState {
             }
             (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
                 self.enter_command_mode("/");
+            }
+            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                if self.pending_f {
+                    self.enter_fuzzy_search();
+                } else {
+                    self.pending_f = true;
+                }
             }
             (KeyCode::Char('q'), KeyModifiers::NONE) => {
                 self.should_quit = true;
@@ -1800,6 +1942,169 @@ impl AppState {
                     self.set_status(format!("Yanked \"{name}\""), false);
                 }
             }
+        }
+    }
+
+    fn enter_fuzzy_search(&mut self) {
+        self.fuzzy_input.clear();
+        self.fuzzy_cursor = 0;
+        self.fuzzy_selected = 0;
+        self.pending_f = false;
+        self.pending_g = false;
+        self.pending_count = None;
+        self.clear_status();
+        self.mode = AppMode::FuzzySearch;
+    }
+
+    /// Returns ranked fuzzy matches across all canonical entities (including collapsed ones).
+    pub fn fuzzy_matches(&self) -> Vec<FuzzyMatch> {
+        if self.fuzzy_input.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let events_section = TreeNodeId::Section(SectionKind::Events);
+        for event in &self.data.events {
+            let event_id = TreeNodeId::Entity(EntityRef::Event {
+                slug: event.slug.clone(),
+            });
+            let breadcrumb = "events".to_string();
+            if let Some(score) = fuzzy_score(&self.fuzzy_input, &event.name, &breadcrumb) {
+                out.push(FuzzyMatch {
+                    name: event.name.clone(),
+                    breadcrumb,
+                    target: event_id.clone(),
+                    ancestors: vec![events_section.clone()],
+                    done: event.done,
+                    score,
+                });
+            }
+            let owner = TaskOwner::Event(event.slug.clone());
+            let mut ancestors = vec![events_section.clone(), event_id];
+            let base_crumb = format!("events > {}", event.name);
+            collect_fuzzy_task_matches(
+                &owner,
+                &[],
+                &event.tasks,
+                &base_crumb,
+                &self.fuzzy_input,
+                &mut ancestors,
+                &mut out,
+            );
+        }
+
+        let projects_section = TreeNodeId::Section(SectionKind::Projects);
+        for project in &self.data.projects {
+            let project_id = TreeNodeId::Entity(EntityRef::Project {
+                slug: project.slug.clone(),
+            });
+            let breadcrumb = "projects".to_string();
+            if let Some(score) = fuzzy_score(&self.fuzzy_input, &project.name, &breadcrumb) {
+                out.push(FuzzyMatch {
+                    name: project.name.clone(),
+                    breadcrumb,
+                    target: project_id.clone(),
+                    ancestors: vec![projects_section.clone()],
+                    done: project.done,
+                    score,
+                });
+            }
+            let owner = TaskOwner::Project(project.slug.clone());
+            let mut ancestors = vec![projects_section.clone(), project_id];
+            let base_crumb = format!("projects > {}", project.name);
+            collect_fuzzy_task_matches(
+                &owner,
+                &[],
+                &project.tasks,
+                &base_crumb,
+                &self.fuzzy_input,
+                &mut ancestors,
+                &mut out,
+            );
+        }
+
+        if !self.fuzzy_input.is_empty() {
+            out.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        out
+    }
+
+    fn handle_fuzzy_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.fuzzy_input.clear();
+                self.fuzzy_cursor = 0;
+                self.fuzzy_selected = 0;
+                self.clear_status();
+                self.mode = AppMode::Normal;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                let len = self.fuzzy_matches().len();
+                if len > 0 {
+                    self.fuzzy_selected = (self.fuzzy_selected + 1) % len;
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                let len = self.fuzzy_matches().len();
+                if len > 0 {
+                    self.fuzzy_selected = (self.fuzzy_selected + len - 1) % len;
+                }
+            }
+            KeyCode::Enter => {
+                let matches = self.fuzzy_matches();
+                if let Some(selected) = matches.get(self.fuzzy_selected) {
+                    for anc in &selected.ancestors {
+                        self.expanded.insert(anc.clone());
+                    }
+                    let target = selected.target.clone();
+                    self.rebuild_rows(Some(target));
+                    self.details_scroll = 0;
+                }
+                self.fuzzy_input.clear();
+                self.fuzzy_cursor = 0;
+                self.fuzzy_selected = 0;
+                self.clear_status();
+                self.mode = AppMode::Normal;
+            }
+            KeyCode::Backspace => {
+                if self.fuzzy_cursor > 0 {
+                    let idx = MarkdownEditor::byte_index(&self.fuzzy_input, self.fuzzy_cursor - 1);
+                    self.fuzzy_input.remove(idx);
+                    self.fuzzy_cursor -= 1;
+                    self.fuzzy_selected = 0;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.fuzzy_input.chars().count();
+                if self.fuzzy_cursor < len {
+                    let idx = MarkdownEditor::byte_index(&self.fuzzy_input, self.fuzzy_cursor);
+                    self.fuzzy_input.remove(idx);
+                    self.fuzzy_selected = 0;
+                }
+            }
+            KeyCode::Left => {
+                self.fuzzy_cursor = self.fuzzy_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let len = self.fuzzy_input.chars().count();
+                self.fuzzy_cursor = (self.fuzzy_cursor + 1).min(len);
+            }
+            KeyCode::Home => {
+                self.fuzzy_cursor = 0;
+            }
+            KeyCode::End => {
+                self.fuzzy_cursor = self.fuzzy_input.chars().count();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let idx = MarkdownEditor::byte_index(&self.fuzzy_input, self.fuzzy_cursor);
+                self.fuzzy_input.insert(idx, ch);
+                self.fuzzy_cursor += 1;
+                self.fuzzy_selected = 0;
+            }
+            _ => {}
         }
     }
 
@@ -2163,6 +2468,7 @@ impl AppState {
             VimMode::Normal => self.handle_vim_normal_key(key),
             VimMode::Insert => self.handle_vim_insert_key(key),
             VimMode::Command => self.handle_vim_command_key(key),
+            VimMode::Search => self.handle_vim_search_key(key),
             VimMode::Visual => self.handle_vim_visual_key(key, false),
             VimMode::VisualLine => self.handle_vim_visual_key(key, true),
         }
@@ -2325,6 +2631,19 @@ impl AppState {
                     self.set_status("Yanked to start of line", false);
                     return;
                 }
+                (
+                    PendingOp::FindChar {
+                        forward,
+                        till,
+                        count,
+                    },
+                    KeyCode::Char(ch),
+                ) if !mods.contains(KeyModifiers::CONTROL) => {
+                    self.editor.last_inline_find = Some((ch, forward, till));
+                    self.editor.find_char_on_line(ch, forward, till, count);
+                    self.clear_status();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2464,6 +2783,86 @@ impl AppState {
                     vim_mode: VimMode::Insert,
                 };
                 self.clear_status();
+            }
+            (KeyCode::Esc, _) => {
+                self.editor.active_search = None;
+                self.clear_status();
+            }
+            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some(PendingOp::FindChar {
+                    forward: true,
+                    till: false,
+                    count: count.unwrap_or(1),
+                });
+            }
+            (KeyCode::Char('F'), _) => {
+                self.editor.pending_op = Some(PendingOp::FindChar {
+                    forward: false,
+                    till: false,
+                    count: count.unwrap_or(1),
+                });
+            }
+            (KeyCode::Char('t'), KeyModifiers::NONE) => {
+                self.editor.pending_op = Some(PendingOp::FindChar {
+                    forward: true,
+                    till: true,
+                    count: count.unwrap_or(1),
+                });
+            }
+            (KeyCode::Char('T'), _) => {
+                self.editor.pending_op = Some(PendingOp::FindChar {
+                    forward: false,
+                    till: true,
+                    count: count.unwrap_or(1),
+                });
+            }
+            (KeyCode::Char(';'), KeyModifiers::NONE) => {
+                if let Some((ch, forward, till)) = self.editor.last_inline_find {
+                    self.editor
+                        .find_char_on_line(ch, forward, till, count.unwrap_or(1));
+                }
+            }
+            (KeyCode::Char(','), KeyModifiers::NONE) => {
+                if let Some((ch, forward, till)) = self.editor.last_inline_find {
+                    self.editor
+                        .find_char_on_line(ch, !forward, till, count.unwrap_or(1));
+                }
+            }
+            (KeyCode::Char('/'), KeyModifiers::NONE) => {
+                self.editor.search_origin = Some((
+                    self.editor.cursor_row,
+                    self.editor.cursor_col,
+                    self.editor.scroll_row,
+                ));
+                self.editor.search_input.clear();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Search,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                if let Some(pattern) = self.editor.last_search.clone() {
+                    self.editor.active_search = Some(pattern.clone());
+                    if !self.editor.find_pattern(&pattern, true, false) {
+                        self.set_status(format!("Pattern not found: {pattern}"), true);
+                    } else {
+                        self.clear_status();
+                    }
+                } else {
+                    self.set_status("No previous search pattern", true);
+                }
+            }
+            (KeyCode::Char('N'), _) => {
+                if let Some(pattern) = self.editor.last_search.clone() {
+                    self.editor.active_search = Some(pattern.clone());
+                    if !self.editor.find_pattern(&pattern, false, false) {
+                        self.set_status(format!("Pattern not found: {pattern}"), true);
+                    } else {
+                        self.clear_status();
+                    }
+                } else {
+                    self.set_status("No previous search pattern", true);
+                }
             }
             (KeyCode::Char(':'), _) => {
                 self.editor.ex_input.clear();
@@ -2632,6 +3031,82 @@ impl AppState {
         }
     }
 
+    fn handle_vim_search_key(&mut self, key: KeyEvent) {
+        let mut changed = false;
+        match key.code {
+            KeyCode::Esc => {
+                if let Some((r, c, s)) = self.editor.search_origin.take() {
+                    self.editor.cursor_row = r;
+                    self.editor.cursor_col = c;
+                    self.editor.scroll_row = s;
+                }
+                self.editor.search_input.clear();
+                self.editor.active_search = None;
+                self.clear_status();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                return;
+            }
+            KeyCode::Enter => {
+                if !self.editor.search_input.is_empty() {
+                    let pat = self.editor.search_input.clone();
+                    self.editor.last_search = Some(pat.clone());
+                    self.editor.active_search = Some(pat);
+                } else {
+                    self.editor.active_search = None;
+                }
+                self.editor.search_origin = None;
+                self.editor.search_input.clear();
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::Normal,
+                };
+                return;
+            }
+            KeyCode::Backspace => {
+                if self.editor.search_input.pop().is_none() {
+                    if let Some((r, c, s)) = self.editor.search_origin.take() {
+                        self.editor.cursor_row = r;
+                        self.editor.cursor_col = c;
+                        self.editor.scroll_row = s;
+                    }
+                    self.editor.active_search = None;
+                    self.clear_status();
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                    return;
+                }
+                changed = true;
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.editor.search_input.push(ch);
+                changed = true;
+            }
+            _ => {}
+        }
+
+        if changed {
+            if let Some((r, c, s)) = self.editor.search_origin {
+                self.editor.cursor_row = r;
+                self.editor.cursor_col = c;
+                self.editor.scroll_row = s;
+            }
+            if self.editor.search_input.is_empty() {
+                self.editor.active_search = None;
+                self.clear_status();
+            } else {
+                let pat = self.editor.search_input.clone();
+                self.editor.active_search = Some(pat.clone());
+                if !self.editor.find_pattern(&pat, true, true) {
+                    self.set_status(format!("Pattern not found: {pat}"), true);
+                } else {
+                    self.clear_status();
+                }
+            }
+        }
+    }
+
     fn execute_vim_ex_command(&mut self, cmd: &str) {
         match cmd {
             "w" | "write" => {
@@ -2706,8 +3181,12 @@ impl AppState {
         self.mode = AppMode::Normal;
         self.details_scroll = 0;
         self.pending_g = false;
+        self.pending_f = false;
         self.editor.pending_op = None;
         self.editor.pending_count = None;
+        self.editor.active_search = None;
+        self.editor.search_origin = None;
+        self.editor.search_input.clear();
         self.editor.ex_input.clear();
         self.set_status(status, false);
         if self.available_update.is_some() && !self.update_dismissed {
@@ -2834,6 +3313,89 @@ fn parse_ex_substitute(cmd: &str) -> Option<Result<ExSubstitute, String>> {
         replacement,
         global,
     }))
+}
+
+fn fuzzy_score(query: &str, name: &str, breadcrumb: &str) -> Option<usize> {
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    if let Some(s) = subseq_score(&q, name) {
+        return Some(1000 + s);
+    }
+    let full = format!("{breadcrumb} > {name}");
+    subseq_score(&q, &full)
+}
+
+fn subseq_score(query: &[char], target: &str) -> Option<usize> {
+    let t: Vec<char> = target.to_lowercase().chars().collect();
+    let mut qi = 0usize;
+    let mut score = 0usize;
+    let mut prev_match: Option<usize> = None;
+    for (ti, &ch) in t.iter().enumerate() {
+        if ch == query[qi] {
+            score += 1;
+            if prev_match == Some(ti.wrapping_sub(1)) {
+                score += 5;
+            }
+            if ti == 0 || matches!(t[ti - 1], ' ' | '-' | '_' | '>' | '/') {
+                score += 4;
+            }
+            prev_match = Some(ti);
+            qi += 1;
+            if qi == query.len() {
+                // Prefer shorter, tighter matches (and exact matches)
+                if t == query {
+                    score += 50;
+                } else if t.starts_with(query) {
+                    score += 20;
+                }
+                return Some(score);
+            }
+        }
+    }
+    None
+}
+
+fn collect_fuzzy_task_matches(
+    owner: &TaskOwner,
+    parent_path: &[String],
+    tasks: &[TaskItem],
+    base_crumb: &str,
+    query: &str,
+    ancestors: &mut Vec<TreeNodeId>,
+    out: &mut Vec<FuzzyMatch>,
+) {
+    for task in tasks {
+        let mut path = parent_path.to_vec();
+        path.push(task.slug.clone());
+        let task_id = TreeNodeId::Entity(EntityRef::Task {
+            owner: owner.clone(),
+            path: path.clone(),
+        });
+        if let Some(score) = fuzzy_score(query, &task.name, base_crumb) {
+            out.push(FuzzyMatch {
+                name: task.name.clone(),
+                breadcrumb: base_crumb.to_string(),
+                target: task_id.clone(),
+                ancestors: ancestors.clone(),
+                done: task.done,
+                score,
+            });
+        }
+        let child_crumb = format!("{base_crumb} > {}", task.name);
+        ancestors.push(task_id);
+        collect_fuzzy_task_matches(
+            owner,
+            &path,
+            &task.subtasks,
+            &child_crumb,
+            query,
+            ancestors,
+            out,
+        );
+        ancestors.pop();
+    }
 }
 
 fn collect_missing_date_tasks_in(
@@ -4000,7 +4562,7 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         storage.ensure_dirs().unwrap();
 
-        // Past event itself should NOT appear in Overdue, but its undone past task SHOULD
+        // Past undone event AND its undone past task should both appear in Overdue
         let EntityRef::Event { slug: ev_slug } = storage.create_event("Past Summit").unwrap()
         else {
             panic!("expected event");
@@ -4101,7 +4663,7 @@ mod tests {
             .collect();
         assert_eq!(
             overdue_names,
-            vec!["Recent Overdue", "Event Followup", "Older Overdue"]
+            vec!["Recent Overdue", "Event Followup", "Older Overdue", "Past Summit"]
         );
 
         // Select Overdue section header and verify /project, /event, /task are all blocked
@@ -4167,7 +4729,7 @@ mod tests {
             .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(remaining_overdue, vec!["Older Overdue"]);
+        assert_eq!(remaining_overdue, vec!["Older Overdue", "Past Summit"]);
     }
 
     #[test]
@@ -4369,5 +4931,154 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.pending_count, None);
         assert_eq!(app.selected_index, 2);
+    }
+
+    #[test]
+    fn normal_mode_fuzzy_search_filters_cycles_with_tab_and_expands_on_enter() {
+        let tmp = TempDir::new("fuzzy_search");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_event("Chap Kickoff").unwrap();
+        storage.create_project("Book").unwrap();
+        let owner = TaskOwner::Project("book".to_string());
+        let EntityRef::Task { path: chap1, .. } =
+            storage.create_task(&owner, &[], "Chap 01").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .create_task(&owner, &chap1, "Chap 02 Nested")
+            .unwrap();
+        storage.create_task(&owner, &[], "Appendix").unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        assert!(app.expanded.is_empty());
+
+        // Single `f` sets pending_f, non-`f` clears it
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(app.pending_f);
+        assert_eq!(app.mode, AppMode::Normal);
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!app.pending_f);
+
+        // `ff` opens floating fuzzy search popup with empty results when input is empty
+        type_str(&mut app, "ff");
+        assert_eq!(app.mode, AppMode::FuzzySearch);
+        assert!(app.fuzzy_matches().is_empty());
+
+        // Live filtering narrows to matching Chap items (`c02` fuzzy-matches `Chap 02 Nested` first)
+        type_str(&mut app, "chap");
+        let names: Vec<String> = app.fuzzy_matches().into_iter().map(|m| m.name).collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"Chap Kickoff".to_string()));
+        assert!(names.contains(&"Chap 01".to_string()));
+        assert!(names.contains(&"Chap 02 Nested".to_string()));
+
+        // Tab and Shift+Tab cycle forward and backward wrapping around
+        assert_eq!(app.fuzzy_selected, 0);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.fuzzy_selected, 1);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.fuzzy_selected, 2);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.fuzzy_selected, 0);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.fuzzy_selected, 2);
+
+        // Esc cancels without expanding or moving selection
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.expanded.is_empty());
+        assert_eq!(app.selected_row().unwrap().name, "Today");
+
+        // `ff` + fuzzy subsequence `c02` + Enter expands collapsed ancestors and selects `Chap 02 Nested`
+        type_str(&mut app, "ff");
+        type_str(&mut app, "c02");
+        assert_eq!(app.fuzzy_matches()[0].name, "Chap 02 Nested");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.selected_row().unwrap().name, "Chap 02 Nested");
+    }
+
+    #[test]
+    fn right_panel_inline_and_global_search() {
+        let tmp = TempDir::new("right_search");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Demo");
+        app.execute_command_line("/edit");
+        app.editor.lines = vec![
+            "alpha beta alpha gamma".to_string(),
+            "second line with Beta".to_string(),
+            "café au lait".to_string(),
+            "final ALPHA line".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 0;
+
+        // Inline `fa` jumps to next 'a' (col 4), `;` repeats to col 11, `2fa`? test count + `,` reverse
+        type_str(&mut app, "fa");
+        assert_eq!(app.editor.cursor_col, 4);
+        app.handle_key(key(KeyCode::Char(';')));
+        assert_eq!(app.editor.cursor_col, 9); // 'a' in "beta"
+        app.handle_key(key(KeyCode::Char(',')));
+        assert_eq!(app.editor.cursor_col, 4);
+
+        // `2fa` jumps to 2nd 'a' after col 4 -> col 11 ('a' in second "alpha")
+        type_str(&mut app, "2fa");
+        assert_eq!(app.editor.cursor_col, 11);
+
+        // `t` stops right before target; `F` / `T` search backward
+        app.editor.cursor_col = 0;
+        type_str(&mut app, "tb");
+        assert_eq!(app.editor.cursor_col, 5); // space right before 'b' in "beta"
+        type_str(&mut app, "Fa");
+        assert_eq!(app.editor.cursor_col, 4);
+        type_str(&mut app, "Tl");
+        assert_eq!(app.editor.cursor_col, 2); // 'p' right after 'l' in "alpha"
+
+        // UTF-8 inline find
+        app.editor.cursor_row = 2;
+        app.editor.cursor_col = 0;
+        type_str(&mut app, "fé");
+        assert_eq!(app.editor.cursor_col, 3);
+
+        // Global `/` search live-jumps case-insensitively and Esc restores origin
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 0;
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Search
+            }
+        );
+        type_str(&mut app, "beta");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 6));
+        assert_eq!(app.editor.active_search.as_deref(), Some("beta"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
+        assert_eq!(app.editor.active_search, None);
+
+        // Lock `/alpha` with Enter and iterate with `n` / `N` wrapping around
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "alpha");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.editor.last_search.as_deref(), Some("alpha"));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 11));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (3, 6));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (3, 6));
+
+        // Esc in VimNormal clears highlight
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.active_search, None);
     }
 }

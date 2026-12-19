@@ -177,7 +177,7 @@ fn row_is_missing_date(app: &AppState, row: &TreeRow) -> bool {
 
 /// Renders the left-hand names-only Hierarchy tree pane with entity icons.
 pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
-    let active = matches!(app.mode, AppMode::Normal);
+    let active = matches!(app.mode, AppMode::Normal | AppMode::FuzzySearch);
     let border_style = if active {
         Style::default().fg(Color::Cyan)
     } else {

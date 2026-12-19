@@ -71,9 +71,10 @@ impl CursorShape {
 fn desired_cursor_shape(mode: &AppMode) -> CursorShape {
     match mode {
         AppMode::Edit {
-            vim_mode: VimMode::Insert | VimMode::Command,
+            vim_mode: VimMode::Insert | VimMode::Command | VimMode::Search,
         }
-        | AppMode::Command => CursorShape::Bar,
+        | AppMode::Command
+        | AppMode::FuzzySearch => CursorShape::Bar,
         AppMode::Edit {
             vim_mode: VimMode::Normal | VimMode::Visual | VimMode::VisualLine,
         } => CursorShape::Block,

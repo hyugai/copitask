@@ -3,6 +3,10 @@
 
 # expected features
 - hierarchical style with following entities and their level
+    - Overdue
+        - tasks and events only
+        - not any entity is allowed to be created under `Overdue` section
+        - sorted by date then alphabet
     - Today 
         - tasks/events due today
     - events
@@ -54,6 +58,15 @@
     - via `pop-up notification`
     - triggered by the `main` branch
 
+- fuzzy search
+    - triggered by `ff` in Normal mode
+    - input
+        - use existing command input component
+    - output
+        - live-updated results inside a separate component right above the input component
+        - use Tab/Shift-Tab for moving forward/backward
+    - the background is dimmed to focus on the floating component
+
 # expected UI/UX
 - Vim style
     - Normal mode
@@ -62,6 +75,9 @@
             - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
     - Command mode
         - bottom input box
+    - Search mode
+        - inline and global search
+            - right panel only
 
 - `Overdue` section for undone tasks
     - placed above `Today`

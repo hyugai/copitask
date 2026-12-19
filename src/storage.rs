@@ -673,6 +673,21 @@ pub fn task_is_overdue(task: &TaskItem, today: NaiveDate) -> bool {
     !task.done && parse_date_prefix(&task.due).is_some_and(|d| d < today)
 }
 
+/// Returns true when an undone Event has ended (or started, if `end` is absent) strictly before `today`.
+pub fn event_is_overdue(event: &EventItem, today: NaiveDate) -> bool {
+    if event.done {
+        return false;
+    }
+    match (
+        parse_date_prefix(&event.start),
+        parse_date_prefix(&event.end),
+    ) {
+        (_, Some(e)) => e < today,
+        (Some(s), None) => s < today,
+        (None, None) => false,
+    }
+}
+
 /// Returns true when an undone Task has a missing or unparseable `due` date.
 pub fn task_missing_due(task: &TaskItem) -> bool {
     !task.done && parse_date_prefix(&task.due).is_none()
@@ -1204,5 +1219,38 @@ mod tests {
         assert!(!task_is_overdue(&make("2026-12-17", false), today));
         assert!(!task_is_overdue(&make("2026-12-18", false), today));
         assert!(!task_is_overdue(&make("", false), today));
+    }
+
+    #[test]
+    fn event_is_overdue_checks_dates_and_done_status() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let make = |start: &str, end: &str, done: bool| EventItem {
+            slug: "e".into(),
+            name: "E".into(),
+            start: start.into(),
+            end: end.into(),
+            estimated: String::new(),
+            done,
+            file_path: PathBuf::new(),
+            raw_markdown: String::new(),
+            tasks: Vec::new(),
+        };
+
+        assert!(event_is_overdue(&make("2026-12-16 09:00", "", false), today));
+        assert!(event_is_overdue(
+            &make("2026-12-10", "2026-12-16", false),
+            today
+        ));
+        assert!(event_is_overdue(&make("", "2026-12-15", false), today));
+        assert!(!event_is_overdue(
+            &make("2026-12-15", "2026-12-17", false),
+            today
+        ));
+        assert!(!event_is_overdue(
+            &make("2026-12-15", "2026-12-16", true),
+            today
+        ));
+        assert!(!event_is_overdue(&make("2026-12-17", "", false), today));
+        assert!(!event_is_overdue(&make("", "", false), today));
     }
 }

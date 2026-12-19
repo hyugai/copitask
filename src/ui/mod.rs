@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{AppMode, AppState, PanelMode, VimMode};
 use crate::sync::SyncStatus;
-use command::{render_command_box, render_command_popup};
+use command::{dim_background, render_command_box, render_command_popup, render_fuzzy_popup};
 use hierarchy::render_hierarchy;
 use markdown::render_markdown_panel;
 
@@ -40,8 +40,12 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         }
     }
     render_status_bar(frame, root_chunks[1], app);
+    if matches!(app.mode, AppMode::FuzzySearch) {
+        dim_background(frame, frame.area());
+    }
     render_command_box(frame, root_chunks[2], app);
     render_command_popup(frame, root_chunks[2], app);
+    render_fuzzy_popup(frame, root_chunks[2], app);
     render_update_popup(frame, frame.area(), app);
 }
 
@@ -50,6 +54,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Normal => (" NORMAL ", Color::Cyan),
         AppMode::Details => (" DETAILS ", Color::Cyan),
         AppMode::Command => (" COMMAND ", Color::Yellow),
+        AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
         AppMode::Edit {
             vim_mode: VimMode::Normal,
         } => (" VIM NORMAL ", Color::Magenta),
@@ -59,6 +64,9 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Edit {
             vim_mode: VimMode::Command,
         } => (" VIM CMD ", Color::Yellow),
+        AppMode::Edit {
+            vim_mode: VimMode::Search,
+        } => (" VIM SEARCH ", Color::Cyan),
         AppMode::Edit {
             vim_mode: VimMode::Visual,
         } => (" VIM VISUAL ", Color::LightMagenta),
@@ -97,20 +105,24 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Normal if app.panel_mode == PanelMode::Details => {
                 "  |  j/k: move  h/l: fold  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
             }
-            AppMode::Normal => "  |  j/k: move  h/l: fold  /: cmd  q: quit",
+            AppMode::Normal => "  |  j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
+            AppMode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
             AppMode::Details => {
                 "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b x/X s/S D d* yy/p u  v/V: visual  i: insert  :: ex",
+            } => "  |  h/j/k/l w/b f/F/t/T ;/, /: search n/N  x/X s/S D d* yy/p u  i: insert  :: ex",
             AppMode::Edit {
                 vim_mode: VimMode::Insert,
             } => "  |  Esc: Vim normal  Ctrl+S: save",
             AppMode::Edit {
                 vim_mode: VimMode::Command,
             } => "  |  :w save  :q quit  :q! discard  :wq save & quit",
+            AppMode::Edit {
+                vim_mode: VimMode::Search,
+            } => "  |  type pattern (live jump)  Enter: lock  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Visual | VimMode::VisualLine,
             } => "  |  h/j/k/l w/b 0/$ gg/G  y: yank  d/x: del  c/s: change  o: swap  Esc: normal",
@@ -524,12 +536,19 @@ mod tests {
         assert!(!empty_screen.contains("\u{f0820} :"));
         assert!(!empty_screen.contains("\u{f0692}"));
 
-        // Add 1 event today, 2 tasks today, and 1 overdue task
+        // Add 1 event today, 2 tasks today, 1 overdue task, and 1 overdue event
         storage.create_event("Standup").unwrap();
         storage
             .save_markdown(
                 &tmp.path.join("events").join("standup.md"),
                 "---\nname: Standup\nstart: 2026-12-17 09:00\nend: 2026-12-17 09:30\n---\n",
+            )
+            .unwrap();
+        storage.create_event("Missed Sync").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("missed-sync.md"),
+                "---\nname: Missed Sync\nstart: 2026-12-16 09:00\nend: 2026-12-16 10:00\n---\n",
             )
             .unwrap();
         storage.create_project("Work").unwrap();
@@ -559,8 +578,7 @@ mod tests {
         let mut app = AppState::load_with_date(storage, today).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("\u{f0955} Overdue (\u{f063b} : 1)"));
-        assert!(!screen.contains("Overdue (\u{f063b} : 1, \u{f0820} :"));
+        assert!(screen.contains("\u{f0955} Overdue (\u{f063b} : 1, \u{f0820} : 1)"));
         assert!(screen.contains("\u{f00f6} Today (\u{f063b} : 2, \u{f0820} : 1)"));
     }
 
@@ -800,5 +818,76 @@ mod tests {
         assert!(moved.contains("  2 \u{f00f6} Today"));
         assert!(moved.contains("  1 \u{f0da} events"));
         assert!(moved.contains("4   \u{f0da} projects"));
+    }
+
+    #[test]
+    fn renders_fuzzy_search_popup_and_right_panel_search_highlights() {
+        let tmp = TempDir::new("fuzzy_and_search_ui");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        storage.create_project("Book").unwrap();
+        let owner = crate::model::TaskOwner::Project("book".to_string());
+        storage.create_task(&owner, &[], "Chap 01").unwrap();
+        storage.create_task(&owner, &[], "Chap 02").unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+
+        // Empty query dims the background, shows Fuzzy Search in the bottom box, and hides Results popup
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let empty_screen = buffer_text(&terminal);
+        assert!(empty_screen.contains("Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel)"));
+        assert!(!empty_screen.contains("Results ("));
+        assert!(!empty_screen.contains("No matching items"));
+        assert!(!empty_screen.contains("Chap 01"));
+        assert!(terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::DarkGray);
+        // Bottom command box (y = 17..20) stays bright (not dimmed)
+        assert!(!terminal.backend().buffer()[(0, 17)].modifier.contains(Modifier::DIM));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Results (1/2)"));
+        assert!(screen.contains("Chap 01"));
+        assert!(screen.contains("projects > Book"));
+        // Popup bottom border sits directly above the command box (y = 16, command box top = 17)
+        let buf = terminal.backend().buffer();
+        let popup_bottom_y = (0..17)
+            .rev()
+            .find(|&y| buf[(0, y)].symbol() == "└")
+            .unwrap();
+        assert_eq!(popup_bottom_y, 16);
+        assert!(!buf[(0, popup_bottom_y)].modifier.contains(Modifier::DIM));
+
+        // Enter jumps to Chap 01, then /edit + /ch highlights matches in yellow
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.execute_command_line("/edit");
+        app.editor.lines = vec!["hello world hello".to_string()];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in ['w', 'o', 'r', 'l', 'd'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let search_screen = buffer_text(&terminal);
+        assert!(search_screen.contains("VIM SEARCH"));
+        assert!(search_screen.contains("/world"));
+        let buf = terminal.backend().buffer();
+        let ed_y = (0..buf.area.height)
+            .find(|&y| {
+                let line: String = (36..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("hello world hello")
+            })
+            .unwrap();
+        let w_x = (36..buf.area.width)
+            .find(|&x| buf[(x, ed_y)].symbol() == "w")
+            .unwrap();
+        assert_eq!(buf[(w_x, ed_y)].bg, Color::Yellow);
+        assert_eq!(buf[(w_x, ed_y)].fg, Color::Black);
     }
 }
