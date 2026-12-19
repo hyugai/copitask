@@ -61,6 +61,10 @@
     - Command mode
         - bottom input box
 
+- `Overdue` section for undone tasks
+    - placed above `Today`
+    - separate section where no projects, events or tasks can be created
+
 # expected AI integration
 
 # expected techstack

@@ -273,7 +273,7 @@ mod tests {
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(storage, today).unwrap();
-        // Move to `Design Sync` under `todays`
+        // Move from `Today` (initial selection, below `Overdue`) to `Design Sync`
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -356,7 +356,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Marking Design Sync done via /done styles it CROSSED_OUT in Hierarchy and shows Done: true in /details
-        app.selected_index = 1; // Design Sync under today
+        app.selected_index = 2; // Design Sync under Today (row 0: Overdue, row 1: Today)
         app.execute_command_line("/details");
         app.execute_command_line("/done");
         terminal.draw(|f| render(f, &mut app)).unwrap();

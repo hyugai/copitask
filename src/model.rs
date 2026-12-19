@@ -4,6 +4,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SectionKind {
     Todays,
+    Overdue,
     Events,
     Projects,
 }
@@ -12,6 +13,7 @@ impl SectionKind {
     pub fn label(self) -> &'static str {
         match self {
             SectionKind::Todays => "Today",
+            SectionKind::Overdue => "Overdue",
             SectionKind::Events => "events",
             SectionKind::Projects => "projects",
         }
@@ -35,13 +37,14 @@ pub enum EntityRef {
 
 /// Unique identifier for a row in the flattened hierarchy tree.
 ///
-/// Items under `todays` mirror an underlying `Event` or `Task`, so `InTodays`
-/// keeps its tree cursor state distinct from the canonical section while still
-/// resolving to the same underlying `EntityRef`.
+/// Items under `Today` or `Overdue` mirror an underlying `Event` or `Task`, so
+/// `InTodays` / `InOverdue` keep their tree cursor state distinct from the canonical
+/// section while still resolving to the same underlying `EntityRef`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TreeNodeId {
     Section(SectionKind),
     InTodays(EntityRef),
+    InOverdue(EntityRef),
     Entity(EntityRef),
 }
 
@@ -50,7 +53,9 @@ impl TreeNodeId {
     pub fn entity_ref(&self) -> Option<&EntityRef> {
         match self {
             TreeNodeId::Section(_) => None,
-            TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => Some(entity),
+            TreeNodeId::InTodays(entity)
+            | TreeNodeId::InOverdue(entity)
+            | TreeNodeId::Entity(entity) => Some(entity),
         }
     }
 }

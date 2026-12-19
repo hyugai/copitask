@@ -179,7 +179,9 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
             format!(" {} [READ-ONLY] ", kind.label()),
             section_summary_text(*kind, app),
         ),
-        TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => {
+        TreeNodeId::InTodays(entity)
+        | TreeNodeId::InOverdue(entity)
+        | TreeNodeId::Entity(entity) => {
             if let Some((name, _, raw)) = app.entity_details(entity) {
                 (
                     format!(" {name} [READ-ONLY] "),
@@ -235,6 +237,23 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
             ));
             lines.push(Line::from(
                 "Move with j/k to inspect, or press / then run /done, /edit, or /del on any item.",
+            ));
+        }
+        SectionKind::Overdue => {
+            lines.push(Line::from(Span::styled(
+                "# Overdue",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "Total overdue tasks: {}",
+                app.collect_overdue_tasks().len()
+            )));
+            lines.push(Line::from(
+                "Lists undone tasks and subtasks whose due date is before today.",
+            ));
+            lines.push(Line::from(
+                "Creating projects, events, or tasks is disabled in this section; use /done, /edit, or /del on any item.",
             ));
         }
         SectionKind::Events => {

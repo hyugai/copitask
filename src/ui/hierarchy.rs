@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 
 use crate::app::{AppMode, AppState};
-use crate::model::TreeNodeId;
+use crate::model::{SectionKind, TreeNodeId};
 
 /// Renders the left-hand names-only Hierarchy tree pane.
 pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -32,6 +32,9 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 "  "
             };
             let name_style = match &row.id {
+                TreeNodeId::Section(SectionKind::Overdue) if row.has_children => Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
                 TreeNodeId::Section(_) => Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),

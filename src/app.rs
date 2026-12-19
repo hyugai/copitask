@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::storage::{
     Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today,
-    parse_datetime_prefix, task_is_due_today,
+    parse_datetime_prefix, task_is_due_today, task_is_overdue,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
@@ -906,6 +906,7 @@ impl AppState {
         let data = storage.load_all_with_date(today)?;
         let mut expanded = HashSet::new();
         expanded.insert(TreeNodeId::Section(SectionKind::Todays));
+        expanded.insert(TreeNodeId::Section(SectionKind::Overdue));
         expanded.insert(TreeNodeId::Section(SectionKind::Events));
         expanded.insert(TreeNodeId::Section(SectionKind::Projects));
 
@@ -935,7 +936,7 @@ impl AppState {
             update_rx: None,
             should_quit: false,
         };
-        app.rebuild_rows(None);
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Todays)));
         Ok(app)
     }
 
@@ -1033,7 +1034,32 @@ impl AppState {
         let previous_id = preferred_selection.or_else(|| self.selected_row().map(|r| r.id.clone()));
         let mut rows = Vec::new();
 
-        // 1. todays section
+        // 1. overdue section
+        let overdue_id = TreeNodeId::Section(SectionKind::Overdue);
+        let overdue_items = self.collect_overdue_tasks();
+        let overdue_expanded = self.expanded.contains(&overdue_id);
+        rows.push(TreeRow {
+            id: overdue_id,
+            name: SectionKind::Overdue.label().to_string(),
+            depth: 0,
+            has_children: !overdue_items.is_empty(),
+            expanded: overdue_expanded,
+            done: false,
+        });
+        if overdue_expanded {
+            for (entity_ref, name) in overdue_items {
+                rows.push(TreeRow {
+                    id: TreeNodeId::InOverdue(entity_ref),
+                    name,
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                    done: false,
+                });
+            }
+        }
+
+        // 2. today section
         let todays_id = TreeNodeId::Section(SectionKind::Todays);
         let todays_items = self.collect_todays_items();
         let todays_expanded = self.expanded.contains(&todays_id);
@@ -1058,7 +1084,7 @@ impl AppState {
             }
         }
 
-        // 2. events section
+        // 3. events section
         let events_id = TreeNodeId::Section(SectionKind::Events);
         let events_expanded = self.expanded.contains(&events_id);
         rows.push(TreeRow {
@@ -1092,7 +1118,7 @@ impl AppState {
             }
         }
 
-        // 3. projects section
+        // 4. projects section
         let projects_id = TreeNodeId::Section(SectionKind::Projects);
         let projects_expanded = self.expanded.contains(&projects_id);
         rows.push(TreeRow {
@@ -1197,7 +1223,14 @@ impl AppState {
             }
             let owner = TaskOwner::Event(event.slug.clone());
             for task in &event.tasks {
-                collect_todays_tasks(&owner, Vec::new(), task, self.today, &mut items);
+                collect_matching_tasks(
+                    &owner,
+                    Vec::new(),
+                    task,
+                    self.today,
+                    task_is_due_today,
+                    &mut items,
+                );
             }
         }
         for project in &self.data.projects {
@@ -1206,7 +1239,55 @@ impl AppState {
             }
             let owner = TaskOwner::Project(project.slug.clone());
             for task in &project.tasks {
-                collect_todays_tasks(&owner, Vec::new(), task, self.today, &mut items);
+                collect_matching_tasks(
+                    &owner,
+                    Vec::new(),
+                    task,
+                    self.today,
+                    task_is_due_today,
+                    &mut items,
+                );
+            }
+        }
+        items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
+        items
+            .into_iter()
+            .map(|(_, entity, name)| (entity, name))
+            .collect()
+    }
+
+    pub fn collect_overdue_tasks(&self) -> Vec<(EntityRef, String)> {
+        let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
+        for event in &self.data.events {
+            if event.done {
+                continue;
+            }
+            let owner = TaskOwner::Event(event.slug.clone());
+            for task in &event.tasks {
+                collect_matching_tasks(
+                    &owner,
+                    Vec::new(),
+                    task,
+                    self.today,
+                    task_is_overdue,
+                    &mut items,
+                );
+            }
+        }
+        for project in &self.data.projects {
+            if project.done {
+                continue;
+            }
+            let owner = TaskOwner::Project(project.slug.clone());
+            for task in &project.tasks {
+                collect_matching_tasks(
+                    &owner,
+                    Vec::new(),
+                    task,
+                    self.today,
+                    task_is_overdue,
+                    &mut items,
+                );
             }
         }
         items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
@@ -1278,6 +1359,13 @@ impl AppState {
                 format!(
                     "{} > {}",
                     SectionKind::Todays.label(),
+                    self.entity_breadcrumb(entity)
+                )
+            }
+            TreeNodeId::InOverdue(entity) => {
+                format!(
+                    "{} > {}",
+                    SectionKind::Overdue.label(),
                     self.entity_breadcrumb(entity)
                 )
             }
@@ -1593,7 +1681,9 @@ impl AppState {
                 };
                 self.set_status(format!("Yanked \"{label}\""), false);
             }
-            TreeNodeId::InTodays(entity) | TreeNodeId::Entity(entity) => {
+            TreeNodeId::InTodays(entity)
+            | TreeNodeId::InOverdue(entity)
+            | TreeNodeId::Entity(entity) => {
                 if let Some((name, _, raw)) = self.entity_details(entity) {
                     let name = name.to_string();
                     self.yank_register = YankRegister {
@@ -1679,6 +1769,10 @@ impl AppState {
 
         match parsed {
             ParsedCommand::Project(names) => {
+                if self.is_in_overdue_section() {
+                    self.set_status("Cannot create projects, events, or tasks in Overdue", true);
+                    return;
+                }
                 self.create_batch(
                     &names,
                     "project",
@@ -1691,6 +1785,10 @@ impl AppState {
                 );
             }
             ParsedCommand::Event(names) => {
+                if self.is_in_overdue_section() {
+                    self.set_status("Cannot create projects, events, or tasks in Overdue", true);
+                    return;
+                }
                 self.create_batch(
                     &names,
                     "event",
@@ -1702,6 +1800,10 @@ impl AppState {
                 );
             }
             ParsedCommand::Task(names) => {
+                if self.is_in_overdue_section() {
+                    self.set_status("Cannot create projects, events, or tasks in Overdue", true);
+                    return;
+                }
                 let selected_id = self.selected_row().map(|r| r.id.clone());
                 let today_str = self.today.format("%Y-%m-%d").to_string();
                 match selected_id {
@@ -1818,6 +1920,13 @@ impl AppState {
                 self.should_quit = true;
             }
         }
+    }
+
+    fn is_in_overdue_section(&self) -> bool {
+        matches!(
+            self.selected_row().map(|r| &r.id),
+            Some(TreeNodeId::Section(SectionKind::Overdue) | TreeNodeId::InOverdue(_))
+        )
     }
 
     fn create_tasks_for_entity(
@@ -2600,18 +2709,19 @@ fn parse_ex_substitute(cmd: &str) -> Option<Result<ExSubstitute, String>> {
     }))
 }
 
-fn collect_todays_tasks(
+fn collect_matching_tasks(
     owner: &TaskOwner,
     mut parent_path: Vec<String>,
     task: &TaskItem,
     today: NaiveDate,
+    predicate: fn(&TaskItem, NaiveDate) -> bool,
     out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
 ) {
     if task.done {
         return;
     }
     parent_path.push(task.slug.clone());
-    if task_is_due_today(task, today) {
+    if predicate(task, today) {
         out.push((
             parse_datetime_prefix(&task.due),
             EntityRef::Task {
@@ -2622,7 +2732,7 @@ fn collect_todays_tasks(
         ));
     }
     for sub in &task.subtasks {
-        collect_todays_tasks(owner, parent_path.clone(), sub, today, out);
+        collect_matching_tasks(owner, parent_path.clone(), sub, today, predicate, out);
     }
 }
 
@@ -2675,8 +2785,10 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
 
-        // Initially 3 root sections: Today, events, projects (right panel hidden)
-        assert_eq!(app.rows.len(), 3);
+        // Initially 4 root sections: Overdue (row 0), Today (row 1, initially selected), events, projects
+        assert_eq!(app.rows.len(), 4);
+        assert_eq!(app.rows[0].name, "Overdue");
+        assert_eq!(app.rows[1].name, "Today");
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         assert_eq!(app.selected_row().unwrap().name, "Today");
 
@@ -2751,12 +2863,14 @@ mod tests {
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Details);
 
-        // Close right details panel with Esc, then jump to top with gg and move to today child
+        // Close right details panel with Esc, then jump to top (Overdue), down to Today and its child
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.panel_mode, PanelMode::Hidden);
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.selected_row().unwrap().name, "Overdue");
+        app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Today");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
@@ -3216,9 +3330,11 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Esc));
 
-        // Jump to top (Today) -> child should be Prepare Slides
+        // Jump to top (Overdue), move down to Today -> child should be Prepare Slides
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.selected_row().unwrap().name, "Overdue");
+        app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Today");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Prepare Slides");
@@ -3605,7 +3721,8 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
 
-        // Select `Today` header and create a task -> lands in Inbox with due=2026-12-17 and selected under Today
+        // Initially selected on `Today` header (below `Overdue`) -> /task creates in Inbox with due=2026-12-17
+        assert_eq!(app.rows[0].name, "Overdue");
         assert_eq!(app.selected_row().unwrap().name, "Today");
         app.execute_command_line("/task Pay Rent, Buy Milk");
         assert!(app.data.projects.iter().any(|p| p.name == "Inbox"));
@@ -3661,5 +3778,178 @@ mod tests {
         assert!(!app2.show_update_popup);
         assert!(app2.pending_update);
         assert!(app2.should_quit);
+    }
+
+    #[test]
+    fn overdue_section_lists_undone_tasks_blocks_creation_and_supports_done_edit_del() {
+        let tmp = TempDir::new("overdue_section");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.ensure_dirs().unwrap();
+
+        // Past event itself should NOT appear in Overdue, but its undone past task SHOULD
+        let EntityRef::Event { slug: ev_slug } = storage.create_event("Past Summit").unwrap()
+        else {
+            panic!("expected event");
+        };
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join(format!("{ev_slug}.md")),
+                "---\nname: Past Summit\nstart: 2026-12-10 09:00\nend: 2026-12-10 10:00\n---\n",
+            )
+            .unwrap();
+        let ev_owner = TaskOwner::Event(ev_slug.clone());
+        let EntityRef::Task { path: ev_t, .. } =
+            storage.create_task(&ev_owner, &[], "Event Followup").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .save_markdown(
+                &tmp.path
+                    .join("events")
+                    .join(&ev_slug)
+                    .join("tasks")
+                    .join(format!("{}.md", ev_t[0])),
+                "---\nname: Event Followup\ndue: 2026-12-15 10:00\n---\n",
+            )
+            .unwrap();
+
+        let EntityRef::Project { slug: proj_slug } = storage.create_project("Backend").unwrap()
+        else {
+            panic!("expected project");
+        };
+        let proj_owner = TaskOwner::Project(proj_slug.clone());
+        let tasks_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+
+        for (name, due, done) in [
+            ("Recent Overdue", "2026-12-16 14:00", false),
+            ("Older Overdue", "2026-12-12", false),
+            ("Done Past", "2026-12-14", true),
+            ("Due Today", "2026-12-17", false),
+            ("Future Task", "2026-12-20", false),
+            ("Undated Task", "", false),
+        ] {
+            let EntityRef::Task { path, .. } =
+                storage.create_task(&proj_owner, &[], name).unwrap()
+            else {
+                panic!("expected task");
+            };
+            storage
+                .save_markdown(
+                    &tasks_dir.join(format!("{}.md", path[0])),
+                    &format!("---\nname: {name}\ndue: {due}\ndone: {done}\n---\n"),
+                )
+                .unwrap();
+        }
+
+        // Subtask under a done project should be excluded from Overdue
+        let EntityRef::Project { slug: done_proj } = storage.create_project("Archived").unwrap()
+        else {
+            panic!("expected project");
+        };
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join(&done_proj)
+                    .join("_project.md"),
+                true,
+            )
+            .unwrap();
+        let done_owner = TaskOwner::Project(done_proj.clone());
+        let EntityRef::Task { path: arch_t, .. } = storage
+            .create_task(&done_owner, &[], "Archived Overdue")
+            .unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .save_markdown(
+                &tmp.path
+                    .join("projects")
+                    .join(&done_proj)
+                    .join("tasks")
+                    .join(format!("{}.md", arch_t[0])),
+                "---\nname: Archived Overdue\ndue: 2026-12-10\n---\n",
+            )
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        let overdue_names: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            overdue_names,
+            vec!["Recent Overdue", "Event Followup", "Older Overdue"]
+        );
+
+        // Select Overdue section header and verify /project, /event, /task are all blocked
+        let overdue_header_idx = app
+            .rows
+            .iter()
+            .position(|r| r.id == TreeNodeId::Section(SectionKind::Overdue))
+            .unwrap();
+        app.selected_index = overdue_header_idx;
+        let orig_projects = app.data.projects.len();
+        let orig_events = app.data.events.len();
+
+        for cmd in ["/project Nope", "/event Nope", "/task Nope"] {
+            app.execute_command_line(cmd);
+            let (msg, is_err) = app.status_message.as_ref().unwrap();
+            assert!(*is_err, "{cmd} should error in Overdue");
+            assert!(msg.contains("Overdue"));
+        }
+        assert_eq!(app.data.projects.len(), orig_projects);
+        assert_eq!(app.data.events.len(), orig_events);
+
+        // Move to first Overdue task (`Recent Overdue`) and verify creation is still blocked
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_row().unwrap().name, "Recent Overdue");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "Overdue > projects > Backend > Recent Overdue"
+        );
+        for cmd in ["/project Nope2", "/event Nope2", "/task Nope2"] {
+            app.execute_command_line(cmd);
+            assert!(app.status_message.as_ref().unwrap().1);
+        }
+        assert_eq!(app.data.projects.len(), orig_projects);
+        assert_eq!(app.data.events.len(), orig_events);
+
+        // /done on `Recent Overdue` marks it done and removes it from Overdue immediately
+        app.execute_command_line("/done");
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Recent Overdue")
+        );
+
+        // Select `Event Followup` under Overdue and delete it via /del + y
+        let followup_idx = app
+            .rows
+            .iter()
+            .position(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Event Followup")
+            .unwrap();
+        app.selected_index = followup_idx;
+        app.execute_command_line("/del");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Event Followup")
+        );
+
+        // Remaining overdue task is only `Older Overdue`
+        let remaining_overdue: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(remaining_overdue, vec!["Older Overdue"]);
     }
 }

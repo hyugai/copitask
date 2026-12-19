@@ -659,6 +659,11 @@ pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
     parse_date_prefix(&task.due) == Some(today)
 }
 
+/// Returns true when an undone Task's `due` date is strictly before `today`.
+pub fn task_is_overdue(task: &TaskItem, today: NaiveDate) -> bool {
+    !task.done && parse_date_prefix(&task.due).is_some_and(|d| d < today)
+}
+
 /// Returns true when an Event occurs on or spans `today`.
 pub fn event_is_today(event: &EventItem, today: NaiveDate) -> bool {
     let start = parse_date_prefix(&event.start);
@@ -1089,5 +1094,28 @@ mod tests {
             task_names,
             vec![("Active Task", false), ("Done Task", true)]
         );
+    }
+
+    #[test]
+    fn task_is_overdue_checks_date_and_done_status() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let make = |due: &str, done: bool| TaskItem {
+            slug: "t".into(),
+            name: "T".into(),
+            due: due.into(),
+            remaining: String::new(),
+            estimated: String::new(),
+            done,
+            file_path: PathBuf::new(),
+            raw_markdown: String::new(),
+            subtasks: Vec::new(),
+        };
+
+        assert!(task_is_overdue(&make("2026-12-16", false), today));
+        assert!(task_is_overdue(&make("2026-12-16 23:59", false), today));
+        assert!(!task_is_overdue(&make("2026-12-16", true), today));
+        assert!(!task_is_overdue(&make("2026-12-17", false), today));
+        assert!(!task_is_overdue(&make("2026-12-18", false), today));
+        assert!(!task_is_overdue(&make("", false), today));
     }
 }
