@@ -433,6 +433,9 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
 
         storage.create_event("Standup").unwrap();
+        storage.create_event("Summit").unwrap();
+        let ev_owner = crate::model::TaskOwner::Event("summit".to_string());
+        storage.create_task(&ev_owner, &[], "Book Venue").unwrap();
         storage.create_project("EmptyProj").unwrap();
         storage.create_project("ActiveProj").unwrap();
         let owner = crate::model::TaskOwner::Project("activeproj".to_string());
@@ -483,7 +486,8 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects"));
 
         // Event & Project states
-        assert!(screen.contains("\u{ea86} Standup"));
+        assert!(screen.contains("\u{f06d5} Standup"));
+        assert!(screen.contains("\u{f0241} Summit"));
         assert!(screen.contains("\u{f114} EmptyProj"));
         assert!(screen.contains("\u{f115} ActiveProj"));
 
@@ -517,7 +521,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut empty_app)).unwrap();
         let empty_screen = buffer_text(&terminal);
         assert!(!empty_screen.contains("\u{f063b} :"));
-        assert!(!empty_screen.contains("\u{ea86}:"));
+        assert!(!empty_screen.contains("\u{f0820} :"));
         assert!(!empty_screen.contains("\u{f0692}"));
 
         // Add 1 event today, 2 tasks today, and 1 overdue task
@@ -556,8 +560,8 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
         assert!(screen.contains("\u{f0955} Overdue (\u{f063b} : 1)"));
-        assert!(!screen.contains("Overdue (\u{f063b} : 1, \u{ea86}:"));
-        assert!(screen.contains("\u{f00f6} Today (\u{f063b} : 2, \u{ea86}: 1)"));
+        assert!(!screen.contains("Overdue (\u{f063b} : 1, \u{f0820} :"));
+        assert!(screen.contains("\u{f00f6} Today (\u{f063b} : 2, \u{f0820} : 1)"));
     }
 
     #[test]
@@ -689,7 +693,7 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects (\u{f0692} : 2)"));
 
         // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
-        assert!(screen.contains("\u{ea86} Undated Event \u{f128}"));
+        assert!(screen.contains("\u{f06d5} Undated Event \u{f128}"));
         assert!(screen.contains("  \u{f0130} Event Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130} Project Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130} Project Sub \u{f128}"));
@@ -730,7 +734,7 @@ mod tests {
         assert_eq!(find_fg("events (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
         assert_eq!(find_fg("projects (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
 
-        assert_eq!(find_fg("Undated Event \u{f128}", "\u{ea86}"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{f06d5}"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
 

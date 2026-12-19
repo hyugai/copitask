@@ -12,7 +12,9 @@ use crate::storage::{event_missing_start, task_missing_due};
 
 const ICON_OVERDUE: &str = "\u{f0955}";
 const ICON_TODAY: &str = "\u{f00f6}";
-const ICON_EVENT: &str = "\u{ea86}";
+const ICON_EVENT_EMPTY: &str = "\u{f06d5}";
+const ICON_EVENT_WITH_TASKS: &str = "\u{f0241}";
+const ICON_SUMMARY_EVENT: &str = "\u{f0820}";
 const ICON_CARET_RIGHT: &str = "\u{f0da}";
 const ICON_CARET_DOWN: &str = "\u{f0d7}";
 const ICON_FOLDER_OPEN: &str = "\u{f115}";
@@ -43,7 +45,15 @@ fn folder_icon(row: &TreeRow) -> &'static str {
     }
 }
 
-fn row_icon_and_style(row: &TreeRow) -> (&'static str, Style) {
+fn event_icon(app: &AppState, slug: &str) -> &'static str {
+    if app.find_event(slug).is_some_and(|e| !e.tasks.is_empty()) {
+        ICON_EVENT_WITH_TASKS
+    } else {
+        ICON_EVENT_EMPTY
+    }
+}
+
+fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
     match &row.id {
         TreeNodeId::Section(SectionKind::Overdue) => {
             let color = if row.has_children {
@@ -58,13 +68,13 @@ fn row_icon_and_style(row: &TreeRow) -> (&'static str, Style) {
             (section_caret_icon(row), Style::default().fg(Color::DarkGray))
         }
         other => match other.entity_ref() {
-            Some(EntityRef::Event { .. }) => {
+            Some(EntityRef::Event { slug }) => {
                 let color = if row.done {
                     Color::DarkGray
                 } else {
                     Color::Yellow
                 };
-                (ICON_EVENT, Style::default().fg(color))
+                (event_icon(app, slug), Style::default().fg(color))
             }
             Some(EntityRef::Project { .. }) => {
                 let color = if row.done {
@@ -103,8 +113,8 @@ fn format_section_summary(tasks: usize, events: usize) -> Option<String> {
     match (tasks, events) {
         (0, 0) => None,
         (t, 0) => Some(format!(" ({ICON_SUMMARY_TASK} : {t})")),
-        (0, e) => Some(format!(" ({ICON_EVENT}: {e})")),
-        (t, e) => Some(format!(" ({ICON_SUMMARY_TASK} : {t}, {ICON_EVENT}: {e})")),
+        (0, e) => Some(format!(" ({ICON_SUMMARY_EVENT} : {e})")),
+        (t, e) => Some(format!(" ({ICON_SUMMARY_TASK} : {t}, {ICON_SUMMARY_EVENT} : {e})")),
     }
 }
 
@@ -211,7 +221,7 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
 
         let indent = "  ".repeat(row.depth);
         let missing_date = row_is_missing_date(app, row);
-        let (icon, base_icon_style) = row_icon_and_style(row);
+        let (icon, base_icon_style) = row_icon_and_style(app, row);
         let selected_text_style = Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
@@ -323,11 +333,11 @@ mod tests {
         );
         assert_eq!(
             format_section_summary(0, 2).as_deref(),
-            Some(" (\u{ea86}: 2)")
+            Some(" (\u{f0820} : 2)")
         );
         assert_eq!(
             format_section_summary(3, 2).as_deref(),
-            Some(" (\u{f063b} : 3, \u{ea86}: 2)")
+            Some(" (\u{f063b} : 3, \u{f0820} : 2)")
         );
         assert_eq!(format_missing_date_summary(0), None);
         assert_eq!(

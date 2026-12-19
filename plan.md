@@ -82,7 +82,7 @@
     - `projects` and `events` section: /
 
 - summarization
-    - `Overdue` and `Today`:  (󰘻 : <count>, : <count>)
+    - `Overdue` and `Today`:  (󰘻 : <count>, 󰠠 : <count>)
         - if count is 0, do not show
 
     - `projects` and `events`: (󰚒 : <count>)
