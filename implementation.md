@@ -7,7 +7,7 @@
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with fold indicators (`▾`/`▸`) and indentation—no inline dates, durations, counts, or parent tags. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only; the `Overdue` section header is highlighted in red when it contains undone overdue tasks.
+- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, counts, or parent tags). Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{ea86}`, projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done). Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
 - **Date/Time-to-Today Sorting**:
   - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items are ordered by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
   - `Today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `Today`.
@@ -42,19 +42,19 @@
 **Default (`Normal`, Right Panel Hidden — 100% Hierarchy):**
 ```text
 +--- Hierarchy (Normal) ---------------------------------------------------------------+
-| ▼ Overdue                                                                            |
-|     Fix legacy auth bug                                                              |
-| ▼ Today                                                                              |
-|     Standup                                                                          |
-|     Design API Schema                                                                |
-| ▼ events                                                                             |
-|     Standup                                                                          |
-|     Design Sync                                                                      |
-| ▼ projects                                                                           |
-|   ▼ Backend                                                                          |
-|     ▸ Setup DB                                                                       |
-|   > ▾ Design API Schema                                                              |
-|         Write OpenAPI spec                                                           |
+| 󰥕 Overdue                                                                            |
+|   󰄰 Fix legacy auth bug                                                              |
+| 󰃶 Today                                                                              |
+|    Standup                                                                          |
+|   󰄰 Design API Schema                                                                |
+|  events                                                                             |
+|    Standup                                                                          |
+|    Design Sync                                                                      |
+|  projects                                                                           |
+|    Backend                                                                          |
+|     󰄰 Setup DB                                                                       |
+|     󰄰 Design API Schema                                                              |
+|       󰄰 Write OpenAPI spec                                                           |
 +--------------------------------------------------------------------------------------+
 | NORMAL | projects > Backend > Design API Schema | j/k: move  h/l: fold  /: cmd       |
 +--- Command --------------------------------------------------------------------------+
@@ -65,22 +65,22 @@
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
 +--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
-| ▼ Overdue                             | Design API Schema                            |
-|     Fix legacy auth bug               |                                              |
-| ▼ Today                               | Due:         2026-12-17                    |
-|     Standup                           | Remaining:   2h                              |
-|     Design API Schema                 | Estimated:   4h                              |
-| ▼ events                              |                                              |
-|     Standup                           |                                              |
-|     Design Sync                       | Docs                                         |
+| 󰥕 Overdue                             | Design API Schema                            |
+|   󰄰 Fix legacy auth bug               |                                              |
+| 󰃶 Today                               | Due:         2026-12-17                    |
+|    Standup                           | Remaining:   2h                              |
+|   󰄰 Design API Schema                 | Estimated:   4h                              |
+|  events                              |                                              |
+|    Standup                           |                                              |
+|    Design Sync                       | Docs                                         |
 |                                       | • Finalize OAuth2 scopes before kickoff.     |
-| ▼ projects                            | • See auth-flow.md for sequence notes.       |
-|   ▼ Backend                           |                                              |
-|     ▸ Setup DB                        |                                              |
-|   ▾ Design API Schema                 |                                              |
-|       Write OpenAPI spec              |                                              |
-|       Validate payloads               |                                              |
-|   ▸ Web                               |                                              |
+|  projects                            | • See auth-flow.md for sequence notes.       |
+|    Backend                           |                                              |
+|     󰄰 Setup DB                        |                                              |
+|     󰄰 Design API Schema               |                                              |
+|       󰄰 Write OpenAPI spec            |                                              |
+|       󰄰 Validate payloads             |                                              |
+|    Web                               |                                              |
 +---------------------------------------+----------------------------------------------+
 | DETAILS  projects > Backend > Design API Schema  |  j/k: scroll  Tab/h: left pane    |
 +--- Command --------------------------------------------------------------------------+

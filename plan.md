@@ -65,6 +65,20 @@
     - placed above `Today`
     - separate section where no projects, events or tasks can be created
 
+- icons for entities
+    - ovedue: 󰥕
+    - today: 󰃶
+    - events section: 
+    - project
+        - open: 
+        - close: 
+        - empty (without any tasks): 
+    - task
+        - undone: 󰄰
+        - done: 󱤧
+    
+    - `projects` and `events` section: /
+
 # expected AI integration
 
 # expected techstack

@@ -420,4 +420,72 @@ mod tests {
         assert!(update_screen.contains("abcdef1"));
         assert!(update_screen.contains("Fix sync bug"));
     }
+
+    #[test]
+    fn renders_entity_icons_without_fold_glyphs() {
+        let tmp = TempDir::new("icons");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_event("Standup").unwrap();
+        storage.create_project("EmptyProj").unwrap();
+        storage.create_project("ActiveProj").unwrap();
+        let owner = crate::model::TaskOwner::Project("activeproj".to_string());
+        storage.create_task(&owner, &[], "Undone Task").unwrap();
+        storage.create_task(&owner, &[], "Done Task").unwrap();
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join("activeproj")
+                    .join("tasks")
+                    .join("done-task.md"),
+                true,
+            )
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        // Expand ActiveProj so its tasks render, leave EmptyProj empty
+        app.expanded
+            .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
+                slug: "activeproj".to_string(),
+            }));
+        app.rebuild_rows(None);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+
+        // No ▼/▸ fold glyphs remain
+        assert!(!screen.contains('▼'));
+        assert!(!screen.contains('▸'));
+
+        // Sections
+        assert!(screen.contains("\u{f0955} Overdue"));
+        assert!(screen.contains("\u{f00f6} Today"));
+        assert!(screen.contains("\u{f0d7} events"));
+        assert!(screen.contains("\u{f0d7} projects"));
+
+        // Event & Project states
+        assert!(screen.contains("\u{ea86} Standup"));
+        assert!(screen.contains("\u{f114} EmptyProj"));
+        assert!(screen.contains("\u{f115} ActiveProj"));
+
+        // Task states
+        assert!(screen.contains("\u{f0130} Undone Task"));
+        assert!(screen.contains("\u{f1927} Done Task"));
+
+        // Collapsing sections and ActiveProj switches their icons to closed carets/folder
+        app.expanded
+            .remove(&crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        app.expanded
+            .remove(&crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
+                slug: "activeproj".to_string(),
+            }));
+        app.rebuild_rows(None);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let collapsed_screen = buffer_text(&terminal);
+        assert!(collapsed_screen.contains("\u{f0da} events"));
+        assert!(collapsed_screen.contains("\u{f07b} ActiveProj"));
+    }
 }

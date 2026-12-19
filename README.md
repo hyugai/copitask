@@ -4,11 +4,11 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
 
 ## Features
 
-- **Hierarchical Tree (`Hierarchy`)**:
+- **Hierarchical Tree (`Hierarchy`)** (with Nerd Font entity icons, no fold triangles):
   - `Overdue`: Separate section placed above `Today` for undone tasks/subtasks past their due date (most-recent first; creating projects, events, or tasks is disabled here, while `/details`, `/edit`, `/done`, and `/del` act directly on the underlying task).
   - `Today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day.
   - `events`: Scheduled events sorted relative to today (today & upcoming ascending, past most-recent first, undated last), also supporting nested tasks and subtasks.
-  - `projects`: Alphabetical projects containing arbitrarily nested tasks and subtasks, sorted at each level by `due` date/time relative to today.
+  - `projects`: Alphabetical projects containing arbitrarily nested tasks and subtasks, sorted at each level by `due` date/time relative to today (`` open / `` closed / `` empty; tasks `󰄰` undone / `󱤧` done).
 - **On-Demand Right Panel**:
   - Starts hidden so `Hierarchy` uses full width (`100%`).
   - `/details` opens the read-only Markdown view (`40% / 60%` split) while keeping left-pane browsing active (`Tab` switches focus between left `Hierarchy` and right `Details` for scrolling and `y` yanking; `Esc` closes the panel).
