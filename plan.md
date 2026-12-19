@@ -79,6 +79,12 @@
     
     - `projects` and `events` section: /
 
+- summarization
+    - `Overdue` and `Today`:  (󰘻: <count>, : <count>)
+        - if count is 0, do not show
+
+- when opening copitask, do NOT drop down any sections
+
 # expected AI integration
 
 # expected techstack

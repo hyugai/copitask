@@ -488,4 +488,58 @@ mod tests {
         assert!(collapsed_screen.contains("\u{f0da} events"));
         assert!(collapsed_screen.contains("\u{f07b} ActiveProj"));
     }
+
+    #[test]
+    fn renders_section_summaries_for_overdue_and_today() {
+        let tmp = TempDir::new("summaries");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+        // Empty store: no summary parentheses shown
+        let mut empty_app = AppState::load_with_date(storage.clone(), today).unwrap();
+        terminal.draw(|f| render(f, &mut empty_app)).unwrap();
+        let empty_screen = buffer_text(&terminal);
+        assert!(!empty_screen.contains("\u{f063b}:"));
+        assert!(!empty_screen.contains("\u{ea86}:"));
+
+        // Add 1 event today, 2 tasks today, and 1 overdue task
+        storage.create_event("Standup").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("standup.md"),
+                "---\nname: Standup\nstart: 2026-12-17 09:00\nend: 2026-12-17 09:30\n---\n",
+            )
+            .unwrap();
+        storage.create_project("Work").unwrap();
+        let owner = crate::model::TaskOwner::Project("work".to_string());
+        for (name, due) in [
+            ("Due A", "2026-12-17"),
+            ("Due B", "2026-12-17 15:00"),
+            ("Late Task", "2026-12-15"),
+        ] {
+            let crate::model::EntityRef::Task { path, .. } =
+                storage.create_task(&owner, &[], name).unwrap()
+            else {
+                panic!("expected task");
+            };
+            storage
+                .save_markdown(
+                    &tmp.path
+                        .join("projects")
+                        .join("work")
+                        .join("tasks")
+                        .join(format!("{}.md", path[0])),
+                    &format!("---\nname: {name}\ndue: {due}\n---\n"),
+                )
+                .unwrap();
+        }
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("\u{f0955} Overdue (\u{f063b}: 1)"));
+        assert!(!screen.contains("Overdue (\u{f063b}: 1, \u{ea86}:"));
+        assert!(screen.contains("\u{f00f6} Today (\u{f063b}: 2, \u{ea86}: 1)"));
+    }
 }

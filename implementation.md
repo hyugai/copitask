@@ -7,7 +7,7 @@
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, counts, or parent tags). Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{ea86}`, projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done). Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
+- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, or parent tags; the only counts shown are the `(\u{f063b}: <count>, \u{ea86}: <count>)` summary suffixes on `Overdue` and `Today`, omitting zero counts). Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{ea86}`, projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done). Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
 - **Date/Time-to-Today Sorting**:
   - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items are ordered by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
   - `Today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `Today`.
@@ -42,9 +42,9 @@
 **Default (`Normal`, Right Panel Hidden — 100% Hierarchy):**
 ```text
 +--- Hierarchy (Normal) ---------------------------------------------------------------+
-| 󰥕 Overdue                                                                            |
+| 󰥕 Overdue (󰘻: 1)                                                                     |
 |   󰄰 Fix legacy auth bug                                                              |
-| 󰃶 Today                                                                              |
+| 󰃶 Today (󰘻: 1, : 1)                                                                 |
 |    Standup                                                                          |
 |   󰄰 Design API Schema                                                                |
 |  events                                                                             |
@@ -65,9 +65,9 @@
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
 +--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
-| 󰥕 Overdue                             | Design API Schema                            |
+| 󰥕 Overdue (󰘻: 1)                      | Design API Schema                            |
 |   󰄰 Fix legacy auth bug               |                                              |
-| 󰃶 Today                               | Due:         2026-12-17                    |
+| 󰃶 Today (󰘻: 1, : 1)                  | Due:         2026-12-17                    |
 |    Standup                           | Remaining:   2h                              |
 |   󰄰 Design API Schema                 | Estimated:   4h                              |
 |  events                              |                                              |

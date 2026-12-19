@@ -17,6 +17,7 @@ const ICON_FOLDER_CLOSED: &str = "\u{f07b}";
 const ICON_FOLDER_EMPTY: &str = "\u{f114}";
 const ICON_TASK_UNDONE: &str = "\u{f0130}";
 const ICON_TASK_DONE: &str = "\u{f1927}";
+const ICON_SUMMARY_TASK: &str = "\u{f063b}";
 
 fn section_caret_icon(row: &TreeRow) -> &'static str {
     if row.expanded && row.has_children {
@@ -79,6 +80,28 @@ fn row_icon_and_style(row: &TreeRow) -> (&'static str, Style) {
     }
 }
 
+fn count_items(items: &[(EntityRef, String)]) -> (usize, usize) {
+    let mut tasks = 0usize;
+    let mut events = 0usize;
+    for (entity, _) in items {
+        match entity {
+            EntityRef::Task { .. } => tasks += 1,
+            EntityRef::Event { .. } => events += 1,
+            EntityRef::Project { .. } => {}
+        }
+    }
+    (tasks, events)
+}
+
+fn format_section_summary(tasks: usize, events: usize) -> Option<String> {
+    match (tasks, events) {
+        (0, 0) => None,
+        (t, 0) => Some(format!(" ({ICON_SUMMARY_TASK}: {t})")),
+        (0, e) => Some(format!(" ({ICON_EVENT}: {e})")),
+        (t, e) => Some(format!(" ({ICON_SUMMARY_TASK}: {t}, {ICON_EVENT}: {e})")),
+    }
+}
+
 /// Renders the left-hand names-only Hierarchy tree pane with entity icons.
 pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     let active = matches!(app.mode, AppMode::Normal);
@@ -92,6 +115,11 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         " Hierarchy "
     };
+
+    let (overdue_tasks, overdue_events) = count_items(&app.collect_overdue_tasks());
+    let (today_tasks, today_events) = count_items(&app.collect_todays_items());
+    let overdue_summary = format_section_summary(overdue_tasks, overdue_events);
+    let today_summary = format_section_summary(today_tasks, today_events);
 
     let items: Vec<ListItem> = app
         .rows
@@ -111,12 +139,20 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                     .add_modifier(Modifier::CROSSED_OUT),
                 _ => Style::default().fg(Color::Gray),
             };
-            let line = Line::from(vec![
+            let mut spans = vec![
                 Span::raw(indent),
                 Span::styled(format!("{icon} "), icon_style),
                 Span::styled(row.name.as_str(), name_style),
-            ]);
-            ListItem::new(line)
+            ];
+            let summary = match &row.id {
+                TreeNodeId::Section(SectionKind::Overdue) => overdue_summary.as_deref(),
+                TreeNodeId::Section(SectionKind::Todays) => today_summary.as_deref(),
+                _ => None,
+            };
+            if let Some(summary) = summary {
+                spans.push(Span::styled(summary, Style::default().fg(Color::DarkGray)));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -140,4 +176,26 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         );
 
     frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_section_summary_omitting_zero_counts() {
+        assert_eq!(format_section_summary(0, 0), None);
+        assert_eq!(
+            format_section_summary(3, 0).as_deref(),
+            Some(" (\u{f063b}: 3)")
+        );
+        assert_eq!(
+            format_section_summary(0, 2).as_deref(),
+            Some(" (\u{ea86}: 2)")
+        );
+        assert_eq!(
+            format_section_summary(3, 2).as_deref(),
+            Some(" (\u{f063b}: 3, \u{ea86}: 2)")
+        );
+    }
 }

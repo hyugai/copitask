@@ -1206,7 +1206,7 @@ impl AppState {
         }
     }
 
-    fn collect_todays_items(&self) -> Vec<(EntityRef, String)> {
+    pub fn collect_todays_items(&self) -> Vec<(EntityRef, String)> {
         let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
         for event in &self.data.events {
             if event.done {
