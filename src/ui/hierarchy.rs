@@ -1,11 +1,14 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 
 use crate::app::{AppMode, AppState};
-use crate::model::{EntityRef, SectionKind, TreeNodeId, TreeRow};
+use crate::model::{
+    EntityRef, EventItem, ProjectItem, SectionKind, TaskItem, TreeNodeId, TreeRow,
+};
+use crate::storage::{event_missing_start, task_missing_due};
 
 const ICON_OVERDUE: &str = "\u{f0955}";
 const ICON_TODAY: &str = "\u{f00f6}";
@@ -18,6 +21,9 @@ const ICON_FOLDER_EMPTY: &str = "\u{f114}";
 const ICON_TASK_UNDONE: &str = "\u{f0130}";
 const ICON_TASK_DONE: &str = "\u{f1927}";
 const ICON_SUMMARY_TASK: &str = "\u{f063b}";
+const ICON_MISSING_DATE: &str = "\u{f0692}";
+const ICON_MISSING_DATE_ITEM: &str = "\u{f128}";
+const MISSING_DATE_COLOR: Color = Color::Red;
 
 fn section_caret_icon(row: &TreeRow) -> &'static str {
     if row.expanded && row.has_children {
@@ -96,9 +102,66 @@ fn count_items(items: &[(EntityRef, String)]) -> (usize, usize) {
 fn format_section_summary(tasks: usize, events: usize) -> Option<String> {
     match (tasks, events) {
         (0, 0) => None,
-        (t, 0) => Some(format!(" ({ICON_SUMMARY_TASK}: {t})")),
+        (t, 0) => Some(format!(" ({ICON_SUMMARY_TASK} : {t})")),
         (0, e) => Some(format!(" ({ICON_EVENT}: {e})")),
-        (t, e) => Some(format!(" ({ICON_SUMMARY_TASK}: {t}, {ICON_EVENT}: {e})")),
+        (t, e) => Some(format!(" ({ICON_SUMMARY_TASK} : {t}, {ICON_EVENT}: {e})")),
+    }
+}
+
+fn format_missing_date_summary(count: usize) -> Option<String> {
+    if count == 0 {
+        None
+    } else {
+        Some(format!(" ({ICON_MISSING_DATE} : {count})"))
+    }
+}
+
+fn count_missing_dates_in_tasks(tasks: &[TaskItem]) -> usize {
+    let mut count = 0usize;
+    for task in tasks {
+        if task.done {
+            continue;
+        }
+        if task_missing_due(task) {
+            count += 1;
+        }
+        count += count_missing_dates_in_tasks(&task.subtasks);
+    }
+    count
+}
+
+fn count_missing_event_dates(events: &[EventItem]) -> usize {
+    let mut count = 0usize;
+    for event in events {
+        if event.done {
+            continue;
+        }
+        if event_missing_start(event) {
+            count += 1;
+        }
+        count += count_missing_dates_in_tasks(&event.tasks);
+    }
+    count
+}
+
+fn count_missing_project_dates(projects: &[ProjectItem]) -> usize {
+    projects
+        .iter()
+        .filter(|p| !p.done)
+        .map(|p| count_missing_dates_in_tasks(&p.tasks))
+        .sum()
+}
+
+fn row_is_missing_date(app: &AppState, row: &TreeRow) -> bool {
+    if row.done {
+        return false;
+    }
+    match &row.id {
+        TreeNodeId::InMissingDate(_) => true,
+        TreeNodeId::Entity(EntityRef::Event { slug }) => {
+            app.find_event(slug).is_some_and(event_missing_start)
+        }
+        _ => false,
     }
 }
 
@@ -120,62 +183,131 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     let (today_tasks, today_events) = count_items(&app.collect_todays_items());
     let overdue_summary = format_section_summary(overdue_tasks, overdue_events);
     let today_summary = format_section_summary(today_tasks, today_events);
+    let events_missing_summary =
+        format_missing_date_summary(count_missing_event_dates(&app.data.events));
+    let projects_missing_summary =
+        format_missing_date_summary(count_missing_project_dates(&app.data.projects));
 
-    let items: Vec<ListItem> = app
-        .rows
-        .iter()
-        .map(|row| {
-            let indent = "  ".repeat(row.depth);
-            let (icon, icon_style) = row_icon_and_style(row);
-            let name_style = match &row.id {
-                TreeNodeId::Section(SectionKind::Overdue) if row.has_children => Style::default()
-                    .fg(Color::Red)
+    let num_width = app.rows.len().max(1).to_string().len().max(2);
+    let mut gutter_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
+    let mut tree_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
+
+    for (idx, row) in app.rows.iter().enumerate() {
+        let is_selected = idx == app.selected_index;
+        let num_span = if is_selected {
+            Span::styled(
+                format!("{:<num_width$}  ", idx + 1),
+                Style::default()
+                    .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
-                TreeNodeId::Section(_) => Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!(" {:>num_width$} ", idx.abs_diff(app.selected_index)),
+                Style::default().fg(Color::DarkGray),
+            )
+        };
+        gutter_items.push(ListItem::new(Line::from(num_span)));
+
+        let indent = "  ".repeat(row.depth);
+        let missing_date = row_is_missing_date(app, row);
+        let (icon, base_icon_style) = row_icon_and_style(row);
+        let selected_text_style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        let icon_style = if is_selected {
+            selected_text_style
+        } else if missing_date {
+            Style::default().fg(MISSING_DATE_COLOR)
+        } else {
+            base_icon_style
+        };
+        let name_style = if is_selected {
+            if row.done {
+                selected_text_style.add_modifier(Modifier::CROSSED_OUT)
+            } else {
+                selected_text_style
+            }
+        } else {
+            match &row.id {
+                TreeNodeId::Section(SectionKind::Overdue) if row.has_children => {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                }
+                TreeNodeId::Section(_) => selected_text_style,
                 _ if row.done => Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::CROSSED_OUT),
+                _ if missing_date => Style::default().fg(MISSING_DATE_COLOR),
                 _ => Style::default().fg(Color::Gray),
-            };
-            let mut spans = vec![
-                Span::raw(indent),
-                Span::styled(format!("{icon} "), icon_style),
-                Span::styled(row.name.as_str(), name_style),
-            ];
-            let summary = match &row.id {
-                TreeNodeId::Section(SectionKind::Overdue) => overdue_summary.as_deref(),
-                TreeNodeId::Section(SectionKind::Todays) => today_summary.as_deref(),
-                _ => None,
-            };
-            if let Some(summary) = summary {
-                spans.push(Span::styled(summary, Style::default().fg(Color::DarkGray)));
             }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
+        };
+        let mut spans = vec![
+            Span::raw(indent),
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(row.name.as_str(), name_style),
+        ];
+        let summary = match &row.id {
+            TreeNodeId::Section(SectionKind::Overdue) => {
+                overdue_summary.as_deref().map(|s| (s, Color::DarkGray))
+            }
+            TreeNodeId::Section(SectionKind::Todays) => {
+                today_summary.as_deref().map(|s| (s, Color::DarkGray))
+            }
+            TreeNodeId::Section(SectionKind::Events) => events_missing_summary
+                .as_deref()
+                .map(|s| (s, MISSING_DATE_COLOR)),
+            TreeNodeId::Section(SectionKind::Projects) => projects_missing_summary
+                .as_deref()
+                .map(|s| (s, MISSING_DATE_COLOR)),
+            _ => None,
+        };
+        if let Some((summary, color)) = summary {
+            let style = if is_selected {
+                selected_text_style
+            } else {
+                Style::default().fg(color)
+            };
+            spans.push(Span::styled(summary, style));
+        } else if missing_date {
+            let style = if is_selected {
+                selected_text_style
+            } else {
+                Style::default().fg(MISSING_DATE_COLOR)
+            };
+            spans.push(Span::styled(format!(" {ICON_MISSING_DATE_ITEM}"), style));
+        }
+        tree_items.push(ListItem::new(Line::from(spans)));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let gutter_width = (num_width + 2).min(inner.width as usize) as u16;
+    let [gutter_area, tree_area] = Layout::horizontal([
+        Constraint::Length(gutter_width),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
 
     let mut list_state = ListState::default();
     if !app.rows.is_empty() {
         list_state.select(Some(app.selected_index));
     }
 
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(title),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        );
+    let tree_list = List::new(tree_items).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(tree_list, tree_area, &mut list_state);
 
-    frame.render_stateful_widget(list, area, &mut list_state);
+    let mut gutter_state = list_state;
+    let gutter_list = List::new(gutter_items);
+    frame.render_stateful_widget(gutter_list, gutter_area, &mut gutter_state);
 }
 
 #[cfg(test)]
@@ -187,7 +319,7 @@ mod tests {
         assert_eq!(format_section_summary(0, 0), None);
         assert_eq!(
             format_section_summary(3, 0).as_deref(),
-            Some(" (\u{f063b}: 3)")
+            Some(" (\u{f063b} : 3)")
         );
         assert_eq!(
             format_section_summary(0, 2).as_deref(),
@@ -195,7 +327,12 @@ mod tests {
         );
         assert_eq!(
             format_section_summary(3, 2).as_deref(),
-            Some(" (\u{f063b}: 3, \u{ea86}: 2)")
+            Some(" (\u{f063b} : 3, \u{ea86}: 2)")
+        );
+        assert_eq!(format_missing_date_summary(0), None);
+        assert_eq!(
+            format_missing_date_summary(4).as_deref(),
+            Some(" (\u{f0692} : 4)")
         );
     }
 }

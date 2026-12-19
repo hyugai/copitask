@@ -7,14 +7,14 @@
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, or parent tags; the only counts shown are the `(\u{f063b}: <count>, \u{ea86}: <count>)` summary suffixes on `Overdue` and `Today`, omitting zero counts). Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{ea86}`, projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done). Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only.
+- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, or parent tags; the only counts shown are the `(\u{f063b} : <count>, \u{ea86}: <count>)` summary suffixes on `Overdue` and `Today`, and red `(\u{f0692} : <count>)` missing-date counts on `events` and `projects`, omitting zero counts). All sections start collapsed when opening `copitask`. Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{ea86}`, projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done), missing due/start date marker `\u{f128}` appended to root-level active undated items (rendered with red foreground matching `Overdue`). Active undated tasks/subtasks appear at root level (`depth: 1`) of their section (`events` or `projects`) as symlink rows sorted alphabetically (interleaved with active undated events in `events`), while canonical nested copies inside their parent event/project remain unflagged. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only and excluded from missing-date counts/markers.
 - **Date/Time-to-Today Sorting**:
-  - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items are ordered by date/time relative to `today`: today & upcoming (`>= today`) first chronologically ascending, then past/overdue (`< today`) most-recent first (descending), then undated items last, with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
+  - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items missing `start`/`due` sort first alphabetically, followed by today & upcoming (`>= today`) chronologically ascending, then past/overdue (`< today`) most-recent first (descending), with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
   - `Today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `Today`.
   - `Overdue` lists active (`done: false`) tasks and subtasks whose `due` date is strictly before `today` (excluding tasks under `done: true` parents), sorted most-recent first (descending by `due`, then case-insensitive `name`). Creating projects, events, or tasks is disabled while `Overdue` or any item inside `Overdue` is selected.
 - **Markdown Metadata (Right Pane, On-Demand via `/details` and `/edit`)**: All entity metadata (`name`, `start`–`end`, `due date`, `estimated remaining time`, `estimated time to complete`, `done`, `docs` / `related docs/notes`) lives in an editable Markdown file. The right-sided panel starts hidden (`Hierarchy` at 100% width) and opens in a 40%/60% split when `/details` or `/edit` is run.
 - **Vim-Style Modal Flow**:
-  - **Normal mode**: Browse the left hierarchy (`j`/`k` movement, `h`/`l` fold/unfold). Right panel starts hidden (`PanelMode::Hidden`, 100% width), or stays open in a 40%/60% split when `/details` is active so browsing live-updates the read-only preview.
+  - **Normal mode**: Browse the left hierarchy (`j`/`k` and `<number>j`/`<number>k` movement, `<number>G` jump to 1-based line, `gg`/`G`, `h`/`l` fold/unfold) with hybrid relative line numbers (current row's 1-based line number left-aligned and highlighted in yellow/bold; relative distance right-aligned in dark gray on other rows; row selection background starts after the line number gutter). Right panel starts hidden (`PanelMode::Hidden`, 100% width), or stays open in a 40%/60% split when `/details` is active so browsing live-updates the read-only preview.
   - **Details mode**: Triggered by `Tab` while `/details` is open—focuses the right-sided read-only panel for scrolling (`j`/`k`, `Ctrl+d`/`Ctrl+u`, `gg`/`G`) and yanking (`y`); `Tab`/`h`/`Left` returns focus to `Normal` (Hierarchy), and `Esc` or `q` closes the panel back to `Normal` (`PanelMode::Hidden`).
   - **Command mode**: Bottom input box triggered with `/` (from `Normal` or `Details`) to execute CRUD `/command`s.
   - **Edit mode (In-Pane Vim Editor)**: Triggered by `/edit` to open/focus the right-sided panel directly in Vim modal sub-modes (`VimNormal`, `VimInsert`, `VimCommand`). Exiting (`:q`, `:q!`, `:wq`) returns to `Normal` with `PanelMode::Details` open (Left Hierarchy focused).
@@ -42,9 +42,9 @@
 **Default (`Normal`, Right Panel Hidden — 100% Hierarchy):**
 ```text
 +--- Hierarchy (Normal) ---------------------------------------------------------------+
-| 󰥕 Overdue (󰘻: 1)                                                                     |
+| 󰥕 Overdue (󰘻 : 1)                                                                    |
 |   󰄰 Fix legacy auth bug                                                              |
-| 󰃶 Today (󰘻: 1, : 1)                                                                 |
+| 󰃶 Today (󰘻 : 1, : 1)                                                                |
 |    Standup                                                                          |
 |   󰄰 Design API Schema                                                                |
 |  events                                                                             |
@@ -65,9 +65,9 @@
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
 +--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
-| 󰥕 Overdue (󰘻: 1)                      | Design API Schema                            |
+| 󰥕 Overdue (󰘻 : 1)                     | Design API Schema                            |
 |   󰄰 Fix legacy auth bug               |                                              |
-| 󰃶 Today (󰘻: 1, : 1)                  | Due:         2026-12-17                    |
+| 󰃶 Today (󰘻 : 1, : 1)                 | Due:         2026-12-17                    |
 |    Standup                           | Remaining:   2h                              |
 |   󰄰 Design API Schema                 | Estimated:   4h                              |
 |  events                              |                                              |
@@ -113,26 +113,26 @@
 ### Entity Hierarchy
 - **`Overdue`**: Separate virtual section placed above `Today`, listing active (`done: false`) event/project tasks and subtasks whose `due` date is strictly before `today` (excluding tasks inside `done: true` parents), ordered most-recent first (descending by `due`, then case-insensitive `name`). No projects, events, or tasks can be created while `Overdue` (or any item inside it) is selected; `/details`, `/edit`, `/done`, and `/del` operate on the underlying task directly. On startup, the initial selection lands on `Today` so `/project`, `/event`, and `/task` work immediately.
 - **`Today`**: Virtual aggregated section listing active (`done: false`) events occurring today and active event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `Today` targets the underlying `Event` or `Task` directly. Items marked `done: true` (or inside a `done: true` event/project/parent task) are excluded from `Today`.
-- **`events`**: Top-level scheduled events (sorted by date/time relative to `today`), which can also contain recursive `tasks` and nested `subtasks` (sorted at each level by `due` date/time relative to `today`).
-- **`projects`**: Top-level projects (active first, then completed, sorted alphabetically by `name`) containing recursive `tasks` (which can nest arbitrarily to form subtasks, sorted at each level by completion and `due` date/time relative to `today`).
+- **`events`**: Top-level scheduled events (active undated events interleaved alphabetically with symlink rows for active undated event tasks/subtasks at `depth: 1`, then dated/completed events sorted by date/time relative to `today`). Events can also contain recursive `tasks` and nested `subtasks` (canonical nested copies keep normal styling; sorted at each level by `due` date/time relative to `today` with undated items first).
+- **`projects`**: Root-level symlink rows for active undated project tasks/subtasks (sorted alphabetically at `depth: 1`), followed by top-level projects (active first, then completed, sorted alphabetically by `name`) containing recursive `tasks` (canonical nested copies keep normal styling; sorted at each level by completion and `due` date/time relative to `today` with undated items first).
 
 ### Sorting Rules (Relative to `today`)
 - **Completion Grouping**: At every level (`events`, `projects`, `tasks`, `subtasks`), active items (`done: false` or omitted) are ordered before completed items (`done: true`).
 - **Date/Time Parsing**:
-  - **Events**: Parse `start` (falling back to `end` if `start` is empty or unparseable). Multi-day events spanning `today` (`start <= today <= end`) use `today` at `00:00` as their effective sort timestamp when `start < today`, or `start` when `start == today`.
+  - **Events**: Missing `start` (empty or unparseable) sorts in the undated bucket regardless of `end`. Otherwise, parse `start`; multi-day events spanning `today` (`start <= today <= end`) use `today` at `00:00` as their effective sort timestamp when `start < today`, or `start` when `start == today`.
   - **Tasks & Subtasks**: Parse `due`.
   - **Supported Formats**: `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`), and date-only `YYYY-MM-DD` (defaulting time to `00:00`).
 - **Ordering Buckets (within active and completed groups)**:
-  1. **Today & Upcoming (`date >= today`)**: Chronological ascending (closest to `today` first; earlier time first within the same day).
-  2. **Past / Overdue (`date < today`)**: Most-recent first (chronological descending, closest to `today` first).
-  3. **Undated / Unparseable**: Placed last.
+  1. **Undated / Unparseable**: Placed first (alphabetical tie-breaker).
+  2. **Today & Upcoming (`date >= today`)**: Chronological ascending (closest to `today` first; earlier time first within the same day).
+  3. **Past / Overdue (`date < today`)**: Most-recent first (chronological descending, closest to `today` first).
 - **Tie-breaker**: Case-insensitive alphabetical order by `name`.
 - **`Today` Interleaving**: Events and tasks/subtasks in `Today` are interleaved in a single list sorted by their parsed `today` timestamp (`00:00` for date-only or ongoing multi-day items) ascending, then case-insensitive `name`.
 - **`Overdue` Ordering**: Undone tasks/subtasks with `due < today` are sorted most-recent first (descending by parsed `due` timestamp), then case-insensitive `name`.
 
 ### Markdown File Templates
 
-Each entity's metadata is stored as a Markdown document with YAML frontmatter so structured fields can be parsed without losing freeform Markdown editing. Running `/done` sets or toggles `done: true` / `done: false` in frontmatter (omitted in initial templates and treated as `false` when absent).
+Each entity's metadata is stored as a Markdown document with YAML frontmatter so structured fields can be parsed without losing freeform Markdown editing. Running `/done` sets or toggles `done: true` / `done: false` in frontmatter (omitted in initial templates, treated as `false` when absent, and hidden from the read-only `/details` metadata list).
 
 #### Event `.md`
 ```markdown
@@ -234,7 +234,7 @@ pub enum AppMode {
 | **`Normal`** | Left Hierarchy `List` (100% when hidden; 40% when `/details` open) | `j` / `k`: move down/up (live-updates open `/details`)<br>`h` / `l` or `Enter`: collapse/expand node<br>`gg` / `G`: jump to top/bottom<br>`Ctrl+d` / `Ctrl+u`: scroll open `/details`<br>`Tab`: focus open right pane<br>`Esc`: close open `/details`<br>`q`: quit | `Tab` (when `/details` open) → `Details`<br>`/` (or `:`) → `Command` |
 | **`Details`** | Right Read-Only Panel (40%/60% split) | `j` / `k`: scroll down/up<br>`Ctrl+d` / `Ctrl+u`: page scroll<br>`gg` / `G`: top/bottom<br>`y`: yank document markdown<br>`Tab` / `h` / `Left`: focus left Hierarchy<br>`Esc` / `q`: close right panel | `Tab` / `h` / `Left` → `Normal` (panel stays open)<br>`Esc` / `q` → `Normal` (`PanelMode::Hidden`)<br>`/` (or `:`) → `Command` |
 | **`Command`** | Bottom input box | Type `/command [args]`<br>`Tab`: complete longest match + space<br>`Enter`: complete partial prefix to longest match + space (or run if complete)<br>`Esc`: cancel | `Esc` → previous focus (`Normal` or `Details`)<br>`/details` → `Normal` (`PanelMode::Details`)<br>`/edit` → `Edit { vim_mode: VimMode::Normal }`<br>`/done` → toggle `done` & reload (`Normal` or `Details`)<br>`/del` → `ConfirmDelete` |
-| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` / `X`, `s` / `S` (substitute char/line → Insert), `D` / `d$` / `d0` / `dw` / `db`, `dd` / `dj` / `dk` / `dG` / `dgg`, `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`yb`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O`/`s`/`S` → `VimInsert`<br>`v` / `V` → `VimVisual` / `VimVisualLine`<br>`:` → `VimCommand` |
+| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Edits: `x` / `X`, `s` / `<number>s` / `S` (substitute char(s)/line → Insert), `D` / `d$` / `d0` / `dw` / `db`, `dd` / `dj` / `dk` / `dG` / `dgg`, `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`yb`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O`/`s`/`S` → `VimInsert`<br>`v` / `V` → `VimVisual` / `VimVisualLine`<br>`:` → `VimCommand` |
 | **`Edit (VimVisual / VimVisualLine)`** | Right `MarkdownEditor` (block cursor + highlighted selection) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`, `o` (swap anchor)<br>Operators: `y`/`Y` (yank selection), `d`/`x`/`X` (delete selection), `c`/`s`/`S` (change selection → Insert)<br>`v`/`V`: switch or toggle off; `Ctrl+S`: quick save | `y`/`d`/`x`/`Esc` → `VimNormal`<br>`c`/`s`/`S` → `VimInsert` |
 | **`Edit (VimInsert)`** | Right `MarkdownEditor` (thin vertical bar cursor) | Type Markdown text, `Enter`, `Tab`, `Backspace`, `Delete`, arrow keys, `Home`/`End`<br>`Ctrl+S`: quick save | `Esc` → `VimNormal` |
 | **`Edit (VimCommand)`** | Right editor ex prompt | `:w` save file & refresh tree<br>`:q` exit if clean (warns if dirty)<br>`:q!` discard edits & exit<br>`:wq` save & exit<br>`:[%]s/old/new/[g]` substitute text | `Esc` → `VimNormal`<br>`:q` / `:q!` / `:wq` → `Normal` (`PanelMode::Details` open, Left Hierarchy focused) |

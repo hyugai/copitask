@@ -582,9 +582,9 @@ pub fn effective_event_datetime(event: &EventItem, today: NaiveDate) -> Option<N
 }
 
 /// Compares two optional timestamps and names relative to `today`:
-/// 1. `>= today` ascending (closest upcoming/today first)
-/// 2. `< today` descending (most recent past first)
-/// 3. `None` (undated) last
+/// 1. `None` (undated) first
+/// 2. `>= today` ascending (closest upcoming/today first)
+/// 3. `< today` descending (most recent past first)
 ///
 /// Ties break case-insensitively by `name`.
 pub fn cmp_by_date_to_today(
@@ -596,17 +596,17 @@ pub fn cmp_by_date_to_today(
 ) -> Ordering {
     let rank = |dt: Option<NaiveDateTime>| -> u8 {
         match dt {
-            Some(d) if d.date() >= today => 0,
-            Some(_) => 1,
-            None => 2,
+            None => 0,
+            Some(d) if d.date() >= today => 1,
+            Some(_) => 2,
         }
     };
 
     let ra = rank(a_dt);
     let rb = rank(b_dt);
     let primary = ra.cmp(&rb).then_with(|| match ra {
-        0 => a_dt.cmp(&b_dt),
-        1 => b_dt.cmp(&a_dt),
+        1 => a_dt.cmp(&b_dt),
+        2 => b_dt.cmp(&a_dt),
         _ => Ordering::Equal,
     });
 
@@ -615,23 +615,32 @@ pub fn cmp_by_date_to_today(
 
 /// Sorts events, projects, and nested tasks/subtasks relative to `today`,
 /// placing completed (`done: true`) items after active items within each level.
+/// Active events/tasks missing `start`/`due` sort first alphabetically; projects
+/// sort alphabetically by `name` within active/completed groups.
 pub fn sort_store_data(data: &mut StoreData, today: NaiveDate) {
     data.events.sort_by(|a, b| {
-        a.done.cmp(&b.done).then_with(|| {
-            cmp_by_date_to_today(
-                effective_event_datetime(a, today),
-                &a.name,
-                effective_event_datetime(b, today),
-                &b.name,
-                today,
-            )
-        })
+        let a_dt = if parse_date_prefix(&a.start).is_none() {
+            None
+        } else {
+            effective_event_datetime(a, today)
+        };
+        let b_dt = if parse_date_prefix(&b.start).is_none() {
+            None
+        } else {
+            effective_event_datetime(b, today)
+        };
+        a.done
+            .cmp(&b.done)
+            .then_with(|| cmp_by_date_to_today(a_dt, &a.name, b_dt, &b.name, today))
     });
     for event in &mut data.events {
         sort_tasks_recursive(&mut event.tasks, today);
     }
-    data.projects
-        .sort_by(|a, b| a.done.cmp(&b.done).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    data.projects.sort_by(|a, b| {
+        a.done
+            .cmp(&b.done)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     for project in &mut data.projects {
         sort_tasks_recursive(&mut project.tasks, today);
     }
@@ -662,6 +671,16 @@ pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
 /// Returns true when an undone Task's `due` date is strictly before `today`.
 pub fn task_is_overdue(task: &TaskItem, today: NaiveDate) -> bool {
     !task.done && parse_date_prefix(&task.due).is_some_and(|d| d < today)
+}
+
+/// Returns true when an undone Task has a missing or unparseable `due` date.
+pub fn task_missing_due(task: &TaskItem) -> bool {
+    !task.done && parse_date_prefix(&task.due).is_none()
+}
+
+/// Returns true when an undone Event has a missing or unparseable `start` date.
+pub fn event_missing_start(event: &EventItem) -> bool {
+    !event.done && parse_date_prefix(&event.start).is_none()
 }
 
 /// Returns true when an Event occurs on or spans `today`.
@@ -861,6 +880,7 @@ mod tests {
         storage.ensure_dirs().unwrap();
         write_event("e_undated_b", "Zeta Undated", "", "");
         write_event("e_undated_a", "Alpha Undated", "", "");
+        write_event("e_end_only", "End Only No Start", "", "2026-12-20 12:00");
         write_event("e_old", "Old Retro", "2026-12-10 10:00", "2026-12-10 11:00");
         write_event("e_yesterday_am", "Yesterday AM", "2026-12-16 09:00", "2026-12-16 10:00");
         write_event("e_yesterday_pm", "Yesterday PM", "2026-12-16 16:00", "2026-12-16 17:00");
@@ -913,6 +933,9 @@ mod tests {
         assert_eq!(
             event_names,
             vec![
+                "Alpha Undated",
+                "End Only No Start",
+                "Zeta Undated",
                 "Summit",
                 "Standup",
                 "Design Sync",
@@ -920,8 +943,6 @@ mod tests {
                 "Yesterday PM",
                 "Yesterday AM",
                 "Old Retro",
-                "Alpha Undated",
-                "Zeta Undated",
             ]
         );
 
@@ -933,12 +954,12 @@ mod tests {
         assert_eq!(
             task_names,
             vec![
+                "Undated Task",
                 "Today Midnight",
                 "Today Parent",
                 "Future Task",
                 "Past Recent",
                 "Past Older",
-                "Undated Task",
             ]
         );
 
@@ -950,7 +971,73 @@ mod tests {
         let sub_names: Vec<&str> = parent_task.subtasks.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             sub_names,
-            vec!["Sub Today", "Sub Future", "Sub Past", "Sub Undated"]
+            vec!["Sub Undated", "Sub Today", "Sub Future", "Sub Past"]
+        );
+    }
+
+    #[test]
+    fn sorts_projects_alphabetically_ignoring_undated_tasks() {
+        let tmp = TempDir::new("alpha_projects");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let make_proj = |name: &str| {
+            let EntityRef::Project { slug } = storage.create_project(name).unwrap() else {
+                panic!("expected project");
+            };
+            slug
+        };
+
+        let zeta_u = make_proj("Zeta Undated");
+        let alpha_dated = make_proj("Alpha Dated");
+        let beta_u = make_proj("Beta Undated");
+        let archived = make_proj("Archived Undated");
+
+        storage
+            .create_task(&TaskOwner::Project(zeta_u), &[], "No Due")
+            .unwrap();
+        storage
+            .create_task(&TaskOwner::Project(beta_u), &[], "Also No Due")
+            .unwrap();
+        let alpha_owner = TaskOwner::Project(alpha_dated.clone());
+        let EntityRef::Task { path: a_t, .. } =
+            storage.create_task(&alpha_owner, &[], "Dated Only").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .save_markdown(
+                &tmp.path
+                    .join("projects")
+                    .join(&alpha_dated)
+                    .join("tasks")
+                    .join(format!("{}.md", a_t[0])),
+                "---\nname: Dated Only\ndue: 2026-12-18\n---\n",
+            )
+            .unwrap();
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join(&archived)
+                    .join("_project.md"),
+                true,
+            )
+            .unwrap();
+        storage
+            .create_task(&TaskOwner::Project(archived), &[], "Old No Due")
+            .unwrap();
+
+        let data = storage.load_all_with_date(today).unwrap();
+        let project_names: Vec<&str> = data.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            project_names,
+            vec![
+                "Alpha Dated",
+                "Beta Undated",
+                "Zeta Undated",
+                "Archived Undated",
+            ]
         );
     }
 

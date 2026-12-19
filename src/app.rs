@@ -14,8 +14,8 @@ use crate::model::{
     TreeRow,
 };
 use crate::storage::{
-    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today,
-    parse_datetime_prefix, task_is_due_today, task_is_overdue,
+    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_today, event_missing_start,
+    parse_datetime_prefix, task_is_due_today, task_is_overdue, task_missing_due,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
@@ -96,6 +96,7 @@ pub struct MarkdownEditor {
     pub entity: Option<EntityRef>,
     pub file_path: Option<PathBuf>,
     pub pending_op: Option<PendingOp>,
+    pub pending_count: Option<usize>,
     pub visual_anchor: Option<(usize, usize)>,
     pub ex_input: String,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
@@ -116,6 +117,7 @@ impl MarkdownEditor {
         self.entity = Some(entity);
         self.file_path = Some(file_path);
         self.pending_op = None;
+        self.pending_count = None;
         self.visual_anchor = None;
         self.ex_input.clear();
         self.undo_stack.clear();
@@ -239,18 +241,20 @@ impl MarkdownEditor {
         }
     }
 
-    pub fn substitute_char(&mut self) -> Option<YankRegister> {
+    pub fn substitute_chars(&mut self, count: usize) -> Option<YankRegister> {
         self.push_undo();
         let len = self.current_line_chars();
         if self.cursor_col >= len {
             return None;
         }
+        let end_col = self.cursor_col.saturating_add(count.max(1)).min(len);
         let line = self.lines.get_mut(self.cursor_row)?;
-        let remove_at = Self::byte_index(line, self.cursor_col);
-        let ch = line.remove(remove_at);
+        let start_byte = Self::byte_index(line, self.cursor_col);
+        let end_byte = Self::byte_index(line, end_col);
+        let removed: String = line.drain(start_byte..end_byte).collect();
         self.dirty = true;
         Some(YankRegister {
-            text: ch.to_string(),
+            text: removed,
             linewise: false,
         })
     }
@@ -885,6 +889,7 @@ pub struct AppState {
     pub command_cursor: usize,
     pub status_message: Option<(String, bool)>,
     pub pending_g: bool,
+    pub pending_count: Option<usize>,
     pub editor: MarkdownEditor,
     pub yank_register: YankRegister,
     pub sync_status: SyncStatus,
@@ -904,11 +909,7 @@ impl AppState {
 
     pub fn load_with_date(storage: Storage, today: NaiveDate) -> Result<Self> {
         let data = storage.load_all_with_date(today)?;
-        let mut expanded = HashSet::new();
-        expanded.insert(TreeNodeId::Section(SectionKind::Todays));
-        expanded.insert(TreeNodeId::Section(SectionKind::Overdue));
-        expanded.insert(TreeNodeId::Section(SectionKind::Events));
-        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+        let expanded = HashSet::new();
 
         let mut app = Self {
             storage,
@@ -925,6 +926,7 @@ impl AppState {
             command_cursor: 0,
             status_message: None,
             pending_g: false,
+            pending_count: None,
             editor: MarkdownEditor::default(),
             yank_register: YankRegister::default(),
             sync_status: SyncStatus::LocalOnly,
@@ -1087,33 +1089,72 @@ impl AppState {
         // 3. events section
         let events_id = TreeNodeId::Section(SectionKind::Events);
         let events_expanded = self.expanded.contains(&events_id);
+        let mut missing_event_tasks: Vec<(EntityRef, String)> = Vec::new();
+        for event in &self.data.events {
+            if event.done {
+                continue;
+            }
+            let owner = TaskOwner::Event(event.slug.clone());
+            collect_missing_date_tasks_in(&owner, &[], &event.tasks, &mut missing_event_tasks);
+        }
         rows.push(TreeRow {
             id: events_id,
             name: SectionKind::Events.label().to_string(),
             depth: 0,
-            has_children: !self.data.events.is_empty(),
+            has_children: !self.data.events.is_empty() || !missing_event_tasks.is_empty(),
             expanded: events_expanded,
             done: false,
         });
         if events_expanded {
-            for event in &self.data.events {
-                let event_id = TreeNodeId::Entity(EntityRef::Event {
-                    slug: event.slug.clone(),
-                });
-                let event_expanded = self.expanded.contains(&event_id);
-                rows.push(TreeRow {
-                    id: event_id,
-                    name: event.name.clone(),
-                    depth: 1,
-                    has_children: !event.tasks.is_empty(),
-                    expanded: event_expanded,
-                    done: event.done,
-                });
-                if event_expanded {
-                    let owner = TaskOwner::Event(event.slug.clone());
-                    for task in &event.tasks {
-                        self.push_task_rows(&owner, Vec::new(), task, 2, &mut rows);
+            enum EventTopItem<'a> {
+                UndatedEvent(&'a EventItem),
+                UndatedTask(EntityRef, String),
+            }
+            let mut top_undated: Vec<EventTopItem<'_>> = self
+                .data
+                .events
+                .iter()
+                .filter(|e| event_missing_start(e))
+                .map(EventTopItem::UndatedEvent)
+                .chain(
+                    missing_event_tasks
+                        .into_iter()
+                        .map(|(entity, name)| EventTopItem::UndatedTask(entity, name)),
+                )
+                .collect();
+            top_undated.sort_by(|a, b| {
+                let name_a = match a {
+                    EventTopItem::UndatedEvent(e) => e.name.as_str(),
+                    EventTopItem::UndatedTask(_, n) => n.as_str(),
+                };
+                let name_b = match b {
+                    EventTopItem::UndatedEvent(e) => e.name.as_str(),
+                    EventTopItem::UndatedTask(_, n) => n.as_str(),
+                };
+                name_a.to_lowercase().cmp(&name_b.to_lowercase())
+            });
+
+            for item in top_undated {
+                match item {
+                    EventTopItem::UndatedEvent(event) => {
+                        self.push_event_rows(event, &mut rows);
                     }
+                    EventTopItem::UndatedTask(entity_ref, name) => {
+                        rows.push(TreeRow {
+                            id: TreeNodeId::InMissingDate(entity_ref),
+                            name,
+                            depth: 1,
+                            has_children: false,
+                            expanded: false,
+                            done: false,
+                        });
+                    }
+                }
+            }
+
+            for event in &self.data.events {
+                if !event_missing_start(event) {
+                    self.push_event_rows(event, &mut rows);
                 }
             }
         }
@@ -1121,15 +1162,34 @@ impl AppState {
         // 4. projects section
         let projects_id = TreeNodeId::Section(SectionKind::Projects);
         let projects_expanded = self.expanded.contains(&projects_id);
+        let mut missing_project_tasks: Vec<(EntityRef, String)> = Vec::new();
+        for project in &self.data.projects {
+            if project.done {
+                continue;
+            }
+            let owner = TaskOwner::Project(project.slug.clone());
+            collect_missing_date_tasks_in(&owner, &[], &project.tasks, &mut missing_project_tasks);
+        }
+        missing_project_tasks.sort_by_key(|a| a.1.to_lowercase());
         rows.push(TreeRow {
             id: projects_id,
             name: SectionKind::Projects.label().to_string(),
             depth: 0,
-            has_children: !self.data.projects.is_empty(),
+            has_children: !self.data.projects.is_empty() || !missing_project_tasks.is_empty(),
             expanded: projects_expanded,
             done: false,
         });
         if projects_expanded {
+            for (entity_ref, name) in missing_project_tasks {
+                rows.push(TreeRow {
+                    id: TreeNodeId::InMissingDate(entity_ref),
+                    name,
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                    done: false,
+                });
+            }
             for project in &self.data.projects {
                 let project_id = TreeNodeId::Entity(EntityRef::Project {
                     slug: project.slug.clone(),
@@ -1175,6 +1235,27 @@ impl AppState {
         }
 
         self.selected_index = self.selected_index.min(self.rows.len() - 1);
+    }
+
+    fn push_event_rows(&self, event: &EventItem, out: &mut Vec<TreeRow>) {
+        let event_id = TreeNodeId::Entity(EntityRef::Event {
+            slug: event.slug.clone(),
+        });
+        let event_expanded = self.expanded.contains(&event_id);
+        out.push(TreeRow {
+            id: event_id,
+            name: event.name.clone(),
+            depth: 1,
+            has_children: !event.tasks.is_empty(),
+            expanded: event_expanded,
+            done: event.done,
+        });
+        if event_expanded {
+            let owner = TaskOwner::Event(event.slug.clone());
+            for task in &event.tasks {
+                self.push_task_rows(&owner, Vec::new(), task, 2, out);
+            }
+        }
     }
 
     fn push_task_rows(
@@ -1369,7 +1450,9 @@ impl AppState {
                     self.entity_breadcrumb(entity)
                 )
             }
-            TreeNodeId::Entity(entity) => self.entity_breadcrumb(entity),
+            TreeNodeId::InMissingDate(entity) | TreeNodeId::Entity(entity) => {
+                self.entity_breadcrumb(entity)
+            }
         }
     }
 
@@ -1471,16 +1554,34 @@ impl AppState {
         let code = key.code;
         let mods = key.modifiers;
 
+        if let (KeyCode::Char(ch @ '0'..='9'), KeyModifiers::NONE) = (code, mods) {
+            if ch != '0' || self.pending_count.is_some() {
+                let digit = (ch as u8 - b'0') as usize;
+                let next = self
+                    .pending_count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(isize::MAX as usize);
+                self.pending_count = Some(next);
+                self.pending_g = false;
+            } else {
+                self.pending_g = false;
+            }
+            return;
+        }
+
+        let count = self.pending_count.take();
         if code != KeyCode::Char('g') {
             self.pending_g = false;
         }
 
         match (code, mods) {
             (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
-                self.move_selection(1);
+                self.move_selection(count.unwrap_or(1) as isize);
             }
             (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
-                self.move_selection(-1);
+                self.move_selection(-(count.unwrap_or(1) as isize));
             }
             (KeyCode::Char('l'), KeyModifiers::NONE)
             | (KeyCode::Right, _)
@@ -1501,7 +1602,10 @@ impl AppState {
             }
             (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::Char('G'), KeyModifiers::NONE) => {
                 if !self.rows.is_empty() {
-                    self.selected_index = self.rows.len() - 1;
+                    self.selected_index = match count {
+                        Some(line) => line.saturating_sub(1).min(self.rows.len() - 1),
+                        None => self.rows.len() - 1,
+                    };
                     self.details_scroll = 0;
                 }
             }
@@ -1598,7 +1702,9 @@ impl AppState {
         let next = if delta < 0 {
             self.selected_index.saturating_sub(delta.unsigned_abs())
         } else {
-            (self.selected_index + delta as usize).min(max_idx)
+            self.selected_index
+                .saturating_add(delta as usize)
+                .min(max_idx)
         };
         if next != self.selected_index {
             self.selected_index = next;
@@ -1683,6 +1789,7 @@ impl AppState {
             }
             TreeNodeId::InTodays(entity)
             | TreeNodeId::InOverdue(entity)
+            | TreeNodeId::InMissingDate(entity)
             | TreeNodeId::Entity(entity) => {
                 if let Some((name, _, raw)) = self.entity_details(entity) {
                     let name = name.to_string();
@@ -1843,6 +1950,7 @@ impl AppState {
                 self.mode = AppMode::Normal;
                 self.details_scroll = 0;
                 self.pending_g = false;
+                self.pending_count = None;
                 self.set_status("Read-only details (Tab: right pane, Esc: close)", false);
             }
             ParsedCommand::Edit => {
@@ -2102,6 +2210,24 @@ impl AppState {
         let code = key.code;
         let mods = key.modifiers;
 
+        if self.editor.pending_op.is_none()
+            && let (KeyCode::Char(ch @ '0'..='9'), KeyModifiers::NONE) = (code, mods)
+            && (ch != '0' || self.editor.pending_count.is_some())
+        {
+            let digit = (ch as u8 - b'0') as usize;
+            let next = self
+                .editor
+                .pending_count
+                .unwrap_or(0)
+                .saturating_mul(10)
+                .saturating_add(digit)
+                .min(isize::MAX as usize);
+            self.editor.pending_count = Some(next);
+            return;
+        }
+
+        let count = self.editor.pending_count.take();
+
         if let Some(pending) = self.editor.pending_op.take() {
             match (pending, code) {
                 (PendingOp::Goto, KeyCode::Char('g')) => {
@@ -2322,7 +2448,7 @@ impl AppState {
                 self.clear_status();
             }
             (KeyCode::Char('s'), KeyModifiers::NONE) => {
-                if let Some(reg) = self.editor.substitute_char() {
+                if let Some(reg) = self.editor.substitute_chars(count.unwrap_or(1)) {
                     self.yank_register = reg;
                 }
                 self.mode = AppMode::Edit {
@@ -2581,6 +2707,7 @@ impl AppState {
         self.details_scroll = 0;
         self.pending_g = false;
         self.editor.pending_op = None;
+        self.editor.pending_count = None;
         self.editor.ex_input.clear();
         self.set_status(status, false);
         if self.available_update.is_some() && !self.update_dismissed {
@@ -2707,6 +2834,31 @@ fn parse_ex_substitute(cmd: &str) -> Option<Result<ExSubstitute, String>> {
         replacement,
         global,
     }))
+}
+
+fn collect_missing_date_tasks_in(
+    owner: &TaskOwner,
+    parent_path: &[String],
+    tasks: &[TaskItem],
+    out: &mut Vec<(EntityRef, String)>,
+) {
+    for task in tasks {
+        if task.done {
+            continue;
+        }
+        let mut path = parent_path.to_vec();
+        path.push(task.slug.clone());
+        if task_missing_due(task) {
+            out.push((
+                EntityRef::Task {
+                    owner: owner.clone(),
+                    path: path.clone(),
+                },
+                task.name.clone(),
+            ));
+        }
+        collect_missing_date_tasks_in(owner, &path, &task.subtasks, out);
+    }
 }
 
 fn collect_matching_tasks(
@@ -2872,6 +3024,7 @@ mod tests {
         assert_eq!(app.selected_row().unwrap().name, "Overdue");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Today");
+        app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "OAuth Tokens");
 
@@ -3151,7 +3304,10 @@ mod tests {
         )
         .unwrap();
 
-        let app = AppState::load_with_date(storage, today).unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        assert!(app.expanded.is_empty());
+        app.expanded.insert(TreeNodeId::Section(SectionKind::Todays));
+        app.rebuild_rows(None);
         let todays_rows: Vec<&str> = app
             .rows
             .iter()
@@ -3336,6 +3492,7 @@ mod tests {
         assert_eq!(app.selected_row().unwrap().name, "Overdue");
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Today");
+        app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_row().unwrap().name, "Prepare Slides");
         assert_eq!(
@@ -3476,7 +3633,10 @@ mod tests {
         app.execute_command_line("/done");
         assert!(app.status_message.as_ref().is_some_and(|(_, err)| *err));
 
-        // Expand Work under projects so fallback selection lands on canonical Alpha
+        // Expand Today, projects, and Work so fallback selection lands on canonical Alpha
+        app.expanded.insert(TreeNodeId::Section(SectionKind::Todays));
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Projects));
         let work_id = TreeNodeId::Entity(EntityRef::Project {
             slug: "work".to_string(),
         });
@@ -3614,6 +3774,59 @@ mod tests {
         // Missing pattern sets error status without marking dirty/crashing
         app.execute_vim_ex_command("s/nope/yes");
         assert!(app.status_message.as_ref().is_some_and(|(_, err)| *err));
+
+        // `<number>s`: `3s` deletes 3 chars inline, yanks them, enters VimInsert, and `u` restores all
+        app.editor.lines = vec!["abcdefghijkl".to_string(), "äöüxyz".to_string()];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 2;
+        type_str(&mut app, "3s");
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        assert_eq!(app.editor.lines[0], "abfghijkl");
+        assert_eq!(app.yank_register.text, "cde");
+        assert!(!app.yank_register.linewise);
+        type_str(&mut app, "XY");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "abXYfghijkl");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines[0], "abcdefghijkl");
+
+        // Multi-digit `10s` and clamping past end of line
+        app.editor.cursor_col = 1;
+        type_str(&mut app, "10s");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "al");
+        assert_eq!(app.yank_register.text, "bcdefghijk");
+
+        // `99s` clamps safely to EOL
+        app.editor.cursor_col = 0;
+        type_str(&mut app, "99s");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[0], "");
+
+        // Standalone `0` still jumps to start of line
+        app.editor.cursor_row = 1;
+        app.editor.cursor_col = 4;
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.editor.cursor_col, 0);
+
+        // UTF-8 multibyte `2s`
+        type_str(&mut app, "2s");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.lines[1], "üxyz");
+        assert_eq!(app.yank_register.text, "äö");
+
+        // Stray count cleared by non-digit motion so following `s` substitutes only 1 char
+        app.editor.cursor_col = 0;
+        type_str(&mut app, "3l");
+        assert_eq!(app.editor.pending_count, None);
+        app.handle_key(key(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.yank_register.text.chars().count(), 1);
     }
 
     #[test]
@@ -3876,6 +4089,10 @@ mod tests {
             .unwrap();
 
         let mut app = AppState::load_with_date(storage, today).unwrap();
+        assert!(app.expanded.is_empty());
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Overdue));
+        app.rebuild_rows(None);
         let overdue_names: Vec<&str> = app
             .rows
             .iter()
@@ -3951,5 +4168,206 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(remaining_overdue, vec!["Older Overdue"]);
+    }
+
+    #[test]
+    fn missing_date_symlinks_render_at_section_root_and_support_crud() {
+        let tmp = TempDir::new("missing_date_symlinks");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_event("Zeta Event").unwrap(); // undated
+        storage.create_event("Standup").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("standup.md"),
+                "---\nname: Standup\nstart: 2026-12-17 09:00\n---\n",
+            )
+            .unwrap();
+        let ev_owner = TaskOwner::Event("standup".to_string());
+        storage
+            .create_task(&ev_owner, &[], "Alpha Event Task")
+            .unwrap();
+
+        storage.create_project("Work").unwrap();
+        let work_owner = TaskOwner::Project("work".to_string());
+        let EntityRef::Task { path: p_task, .. } =
+            storage.create_task(&work_owner, &[], "Middle Task").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .create_task(&work_owner, &p_task, "Beta Subtask")
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        for node in [
+            TreeNodeId::Section(SectionKind::Events),
+            TreeNodeId::Section(SectionKind::Projects),
+            TreeNodeId::Entity(EntityRef::Event {
+                slug: "standup".to_string(),
+            }),
+            TreeNodeId::Entity(EntityRef::Project {
+                slug: "work".to_string(),
+            }),
+            TreeNodeId::Entity(EntityRef::Task {
+                owner: work_owner,
+                path: p_task,
+            }),
+        ] {
+            app.expanded.insert(node);
+        }
+        app.rebuild_rows(None);
+
+        // Under `events`: undated event tasks and undated events are interleaved A-Z at depth 1
+        let events_idx = app
+            .rows
+            .iter()
+            .position(|r| r.id == TreeNodeId::Section(SectionKind::Events))
+            .unwrap();
+        let projects_idx = app
+            .rows
+            .iter()
+            .position(|r| r.id == TreeNodeId::Section(SectionKind::Projects))
+            .unwrap();
+        let event_root_names: Vec<(&str, usize, bool)> = app.rows[events_idx + 1..projects_idx]
+            .iter()
+            .filter(|r| r.depth == 1)
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.depth,
+                    matches!(r.id, TreeNodeId::InMissingDate(_)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            event_root_names,
+            vec![
+                ("Alpha Event Task", 1, true),
+                ("Zeta Event", 1, false),
+                ("Standup", 1, false),
+            ]
+        );
+
+        // Under `projects`: undated project tasks/subtasks appear at depth 1 above project folders A-Z
+        let project_root_names: Vec<(&str, usize, bool)> = app.rows[projects_idx + 1..]
+            .iter()
+            .filter(|r| r.depth == 1)
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.depth,
+                    matches!(r.id, TreeNodeId::InMissingDate(_)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            project_root_names,
+            vec![
+                ("Beta Subtask", 1, true),
+                ("Middle Task", 1, true),
+                ("Work", 1, false),
+            ]
+        );
+
+        // Selecting symlink shows canonical breadcrumb and /done removes symlink immediately
+        let beta_link_idx = app
+            .rows
+            .iter()
+            .position(|r| matches!(r.id, TreeNodeId::InMissingDate(_)) && r.name == "Beta Subtask")
+            .unwrap();
+        app.selected_index = beta_link_idx;
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Work > Middle Task > Beta Subtask"
+        );
+        app.execute_command_line("/done");
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InMissingDate(_)) && r.name == "Beta Subtask")
+        );
+        assert!(app.rows.iter().any(|r| {
+            matches!(r.id, TreeNodeId::Entity(EntityRef::Task { .. }))
+                && r.name == "Beta Subtask"
+                && r.done
+        }));
+
+        // Deleting symlink removes both symlink and canonical task
+        let alpha_link_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(r.id, TreeNodeId::InMissingDate(_)) && r.name == "Alpha Event Task"
+            })
+            .unwrap();
+        app.selected_index = alpha_link_idx;
+        app.execute_command_line("/del");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!app.rows.iter().any(|r| r.name == "Alpha Event Task"));
+    }
+
+    #[test]
+    fn normal_mode_count_prefix_moves_with_j_k_and_g() {
+        let tmp = TempDir::new("count_prefix");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_project("Work").unwrap();
+        let owner = TaskOwner::Project("work".to_string());
+        for i in 1..=12 {
+            storage
+                .create_task(&owner, &[], &format!("Task {i:02}"))
+                .unwrap();
+        }
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded.insert(TreeNodeId::Section(SectionKind::Projects));
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Overdue)));
+        assert_eq!(app.selected_index, 0);
+
+        // Leading 0 is ignored
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.pending_count, None);
+
+        // Multi-digit 12j moves 12 rows down
+        type_str(&mut app, "12j");
+        assert_eq!(app.selected_index, 12);
+        assert_eq!(app.pending_count, None);
+
+        // 5k moves 5 rows up
+        type_str(&mut app, "5k");
+        assert_eq!(app.selected_index, 7);
+
+        // 99j clamps at last row
+        type_str(&mut app, "99j");
+        assert_eq!(app.selected_index, app.rows.len() - 1);
+
+        // 99k clamps at first row
+        type_str(&mut app, "99k");
+        assert_eq!(app.selected_index, 0);
+
+        // 2G jumps to 1-based line 2 (index 1, Today)
+        type_str(&mut app, "2G");
+        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.selected_row().unwrap().name, "Today");
+
+        // 999G clamps to last row
+        type_str(&mut app, "999G");
+        assert_eq!(app.selected_index, app.rows.len() - 1);
+
+        // 0G is treated as plain G (last row) since leading 0 is ignored
+        app.selected_index = 0;
+        type_str(&mut app, "0G");
+        assert_eq!(app.selected_index, app.rows.len() - 1);
+
+        // Non-motion key clears pending_count without moving
+        app.selected_index = 2;
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.pending_count, Some(4));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.pending_count, None);
+        assert_eq!(app.selected_index, 2);
     }
 }

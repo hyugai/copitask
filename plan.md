@@ -58,6 +58,8 @@
 - Vim style
     - Normal mode
         - browsing with j/k movement
+        - relative line number with <number>j/k movement
+            - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
     - Command mode
         - bottom input box
 
@@ -80,8 +82,15 @@
     - `projects` and `events` section: /
 
 - summarization
-    - `Overdue` and `Today`:  (󰘻: <count>, : <count>)
+    - `Overdue` and `Today`:  (󰘻 : <count>, : <count>)
         - if count is 0, do not show
+
+    - `projects` and `events`: (󰚒 : <count>)
+        - if count is 0, do not show
+        - append  to tasks/events with missing due/start date
+        - place alphabetically sorted tasks/events with missing due/start date at top of `projects` and `events` sections
+            - foreground color matches with one used for `Overdue`
+            - put them at root level of `projects` section, outside their parent project/event (like a symlink)
 
 - when opening copitask, do NOT drop down any sections
 

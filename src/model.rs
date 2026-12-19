@@ -37,14 +37,16 @@ pub enum EntityRef {
 
 /// Unique identifier for a row in the flattened hierarchy tree.
 ///
-/// Items under `Today` or `Overdue` mirror an underlying `Event` or `Task`, so
-/// `InTodays` / `InOverdue` keep their tree cursor state distinct from the canonical
-/// section while still resolving to the same underlying `EntityRef`.
+/// Items under `Today`, `Overdue`, or root-level missing-date symlink rows mirror
+/// an underlying `Event` or `Task`, so `InTodays` / `InOverdue` / `InMissingDate`
+/// keep their tree cursor state distinct from the canonical row while still
+/// resolving to the same underlying `EntityRef`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TreeNodeId {
     Section(SectionKind),
     InTodays(EntityRef),
     InOverdue(EntityRef),
+    InMissingDate(EntityRef),
     Entity(EntityRef),
 }
 
@@ -55,6 +57,7 @@ impl TreeNodeId {
             TreeNodeId::Section(_) => None,
             TreeNodeId::InTodays(entity)
             | TreeNodeId::InOverdue(entity)
+            | TreeNodeId::InMissingDate(entity)
             | TreeNodeId::Entity(entity) => Some(entity),
         }
     }

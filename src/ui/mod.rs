@@ -273,7 +273,9 @@ mod tests {
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(storage, today).unwrap();
-        // Move from `Today` (initial selection, below `Overdue`) to `Design Sync`
+        assert!(app.expanded.is_empty());
+        // Expand Today and move from `Today` (initial selection, below `Overdue`) to `Design Sync`
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -355,15 +357,18 @@ mod tests {
         assert!(suggest_screen.contains("> /details"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        // Marking Design Sync done via /done styles it CROSSED_OUT in Hierarchy and shows Done: true in /details
+        // Expand events so fallback selection after /done lands on canonical Design Sync
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        app.rebuild_rows(None);
+        // Marking Design Sync done via /done styles it CROSSED_OUT in Hierarchy and hides Done: in /details
         app.selected_index = 2; // Design Sync under Today (row 0: Overdue, row 1: Today)
         app.execute_command_line("/details");
         app.execute_command_line("/done");
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let done_screen = buffer_text(&terminal);
         assert!(done_screen.contains("Design Sync [READ-ONLY]"));
-        assert!(done_screen.contains("Done:"));
-        assert!(done_screen.contains("true"));
+        assert!(!done_screen.contains("Done:"));
         let buf = terminal.backend().buffer();
         let row_y = (0..buf.area.height)
             .find(|&y| {
@@ -445,14 +450,25 @@ mod tests {
             .unwrap();
 
         let mut app = AppState::load_with_date(storage, today).unwrap();
-        // Expand ActiveProj so its tasks render, leave EmptyProj empty
+        assert!(app.expanded.is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let startup_screen = buffer_text(&terminal);
+        assert!(startup_screen.contains("\u{f0da} events"));
+        assert!(startup_screen.contains("\u{f0da} projects"));
+
+        // Expand Events, Projects, and ActiveProj so their children render, leave EmptyProj empty
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects));
         app.expanded
             .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
                 slug: "activeproj".to_string(),
             }));
         app.rebuild_rows(None);
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
 
@@ -500,8 +516,9 @@ mod tests {
         let mut empty_app = AppState::load_with_date(storage.clone(), today).unwrap();
         terminal.draw(|f| render(f, &mut empty_app)).unwrap();
         let empty_screen = buffer_text(&terminal);
-        assert!(!empty_screen.contains("\u{f063b}:"));
+        assert!(!empty_screen.contains("\u{f063b} :"));
         assert!(!empty_screen.contains("\u{ea86}:"));
+        assert!(!empty_screen.contains("\u{f0692}"));
 
         // Add 1 event today, 2 tasks today, and 1 overdue task
         storage.create_event("Standup").unwrap();
@@ -538,8 +555,246 @@ mod tests {
         let mut app = AppState::load_with_date(storage, today).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("\u{f0955} Overdue (\u{f063b}: 1)"));
-        assert!(!screen.contains("Overdue (\u{f063b}: 1, \u{ea86}:"));
-        assert!(screen.contains("\u{f00f6} Today (\u{f063b}: 2, \u{ea86}: 1)"));
+        assert!(screen.contains("\u{f0955} Overdue (\u{f063b} : 1)"));
+        assert!(!screen.contains("Overdue (\u{f063b} : 1, \u{ea86}:"));
+        assert!(screen.contains("\u{f00f6} Today (\u{f063b} : 2, \u{ea86}: 1)"));
+    }
+
+    #[test]
+    fn renders_missing_date_counts_and_inline_markers() {
+        let tmp = TempDir::new("missing_dates");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // Dated active items only: no missing-date counts or inline icons
+        storage.create_event("Dated Event").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("dated-event.md"),
+                "---\nname: Dated Event\nstart: 2026-12-17 09:00\n---\n",
+            )
+            .unwrap();
+        storage.create_project("Work").unwrap();
+        let work_owner = crate::model::TaskOwner::Project("work".to_string());
+        let crate::model::EntityRef::Task { path: dated_p, .. } =
+            storage.create_task(&work_owner, &[], "Dated Task").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .save_markdown(
+                &tmp.path
+                    .join("projects")
+                    .join("work")
+                    .join("tasks")
+                    .join(format!("{}.md", dated_p[0])),
+                "---\nname: Dated Task\ndue: 2026-12-18\n---\n",
+            )
+            .unwrap();
+
+        let mut dated_app = AppState::load_with_date(storage.clone(), today).unwrap();
+        dated_app
+            .expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        dated_app
+            .expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects));
+        dated_app
+            .expanded
+            .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
+                slug: "work".to_string(),
+            }));
+        dated_app.rebuild_rows(None);
+        terminal.draw(|f| render(f, &mut dated_app)).unwrap();
+        assert!(!buffer_text(&terminal).contains('\u{f0692}'));
+        assert!(!buffer_text(&terminal).contains('\u{f128}'));
+
+        // Undone items missing dates:
+        // - events: Undated Event (no start), Event Todo (under Dated Event, no due) => 2
+        // - projects: Project Todo (no due), Project Sub (no due) => 2
+        storage.create_event("Undated Event").unwrap();
+        let dated_event_owner = crate::model::TaskOwner::Event("dated-event".to_string());
+        storage
+            .create_task(&dated_event_owner, &[], "Event Todo")
+            .unwrap();
+        let crate::model::EntityRef::Task { path: pt_path, .. } =
+            storage.create_task(&work_owner, &[], "Project Todo").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .create_task(&work_owner, &pt_path, "Project Sub")
+            .unwrap();
+
+        // Done items and children under done parents must NOT be counted or marked
+        storage.create_event("Done Event").unwrap();
+        storage
+            .set_markdown_done(&tmp.path.join("events").join("done-event.md"), true)
+            .unwrap();
+        let done_event_owner = crate::model::TaskOwner::Event("done-event".to_string());
+        storage
+            .create_task(&done_event_owner, &[], "Child Of Done Event")
+            .unwrap();
+
+        let crate::model::EntityRef::Task { path: done_t, .. } =
+            storage.create_task(&work_owner, &[], "Done Task").unwrap()
+        else {
+            panic!("expected task");
+        };
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join("work")
+                    .join("tasks")
+                    .join(format!("{}.md", done_t[0])),
+                true,
+            )
+            .unwrap();
+        storage
+            .create_task(&work_owner, &done_t, "Child Of Done Task")
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        for node in [
+            crate::model::TreeNodeId::Section(crate::model::SectionKind::Events),
+            crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects),
+            crate::model::TreeNodeId::Entity(crate::model::EntityRef::Event {
+                slug: "dated-event".to_string(),
+            }),
+            crate::model::TreeNodeId::Entity(crate::model::EntityRef::Event {
+                slug: "done-event".to_string(),
+            }),
+            crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
+                slug: "work".to_string(),
+            }),
+            crate::model::TreeNodeId::Entity(crate::model::EntityRef::Task {
+                owner: work_owner.clone(),
+                path: pt_path,
+            }),
+            crate::model::TreeNodeId::Entity(crate::model::EntityRef::Task {
+                owner: work_owner,
+                path: done_t,
+            }),
+        ] {
+            app.expanded.insert(node);
+        }
+        app.rebuild_rows(None);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+
+        // Header summaries
+        assert!(screen.contains("\u{f0d7} events (\u{f0692} : 2)"));
+        assert!(screen.contains("\u{f0d7} projects (\u{f0692} : 2)"));
+
+        // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
+        assert!(screen.contains("\u{ea86} Undated Event \u{f128}"));
+        assert!(screen.contains("  \u{f0130} Event Todo \u{f128}"));
+        assert!(screen.contains("  \u{f0130} Project Todo \u{f128}"));
+        assert!(screen.contains("  \u{f0130} Project Sub \u{f128}"));
+        assert!(!screen.contains("Undated Event \u{f0692}"));
+        assert!(!screen.contains("Project Todo \u{f0692}"));
+
+        // Canonical nested copies inside their parent event/project do NOT show \u{f128}
+        assert!(screen.contains("    \u{f0130} Event Todo"));
+        assert!(!screen.contains("    \u{f0130} Event Todo \u{f128}"));
+        assert!(screen.contains("    \u{f0130} Project Todo"));
+        assert!(!screen.contains("    \u{f0130} Project Todo \u{f128}"));
+        assert!(screen.contains("      \u{f0130} Project Sub"));
+        assert!(!screen.contains("      \u{f0130} Project Sub \u{f128}"));
+
+        // Dated and done items (and children under done parents) do not show marker
+        assert!(!screen.contains("Dated Event \u{f128}"));
+        assert!(!screen.contains("Dated Task \u{f128}"));
+        assert!(!screen.contains("Done Event \u{f128}"));
+        assert!(!screen.contains("Child Of Done Event \u{f128}"));
+        assert!(!screen.contains("Done Task \u{f128}"));
+        assert!(!screen.contains("Child Of Done Task \u{f128}"));
+
+        // Red foreground (matching Overdue) on header summaries and root-level undated rows only
+        let buf = terminal.backend().buffer();
+        let find_fg = |row_needle: &str, sym: &str| -> Color {
+            let y = (0..buf.area.height)
+                .find(|&y| {
+                    let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    line.contains(row_needle)
+                })
+                .unwrap();
+            let x = (0..buf.area.width)
+                .find(|&x| buf[(x, y)].symbol() == sym)
+                .unwrap();
+            buf[(x, y)].fg
+        };
+
+        assert_eq!(find_fg("events (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
+        assert_eq!(find_fg("projects (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
+
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{ea86}"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
+
+        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "\u{f0130}"), Color::Red);
+        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "P"), Color::Red);
+        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "\u{f128}"), Color::Red);
+
+        // Canonical nested copy stays non-red
+        assert_ne!(find_fg("    \u{f0130} Project Todo", "\u{f0130}"), Color::Red);
+        assert_ne!(find_fg("    \u{f0130} Project Todo", "P"), Color::Red);
+        assert_ne!(find_fg("Dated Event", "D"), Color::Red);
+        assert_ne!(find_fg("Dated Task", "\u{f0130}"), Color::Red);
+        assert_ne!(find_fg("Dated Task", "D"), Color::Red);
+    }
+
+    #[test]
+    fn renders_hybrid_relative_line_numbers_in_hierarchy() {
+        let tmp = TempDir::new("rel_nums");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        // Collapsed startup has 4 rows: Overdue (0), Today (1, selected), events (2), projects (3)
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("  1 \u{f0955} Overdue"));
+        assert!(screen.contains("2   \u{f00f6} Today"));
+        assert!(screen.contains("  1 \u{f0da} events"));
+        assert!(screen.contains("  2 \u{f0da} projects"));
+
+        // Unselected gutter number is right-aligned in DarkGray; selected is left-aligned in Yellow + BOLD
+        let buf = terminal.backend().buffer();
+        let find_y = |needle: &str| {
+            (0..buf.area.height)
+                .find(|&y| {
+                    let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    line.contains(needle)
+                })
+                .unwrap()
+        };
+        let overdue_y = find_y("Overdue");
+        assert_eq!(buf[(3, overdue_y)].symbol(), "1");
+        assert_eq!(buf[(3, overdue_y)].fg, Color::DarkGray);
+
+        let today_y = find_y("Today");
+        assert_eq!(buf[(1, today_y)].symbol(), "2");
+        assert_eq!(buf[(1, today_y)].fg, Color::Yellow);
+        assert!(buf[(1, today_y)].modifier.contains(Modifier::BOLD));
+
+        // Selection background starts after the line number gutter (x = 1..=4 stay unhighlighted)
+        for x in 1..=4 {
+            assert_ne!(buf[(x, today_y)].bg, Color::DarkGray);
+        }
+        assert_eq!(buf[(5, today_y)].bg, Color::DarkGray);
+        assert_eq!(buf[(7, today_y)].bg, Color::DarkGray);
+
+        // Moving selection down with 2j selects projects (row 4, index 3)
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let moved = buffer_text(&terminal);
+        assert!(moved.contains("  3 \u{f0955} Overdue"));
+        assert!(moved.contains("  2 \u{f00f6} Today"));
+        assert!(moved.contains("  1 \u{f0da} events"));
+        assert!(moved.contains("4   \u{f0da} projects"));
     }
 }

@@ -181,6 +181,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
         ),
         TreeNodeId::InTodays(entity)
         | TreeNodeId::InOverdue(entity)
+        | TreeNodeId::InMissingDate(entity)
         | TreeNodeId::Entity(entity) => {
             if let Some((name, _, raw)) = app.entity_details(entity) {
                 (
@@ -308,8 +309,10 @@ pub fn render_markdown_document(fallback_name: &str, raw: &str) -> Text<'static>
     )));
     lines.push(Line::from(""));
 
-    let metadata_fields: Vec<&(String, String)> =
-        fields.iter().filter(|(k, _)| k != "name").collect();
+    let metadata_fields: Vec<&(String, String)> = fields
+        .iter()
+        .filter(|(k, _)| k != "name" && k != "done")
+        .collect();
     if !metadata_fields.is_empty() {
         for (key, val) in metadata_fields {
             let label = format!("{}: ", capitalize_label(key));
