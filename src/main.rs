@@ -199,6 +199,7 @@ fn main() -> Result<()> {
     let mut last_cursor_shape: Option<CursorShape> = None;
 
     while !app.should_quit {
+        app.refresh_clock();
         app.poll_sync_events();
         app.poll_update_check();
         let shape = desired_cursor_shape(&app.mode);

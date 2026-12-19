@@ -111,8 +111,8 @@
 ## 4. Data Model & Markdown Storage
 
 ### Entity Hierarchy
-- **`Overdue`**: Separate virtual section placed above `Today`, listing active (`done: false`) event/project tasks and subtasks whose `due` date is strictly before `today` (excluding tasks inside `done: true` parents), ordered most-recent first (descending by `due`, then case-insensitive `name`). No projects, events, or tasks can be created while `Overdue` (or any item inside it) is selected; `/details`, `/edit`, `/done`, and `/del` operate on the underlying task directly. On startup, the initial selection lands on `Today` so `/project`, `/event`, and `/task` work immediately.
-- **`Today`**: Virtual aggregated section listing active (`done: false`) events occurring today and active event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `Today` targets the underlying `Event` or `Task` directly. Items marked `done: true` (or inside a `done: true` event/project/parent task) are excluded from `Today`.
+- **`Overdue`**: Separate virtual section placed above `Today`, listing active (`done: false`) events and event/project tasks/subtasks whose deadline (`end` else `start` for events; `due` for tasks) is strictly before the current local date/time `now` (excluding items inside `done: true` parents). Date-only values default to `23:59:59`, so items due today without an explicit time stay in `Today` until the next day, while same-day items with an explicit time that has already passed move automatically into `Overdue` (refreshed live as the clock advances). Ordered most-recent first (descending by deadline, then case-insensitive `name`). No projects, events, or tasks can be created while `Overdue` (or any item inside it) is selected; `/details`, `/edit`, `/done`, and `/del` operate on the underlying entity directly. On startup, the initial selection lands on `Today` so `/project`, `/event`, and `/task` work immediately.
+- **`Today`**: Virtual aggregated section listing active (`done: false`), non-overdue events occurring today and active, non-overdue event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `Today` targets the underlying `Event` or `Task` directly. Items marked `done: true` (or inside a `done: true` event/project/parent task) or already in `Overdue` are excluded from `Today`.
 - **`events`**: Top-level scheduled events (active undated events interleaved alphabetically with symlink rows for active undated event tasks/subtasks at `depth: 1`, then dated/completed events sorted by date/time relative to `today`). Events can also contain recursive `tasks` and nested `subtasks` (canonical nested copies keep normal styling; sorted at each level by `due` date/time relative to `today` with undated items first).
 - **`projects`**: Root-level symlink rows for active undated project tasks/subtasks (sorted alphabetically at `depth: 1`), followed by top-level projects (active first, then completed, sorted alphabetically by `name`) containing recursive `tasks` (canonical nested copies keep normal styling; sorted at each level by completion and `due` date/time relative to `today` with undated items first).
 
@@ -121,14 +121,14 @@
 - **Date/Time Parsing**:
   - **Events**: Missing `start` (empty or unparseable) sorts in the undated bucket regardless of `end`. Otherwise, parse `start`; multi-day events spanning `today` (`start <= today <= end`) use `today` at `00:00` as their effective sort timestamp when `start < today`, or `start` when `start == today`.
   - **Tasks & Subtasks**: Parse `due`.
-  - **Supported Formats**: `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`), and date-only `YYYY-MM-DD` (defaulting time to `00:00`).
+  - **Supported Formats**: `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`), optional `:SS`, and date-only `YYYY-MM-DD` (defaulting time to `23:59:59`).
 - **Ordering Buckets (within active and completed groups)**:
   1. **Undated / Unparseable**: Placed first (alphabetical tie-breaker).
   2. **Today & Upcoming (`date >= today`)**: Chronological ascending (closest to `today` first; earlier time first within the same day).
   3. **Past / Overdue (`date < today`)**: Most-recent first (chronological descending, closest to `today` first).
 - **Tie-breaker**: Case-insensitive alphabetical order by `name`.
-- **`Today` Interleaving**: Events and tasks/subtasks in `Today` are interleaved in a single list sorted by their parsed `today` timestamp (`00:00` for date-only or ongoing multi-day items) ascending, then case-insensitive `name`.
-- **`Overdue` Ordering**: Undone tasks/subtasks with `due < today` are sorted most-recent first (descending by parsed `due` timestamp), then case-insensitive `name`.
+- **`Today` Interleaving**: Events and tasks/subtasks in `Today` are interleaved in a single list sorted by their parsed `today` timestamp (`23:59:59` for date-only items, `00:00` for ongoing multi-day events) ascending, then case-insensitive `name`.
+- **`Overdue` Ordering**: Undone events and tasks/subtasks whose deadline (`end` else `start` for events; `due` for tasks; date-only defaulting to `23:59:59`) is strictly before `now` are sorted most-recent first (descending by parsed deadline), then case-insensitive `name`.
 
 ### Markdown File Templates
 

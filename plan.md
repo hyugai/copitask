@@ -4,6 +4,7 @@
 # expected features
 - hierarchical style with following entities and their level
     - Overdue
+        - due by date then time (if available)
         - tasks and events only
         - not any entity is allowed to be created under `Overdue` section
         - sorted by date then alphabet

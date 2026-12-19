@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use anyhow::Result;
-use chrono::{Local, NaiveDate, NaiveDateTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::commands::{
@@ -14,9 +14,9 @@ use crate::model::{
     TreeRow,
 };
 use crate::storage::{
-    Storage, cmp_by_date_to_today, effective_event_datetime, event_is_overdue, event_is_today,
-    event_missing_start, parse_datetime_prefix, task_is_due_today, task_is_overdue,
-    task_missing_due,
+    Storage, cmp_by_date_to_today, cmp_overdue_items, effective_event_datetime, event_is_overdue,
+    event_is_today, event_missing_start, overdue_event_datetime, parse_datetime_prefix,
+    task_is_due_today, task_is_overdue, task_missing_due,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
@@ -992,6 +992,7 @@ pub struct AppState {
     pub storage: Storage,
     pub data: StoreData,
     pub today: NaiveDate,
+    pub now: NaiveDateTime,
     pub mode: AppMode,
     pub return_mode: AppMode,
     pub panel_mode: PanelMode,
@@ -1022,10 +1023,17 @@ pub struct AppState {
 
 impl AppState {
     pub fn load(storage: Storage) -> Result<Self> {
-        Self::load_with_date(storage, Local::now().date_naive())
+        Self::load_with_datetime(storage, Local::now().naive_local())
     }
 
+    #[cfg(test)]
     pub fn load_with_date(storage: Storage, today: NaiveDate) -> Result<Self> {
+        let now = today.and_hms_opt(0, 0, 0).expect("valid midnight");
+        Self::load_with_datetime(storage, now)
+    }
+
+    pub fn load_with_datetime(storage: Storage, now: NaiveDateTime) -> Result<Self> {
+        let today = now.date();
         let data = storage.load_all_with_date(today)?;
         let expanded = HashSet::new();
 
@@ -1033,6 +1041,7 @@ impl AppState {
             storage,
             data,
             today,
+            now,
             mode: AppMode::Normal,
             return_mode: AppMode::Normal,
             panel_mode: PanelMode::Hidden,
@@ -1072,6 +1081,29 @@ impl AppState {
     /// Starts a non-blocking background check for newer commits on `main`.
     pub fn start_update_check(&mut self) {
         self.update_rx = Some(update::spawn_update_check());
+    }
+
+    /// Refreshes `self.now` / `self.today` from the local clock when the minute or date advances.
+    pub fn refresh_clock(&mut self) {
+        self.set_now(Local::now().naive_local());
+    }
+
+    /// Updates `self.now` (and `self.today`), rebuilding/reloading rows if the minute or date changed.
+    pub fn set_now(&mut self, new_now: NaiveDateTime) {
+        let date_changed = new_now.date() != self.today;
+        let minute_changed =
+            new_now.hour() != self.now.hour() || new_now.minute() != self.now.minute();
+        if !date_changed && !minute_changed {
+            return;
+        }
+        self.now = new_now;
+        self.today = new_now.date();
+        let preferred = self.selected_row().map(|r| r.id.clone());
+        if date_changed {
+            let _ = self.reload_from_disk(preferred);
+        } else {
+            self.rebuild_rows(preferred);
+        }
     }
 
     /// Polls the background `main` update check and triggers the pop-up notification when ready.
@@ -1415,7 +1447,7 @@ impl AppState {
             if event.done {
                 continue;
             }
-            if event_is_today(event, self.today) {
+            if event_is_today(event, self.today) && !event_is_overdue(event, self.now) {
                 items.push((
                     effective_event_datetime(event, self.today),
                     EntityRef::Event {
@@ -1430,8 +1462,8 @@ impl AppState {
                     &owner,
                     Vec::new(),
                     task,
-                    self.today,
-                    task_is_due_today,
+                    self.now,
+                    |t, now| task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
                     &mut items,
                 );
             }
@@ -1446,8 +1478,8 @@ impl AppState {
                     &owner,
                     Vec::new(),
                     task,
-                    self.today,
-                    task_is_due_today,
+                    self.now,
+                    |t, now| task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
                     &mut items,
                 );
             }
@@ -1465,9 +1497,9 @@ impl AppState {
             if event.done {
                 continue;
             }
-            if event_is_overdue(event, self.today) {
+            if event_is_overdue(event, self.now) {
                 items.push((
-                    effective_event_datetime(event, self.today),
+                    overdue_event_datetime(event),
                     EntityRef::Event {
                         slug: event.slug.clone(),
                     },
@@ -1480,7 +1512,7 @@ impl AppState {
                     &owner,
                     Vec::new(),
                     task,
-                    self.today,
+                    self.now,
                     task_is_overdue,
                     &mut items,
                 );
@@ -1496,13 +1528,13 @@ impl AppState {
                     &owner,
                     Vec::new(),
                     task,
-                    self.today,
+                    self.now,
                     task_is_overdue,
                     &mut items,
                 );
             }
         }
-        items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
+        items.sort_by(|a, b| cmp_overdue_items(a.0, &a.2, b.0, &b.2));
         items
             .into_iter()
             .map(|(_, entity, name)| (entity, name))
@@ -3423,19 +3455,21 @@ fn collect_missing_date_tasks_in(
     }
 }
 
-fn collect_matching_tasks(
+fn collect_matching_tasks<F>(
     owner: &TaskOwner,
     mut parent_path: Vec<String>,
     task: &TaskItem,
-    today: NaiveDate,
-    predicate: fn(&TaskItem, NaiveDate) -> bool,
+    now: NaiveDateTime,
+    predicate: F,
     out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
-) {
+) where
+    F: Fn(&TaskItem, NaiveDateTime) -> bool + Copy,
+{
     if task.done {
         return;
     }
     parent_path.push(task.slug.clone());
-    if predicate(task, today) {
+    if predicate(task, now) {
         out.push((
             parse_datetime_prefix(&task.due),
             EntityRef::Task {
@@ -3446,7 +3480,7 @@ fn collect_matching_tasks(
         ));
     }
     for sub in &task.subtasks {
-        collect_matching_tasks(owner, parent_path.clone(), sub, today, predicate, out);
+        collect_matching_tasks(owner, parent_path.clone(), sub, now, predicate, out);
     }
 }
 
@@ -3879,7 +3913,7 @@ mod tests {
 
         assert_eq!(
             todays_rows,
-            vec!["All Day Task", "Standup", "Midday Task", "Design Sync"]
+            vec!["Standup", "Midday Task", "Design Sync", "All Day Task"]
         );
     }
 
@@ -5080,5 +5114,90 @@ mod tests {
         // Esc in VimNormal clears highlight
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.editor.active_search, None);
+    }
+
+    #[test]
+    fn overdue_uses_time_and_defaults_date_only_to_end_of_day() {
+        let tmp = TempDir::new("overdue_time");
+        let storage = Storage::new(tmp.path.clone());
+        storage.ensure_dirs().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let now_afternoon = today.and_hms_opt(15, 0, 0).unwrap();
+
+        fs::write(
+            tmp.path.join("events").join("morning.md"),
+            "---\nname: Morning Event\nstart: 2026-12-17 09:00\nend: 2026-12-17 10:00\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path.join("events").join("evening.md"),
+            "---\nname: Evening Event\nstart: 2026-12-17 18:00\nend: 2026-12-17 19:00\n---\n",
+        )
+        .unwrap();
+
+        let EntityRef::Project { slug: proj_slug } = storage.create_project("Work").unwrap() else {
+            panic!("expected project");
+        };
+        let owner = TaskOwner::Project(proj_slug.clone());
+        let tasks_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+        for (name, due) in [
+            ("Early Task", "2026-12-17 12:00"),
+            ("Late Task", "2026-12-17 16:00"),
+            ("Date Only Task", "2026-12-17"),
+            ("Yesterday Task", "2026-12-16"),
+        ] {
+            let EntityRef::Task { path, .. } = storage.create_task(&owner, &[], name).unwrap() else {
+                panic!("expected task");
+            };
+            storage
+                .save_markdown(
+                    &tasks_dir.join(format!("{}.md", path[0])),
+                    &format!("---\nname: {name}\ndue: {due}\n---\n"),
+                )
+                .unwrap();
+        }
+
+        let mut app = AppState::load_with_datetime(storage, now_afternoon).unwrap();
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Overdue));
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Todays));
+        app.rebuild_rows(None);
+
+        let overdue: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(overdue, vec!["Early Task", "Morning Event", "Yesterday Task"]);
+
+        let todays: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InTodays(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(todays, vec!["Late Task", "Evening Event", "Date Only Task"]);
+
+        // Advancing clock past 16:00 moves `Late Task` from Today to Overdue automatically
+        app.set_now(today.and_hms_opt(16, 1, 0).unwrap());
+        let overdue_after: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            overdue_after,
+            vec!["Late Task", "Early Task", "Morning Event", "Yesterday Task"]
+        );
+        let todays_after: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InTodays(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(todays_after, vec!["Evening Event", "Date Only Task"]);
     }
 }

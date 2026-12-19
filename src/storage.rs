@@ -545,8 +545,14 @@ pub fn set_frontmatter_field(raw: &str, key: &str, value: &str) -> String {
     }
 }
 
+/// Default time used when a timestamp string only provides a `YYYY-MM-DD` date.
+pub fn end_of_day_time() -> NaiveTime {
+    NaiveTime::from_hms_opt(23, 59, 59).expect("valid end-of-day time")
+}
+
 /// Parses a leading `YYYY-MM-DD` date and optional `HH:MM[:SS]` time from strings
 /// like `"2026-12-17"`, `"2026-12-17 14:00"`, or `"2026-12-17T14:00"`.
+/// Date-only values default to `23:59:59`.
 pub fn parse_datetime_prefix(value: &str) -> Option<NaiveDateTime> {
     let trimmed = value.trim();
     let date_part = trimmed.get(..10)?;
@@ -557,7 +563,7 @@ pub fn parse_datetime_prefix(value: &str) -> Option<NaiveDateTime> {
     let time_token = rest.split_whitespace().next().unwrap_or("");
     let time = NaiveTime::parse_from_str(time_token, "%H:%M:%S")
         .or_else(|_| NaiveTime::parse_from_str(time_token, "%H:%M"))
-        .unwrap_or(NaiveTime::MIN);
+        .unwrap_or_else(|_| end_of_day_time());
 
     Some(date.and_time(time))
 }
@@ -663,29 +669,46 @@ fn sort_tasks_recursive(tasks: &mut [TaskItem], today: NaiveDate) {
     });
 }
 
+/// Returns the timestamp used to evaluate/sort an Event's overdue deadline (`end`, else `start`).
+pub fn overdue_event_datetime(event: &EventItem) -> Option<NaiveDateTime> {
+    parse_datetime_prefix(&event.end).or_else(|| parse_datetime_prefix(&event.start))
+}
+
+/// Compares overdue items by deadline descending (most recently overdue first),
+/// breaking ties case-insensitively by `name`.
+pub fn cmp_overdue_items(
+    a_dt: Option<NaiveDateTime>,
+    a_name: &str,
+    b_dt: Option<NaiveDateTime>,
+    b_name: &str,
+) -> Ordering {
+    match (a_dt, b_dt) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+    .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+}
+
 /// Returns true when a Task's `due` date matches `today`.
 pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
     parse_date_prefix(&task.due) == Some(today)
 }
 
-/// Returns true when an undone Task's `due` date is strictly before `today`.
-pub fn task_is_overdue(task: &TaskItem, today: NaiveDate) -> bool {
-    !task.done && parse_date_prefix(&task.due).is_some_and(|d| d < today)
+/// Returns true when an undone Task's `due` datetime is strictly before `now`
+/// (date-only values default to `23:59:59`).
+pub fn task_is_overdue(task: &TaskItem, now: NaiveDateTime) -> bool {
+    !task.done && parse_datetime_prefix(&task.due).is_some_and(|dt| dt < now)
 }
 
-/// Returns true when an undone Event has ended (or started, if `end` is absent) strictly before `today`.
-pub fn event_is_overdue(event: &EventItem, today: NaiveDate) -> bool {
+/// Returns true when an undone Event has ended (or started, if `end` is absent) strictly before `now`
+/// (date-only values default to `23:59:59`).
+pub fn event_is_overdue(event: &EventItem, now: NaiveDateTime) -> bool {
     if event.done {
         return false;
     }
-    match (
-        parse_date_prefix(&event.start),
-        parse_date_prefix(&event.end),
-    ) {
-        (_, Some(e)) => e < today,
-        (Some(s), None) => s < today,
-        (None, None) => false,
-    }
+    overdue_event_datetime(event).is_some_and(|dt| dt < now)
 }
 
 /// Returns true when an undone Task has a missing or unparseable `due` date.
@@ -970,8 +993,8 @@ mod tests {
             task_names,
             vec![
                 "Undated Task",
-                "Today Midnight",
                 "Today Parent",
+                "Today Midnight",
                 "Future Task",
                 "Past Recent",
                 "Past Older",
@@ -1081,7 +1104,7 @@ mod tests {
             Some(
                 NaiveDate::from_ymd_opt(2026, 12, 17)
                     .unwrap()
-                    .and_hms_opt(0, 0, 0)
+                    .and_hms_opt(23, 59, 59)
                     .unwrap()
             )
         );
@@ -1200,7 +1223,10 @@ mod tests {
 
     #[test]
     fn task_is_overdue_checks_date_and_done_status() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let now = NaiveDate::from_ymd_opt(2026, 12, 17)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap();
         let make = |due: &str, done: bool| TaskItem {
             slug: "t".into(),
             name: "T".into(),
@@ -1213,17 +1239,23 @@ mod tests {
             subtasks: Vec::new(),
         };
 
-        assert!(task_is_overdue(&make("2026-12-16", false), today));
-        assert!(task_is_overdue(&make("2026-12-16 23:59", false), today));
-        assert!(!task_is_overdue(&make("2026-12-16", true), today));
-        assert!(!task_is_overdue(&make("2026-12-17", false), today));
-        assert!(!task_is_overdue(&make("2026-12-18", false), today));
-        assert!(!task_is_overdue(&make("", false), today));
+        assert!(task_is_overdue(&make("2026-12-16", false), now));
+        assert!(task_is_overdue(&make("2026-12-16 23:59", false), now));
+        assert!(task_is_overdue(&make("2026-12-17 14:59", false), now));
+        assert!(!task_is_overdue(&make("2026-12-17 15:00", false), now));
+        assert!(!task_is_overdue(&make("2026-12-17 16:00", false), now));
+        assert!(!task_is_overdue(&make("2026-12-16", true), now));
+        assert!(!task_is_overdue(&make("2026-12-17", false), now));
+        assert!(!task_is_overdue(&make("2026-12-18", false), now));
+        assert!(!task_is_overdue(&make("", false), now));
     }
 
     #[test]
     fn event_is_overdue_checks_dates_and_done_status() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let now = NaiveDate::from_ymd_opt(2026, 12, 17)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap();
         let make = |start: &str, end: &str, done: bool| EventItem {
             slug: "e".into(),
             name: "E".into(),
@@ -1236,21 +1268,30 @@ mod tests {
             tasks: Vec::new(),
         };
 
-        assert!(event_is_overdue(&make("2026-12-16 09:00", "", false), today));
+        assert!(event_is_overdue(&make("2026-12-16 09:00", "", false), now));
+        assert!(event_is_overdue(
+            &make("2026-12-17 10:00", "2026-12-17 11:00", false),
+            now
+        ));
+        assert!(event_is_overdue(&make("2026-12-17 14:00", "", false), now));
         assert!(event_is_overdue(
             &make("2026-12-10", "2026-12-16", false),
-            today
+            now
         ));
-        assert!(event_is_overdue(&make("", "2026-12-15", false), today));
+        assert!(event_is_overdue(&make("", "2026-12-15", false), now));
+        assert!(!event_is_overdue(
+            &make("2026-12-17 14:00", "2026-12-17 16:00", false),
+            now
+        ));
         assert!(!event_is_overdue(
             &make("2026-12-15", "2026-12-17", false),
-            today
+            now
         ));
         assert!(!event_is_overdue(
             &make("2026-12-15", "2026-12-16", true),
-            today
+            now
         ));
-        assert!(!event_is_overdue(&make("2026-12-17", "", false), today));
-        assert!(!event_is_overdue(&make("", "", false), today));
+        assert!(!event_is_overdue(&make("2026-12-17", "", false), now));
+        assert!(!event_is_overdue(&make("", "", false), now));
     }
 }
