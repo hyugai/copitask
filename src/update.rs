@@ -64,7 +64,7 @@ pub fn check_main_update() -> Option<UpdateInfo> {
     }
 
     let local_repo = Path::new(repo_dir());
-    if local_repo.join(".git").exists() && is_git_ancestor(local_repo, &remote_sha) {
+    if local_repo.join(".git").exists() && is_git_ancestor(local_repo, &remote_sha, current) {
         return None;
     }
 
@@ -81,11 +81,14 @@ fn fetch_remote_main_head() -> Option<(String, String)> {
     }
 
     let local_repo = Path::new(repo_dir());
-    if local_repo.join(".git").exists() {
-        return fetch_git_ls_remote_main(local_repo);
+    if local_repo.join(".git").exists()
+        && let Some(res) = fetch_git_ls_remote_main(Some(local_repo), "origin")
+    {
+        return Some(res);
     }
 
-    None
+    fetch_git_ls_remote_main(None, GITHUB_SSH_REPO)
+        .or_else(|| fetch_git_ls_remote_main(None, GITHUB_HTTPS_REPO))
 }
 
 fn fetch_github_api_main() -> Option<(String, String)> {
@@ -114,11 +117,13 @@ fn fetch_github_api_main() -> Option<(String, String)> {
     Some((parsed.sha, first_line))
 }
 
-fn fetch_git_ls_remote_main(repo: &Path) -> Option<(String, String)> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["ls-remote", "--heads", "origin", "main"])
+fn fetch_git_ls_remote_main(repo: Option<&Path>, remote: &str) -> Option<(String, String)> {
+    let mut cmd = Command::new("git");
+    if let Some(repo_path) = repo {
+        cmd.arg("-C").arg(repo_path);
+    }
+    let output = cmd
+        .args(["ls-remote", "--heads", remote, "main"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -138,11 +143,11 @@ fn parse_ls_remote_sha(stdout: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn is_git_ancestor(repo: &Path, candidate_sha: &str) -> bool {
+fn is_git_ancestor(repo: &Path, candidate_sha: &str, descendant_sha: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["merge-base", "--is-ancestor", candidate_sha, "HEAD"])
+        .args(["merge-base", "--is-ancestor", candidate_sha, descendant_sha])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -266,5 +271,51 @@ mod tests {
             parsed.commit.message.lines().next().unwrap(),
             "Add popup updater"
         );
+    }
+
+    #[test]
+    fn checks_remote_ancestry_against_build_commit_not_head() {
+        let dir = std::env::temp_dir().join(format!(
+            "copitask_update_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init"]).status.success());
+        assert!(git(&["config", "user.email", "test@example.com"]).status.success());
+        assert!(git(&["config", "user.name", "Test"]).status.success());
+
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-m", "c1"]).status.success());
+        let c1 = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-m", "c2"]).status.success());
+        let c2 = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // When binary was built at c1 and remote is at c2 (even though local HEAD is already c2),
+        // c2 is NOT an ancestor of c1 -> update should still be reported.
+        assert!(!is_git_ancestor(&dir, &c2, &c1));
+        // When binary is ahead at c2 and remote is at c1 -> c1 IS an ancestor of c2 (suppress popup).
+        assert!(is_git_ancestor(&dir, &c1, &c2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

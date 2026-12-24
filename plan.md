@@ -62,7 +62,7 @@
 - app update
     - via `copitask update`
     - via `pop-up notification`
-    - triggered by the `main` branch
+    - triggered by the `main` branch in remote repo
 
 - fuzzy search
     - triggered by `ff` in Normal mode
