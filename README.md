@@ -124,7 +124,7 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 | | `Esc` or `q` | Close right panel |
 | **`Edit (VimNormal)`** | `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G` | Motions |
 | | `i`/`a`/`I`/`A`/`o`/`O`, `s`/`S` | Enter `VimInsert` (`s`/`S` substitutes char/line) |
-| | `v` / `V` | Enter Visual / Visual-Line selection (`y`, `d`/`x`, `c`/`s`, `o`, `Esc`) |
+| | `v` / `V` / `Ctrl+q` | Enter Visual / Visual-Line / Visual-Block selection (`y`, `d`/`x`, `c`/`s`, `I`/`A` in block, `o`, `Esc`) |
 | | `x`, `X`, `D`, `d{w,b,$,0,d,j,k,G,gg}`, `u` | Delete chars, ranges, or lines; undo |
 | | `yy`/`Y`, `yw`/`yb`/`y$`/`y0`, `p`/`P` | Yank & paste (linewise or inline) |
 | | `Ctrl+S` | Quick save |

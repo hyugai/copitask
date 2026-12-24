@@ -68,11 +68,20 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
         VimMode::Visual => app
             .editor
             .visual_char_bounds()
-            .map(|(s, e)| (false, s.0, s.1, e.0, e.1)),
+            .map(|(s, e)| VisualBounds::Char {
+                sr: s.0,
+                sc: s.1,
+                er: e.0,
+                ec: e.1,
+            }),
         VimMode::VisualLine => app
             .editor
             .visual_line_range()
-            .map(|(sr, er)| (true, sr, 0, er, usize::MAX)),
+            .map(|(sr, er)| VisualBounds::Line { sr, er }),
+        VimMode::VisualBlock => app
+            .editor
+            .visual_block_bounds()
+            .map(|(sr, sc, er, ec)| VisualBounds::Block { sr, sc, er, ec }),
         _ => None,
     };
 
@@ -118,17 +127,43 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
     }
 }
 
+#[derive(Clone, Copy)]
+enum VisualBounds {
+    Char {
+        sr: usize,
+        sc: usize,
+        er: usize,
+        ec: usize,
+    },
+    Line {
+        sr: usize,
+        er: usize,
+    },
+    Block {
+        sr: usize,
+        sc: usize,
+        er: usize,
+        ec: usize,
+    },
+}
+
 fn render_editor_line(
     line: &str,
     row_idx: usize,
-    visual_bounds: Option<(bool, usize, usize, usize, usize)>,
+    visual_bounds: Option<VisualBounds>,
     active_search: Option<&str>,
 ) -> Line<'static> {
-    let Some((linewise, sr, sc, er, ec)) = visual_bounds else {
+    let Some(bounds) = visual_bounds else {
         if let Some(pat) = active_search.filter(|p| !p.is_empty()) {
             return highlight_search_matches(line, pat);
         }
         return Line::from(Span::raw(line.to_string()));
+    };
+
+    let (sr, er) = match bounds {
+        VisualBounds::Char { sr, er, .. }
+        | VisualBounds::Line { sr, er }
+        | VisualBounds::Block { sr, er, .. } => (sr, er),
     };
     if row_idx < sr || row_idx > er {
         return Line::from(Span::raw(line.to_string()));
@@ -136,20 +171,31 @@ fn render_editor_line(
 
     let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
     let char_count = line.chars().count();
-    if char_count == 0 {
-        return Line::from(Span::styled(" ", sel_style));
-    }
-
-    let (c_start, c_end_excl) = if linewise {
-        (0, char_count)
-    } else {
-        let s = if row_idx == sr { sc.min(char_count) } else { 0 };
-        let e = if row_idx == er {
-            ec.saturating_add(1).min(char_count)
-        } else {
-            char_count
-        };
-        (s, e.max(s))
+    let (c_start, c_end_excl) = match bounds {
+        VisualBounds::Line { .. } => {
+            if char_count == 0 {
+                return Line::from(Span::styled(" ", sel_style));
+            }
+            (0, char_count)
+        }
+        VisualBounds::Char { sr, sc, er, ec } => {
+            if char_count == 0 {
+                return Line::from(Span::styled(" ", sel_style));
+            }
+            let s = if row_idx == sr { sc.min(char_count) } else { 0 };
+            let e = if row_idx == er {
+                ec.saturating_add(1).min(char_count)
+            } else {
+                char_count
+            };
+            (s, e.max(s))
+        }
+        VisualBounds::Block { sc, ec, .. } => {
+            if char_count <= sc {
+                return Line::from(Span::raw(line.to_string()));
+            }
+            (sc, ec.saturating_add(1).min(char_count))
+        }
     };
 
     let byte_at = |col: usize| -> usize {

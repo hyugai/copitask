@@ -73,6 +73,9 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Edit {
             vim_mode: VimMode::VisualLine,
         } => (" VIM V-LINE ", Color::LightMagenta),
+        AppMode::Edit {
+            vim_mode: VimMode::VisualBlock,
+        } => (" VIM V-BLOCK ", Color::LightMagenta),
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
     };
 
@@ -113,7 +116,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
                 vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b f/F/t/T ;/, /: search n/N  x/X s/S D d* yy/p u  i: insert  :: ex",
+            } => "  |  h/j/k/l w/b f/F/t/T ;/, /: search n/N  v/V/Ctrl+q  x/X s/S D d* yy/p u  i: ins  :: ex",
             AppMode::Edit {
                 vim_mode: VimMode::Insert,
             } => "  |  Esc: Vim normal  Ctrl+S: save",
@@ -126,6 +129,9 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Edit {
                 vim_mode: VimMode::Visual | VimMode::VisualLine,
             } => "  |  h/j/k/l w/b 0/$ gg/G  y: yank  d/x: del  c/s: change  o: swap  Esc: normal",
+            AppMode::Edit {
+                vim_mode: VimMode::VisualBlock,
+            } => "  |  h/j/k/l w/b 0/$  y: yank  d/x: del  c/s: chg  I/A: ins  o: swap  Esc: normal",
             AppMode::ConfirmDelete { .. } => "  |  y: confirm  n/Esc: cancel",
         };
         spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
@@ -889,5 +895,43 @@ mod tests {
             .unwrap();
         assert_eq!(buf[(w_x, ed_y)].bg, Color::Yellow);
         assert_eq!(buf[(w_x, ed_y)].fg, Color::Black);
+
+        // Visual Block (`Ctrl+q`) highlights only rectangular column range
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.editor.lines = vec![
+            "abcdef".to_string(),
+            "12".to_string(),
+            "ABCDEF".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 2; // 'c'
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)); // cols 2..=3
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let vb_screen = buffer_text(&terminal);
+        assert!(vb_screen.contains("VIM V-BLOCK"));
+        let vbuf = terminal.backend().buffer();
+        let r0 = (0..vbuf.area.height)
+            .find(|&y| {
+                let line: String = (36..vbuf.area.width).map(|x| vbuf[(x, y)].symbol()).collect();
+                line.contains("abcdef")
+            })
+            .unwrap();
+        let a_x = (36..vbuf.area.width)
+            .find(|&x| vbuf[(x, r0)].symbol() == "a")
+            .unwrap();
+        // Row 0 (`abcdef`): cols 2..=3 (`c`, `d`) highlighted; `b` and `e` not highlighted
+        assert_ne!(vbuf[(a_x + 1, r0)].bg, Color::Blue);
+        assert_eq!(vbuf[(a_x + 2, r0)].bg, Color::Blue);
+        assert_eq!(vbuf[(a_x + 3, r0)].bg, Color::Blue);
+        assert_ne!(vbuf[(a_x + 4, r0)].bg, Color::Blue);
+        // Row 1 (`12`): shorter than col 2 -> unhighlighted
+        assert_ne!(vbuf[(a_x, r0 + 1)].bg, Color::Blue);
+        assert_ne!(vbuf[(a_x + 1, r0 + 1)].bg, Color::Blue);
+        // Row 2 (`ABCDEF`): cols 2..=3 (`C`, `D`) highlighted
+        assert_eq!(vbuf[(a_x + 2, r0 + 2)].bg, Color::Blue);
+        assert_eq!(vbuf[(a_x + 3, r0 + 2)].bg, Color::Blue);
     }
 }

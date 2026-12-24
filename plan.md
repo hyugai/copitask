@@ -79,6 +79,12 @@
     - Search mode
         - inline and global search
             - right panel only
+    - Visual mode
+        - select
+            - triggered by v
+        - block
+            - triggered by Ctrl-Q
+        - effective when in editing mode
 
 - `Overdue` section for undone tasks
     - placed above `Today`

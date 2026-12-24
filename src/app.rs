@@ -30,6 +30,7 @@ pub enum VimMode {
     Search,
     Visual,
     VisualLine,
+    VisualBlock,
 }
 
 impl VimMode {
@@ -41,8 +42,25 @@ impl VimMode {
             VimMode::Search => "VIM SEARCH",
             VimMode::Visual => "VIM VISUAL",
             VimMode::VisualLine => "VIM V-LINE",
+            VimMode::VisualBlock => "VIM V-BLOCK",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualKind {
+    Char,
+    Line,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockInsertState {
+    pub start_row: usize,
+    pub end_row: usize,
+    pub insert_col: usize,
+    pub prefix: String,
+    pub suffix: String,
 }
 
 /// Modal interaction state matching the Vim-style workflow.
@@ -118,6 +136,8 @@ pub struct MarkdownEditor {
     pub pending_op: Option<PendingOp>,
     pub pending_count: Option<usize>,
     pub visual_anchor: Option<(usize, usize)>,
+    pub visual_desired_col: Option<usize>,
+    pub block_insert: Option<BlockInsertState>,
     pub ex_input: String,
     pub last_inline_find: Option<(char, bool, bool)>,
     pub search_input: String,
@@ -144,6 +164,8 @@ impl MarkdownEditor {
         self.pending_op = None;
         self.pending_count = None;
         self.visual_anchor = None;
+        self.visual_desired_col = None;
+        self.block_insert = None;
         self.ex_input.clear();
         self.last_inline_find = None;
         self.search_input.clear();
@@ -466,6 +488,88 @@ impl MarkdownEditor {
         }
     }
 
+    pub fn visual_block_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let (ar, ac) = self.visual_anchor?;
+        if self.lines.is_empty() {
+            return None;
+        }
+        let max_row = self.lines.len() - 1;
+        let r1 = ar.min(max_row);
+        let r2 = self.cursor_row.min(max_row);
+        let cur_col = self.visual_desired_col.unwrap_or(self.cursor_col);
+        Some((r1.min(r2), ac.min(cur_col), r1.max(r2), ac.max(cur_col)))
+    }
+
+    fn extract_visual_block_text(&self, sr: usize, sc: usize, er: usize, ec: usize) -> String {
+        let mut out = Vec::with_capacity(er - sr + 1);
+        for row in sr..=er {
+            let line = &self.lines[row];
+            let len = line.chars().count();
+            if len <= sc {
+                out.push(String::new());
+            } else {
+                let sb = Self::byte_index(line, sc);
+                let eb = Self::byte_index(line, (ec + 1).min(len));
+                out.push(line[sb..eb].to_string());
+            }
+        }
+        out.join("\n")
+    }
+
+    pub fn start_block_insert(&mut self, after: bool) -> bool {
+        let Some((sr, sc, er, ec)) = self.visual_block_bounds() else {
+            return false;
+        };
+        let insert_col = if after { ec + 1 } else { sc };
+        self.push_undo();
+        self.cursor_row = sr;
+        let row_len = self.lines[sr].chars().count();
+        self.cursor_col = insert_col.min(row_len);
+        let split_b = Self::byte_index(&self.lines[sr], self.cursor_col);
+        let prefix = self.lines[sr][..split_b].to_string();
+        let suffix = self.lines[sr][split_b..].to_string();
+        self.block_insert = Some(BlockInsertState {
+            start_row: sr,
+            end_row: er,
+            insert_col,
+            prefix,
+            suffix,
+        });
+        self.visual_anchor = None;
+        self.visual_desired_col = None;
+        self.pending_op = None;
+        true
+    }
+
+    pub fn finish_block_insert(&mut self) {
+        let Some(state) = self.block_insert.take() else {
+            return;
+        };
+        let Some(edited) = self.lines.get(state.start_row) else {
+            return;
+        };
+        let Some(rest) = edited.strip_prefix(&state.prefix) else {
+            return;
+        };
+        let Some(inserted) = rest.strip_suffix(&state.suffix) else {
+            return;
+        };
+        if inserted.is_empty() {
+            return;
+        }
+        let inserted = inserted.to_string();
+        let max_row = self.lines.len().saturating_sub(1);
+        for row in (state.start_row + 1)..=state.end_row.min(max_row) {
+            let len = self.lines[row].chars().count();
+            if len < state.insert_col {
+                continue;
+            }
+            let b = Self::byte_index(&self.lines[row], state.insert_col);
+            self.lines[row].insert_str(b, &inserted);
+        }
+        self.dirty = true;
+    }
+
     pub fn swap_visual_anchor(&mut self) {
         if let Some((ar, ac)) = self.visual_anchor {
             self.visual_anchor = Some((self.cursor_row, self.cursor_col));
@@ -506,96 +610,151 @@ impl MarkdownEditor {
         out.join("\n")
     }
 
-    pub fn yank_visual(&mut self, linewise: bool) -> Option<YankRegister> {
-        let reg = if linewise {
-            let (sr, er) = self.visual_line_range()?;
-            self.cursor_row = sr;
-            self.clamp_normal_col();
-            YankRegister {
-                text: self.lines[sr..=er].join("\n"),
-                linewise: true,
+    fn yank_visual(&mut self, kind: VisualKind) -> Option<YankRegister> {
+        let reg = match kind {
+            VisualKind::Line => {
+                let (sr, er) = self.visual_line_range()?;
+                self.cursor_row = sr;
+                self.clamp_normal_col();
+                YankRegister {
+                    text: self.lines[sr..=er].join("\n"),
+                    linewise: true,
+                }
             }
-        } else {
-            let (start, end) = self.visual_char_bounds()?;
-            let text = self.extract_visual_char_text(start, end);
-            self.cursor_row = start.0;
-            self.cursor_col = start.1;
-            self.clamp_normal_col();
-            YankRegister {
-                text,
-                linewise: false,
+            VisualKind::Char => {
+                let (start, end) = self.visual_char_bounds()?;
+                let text = self.extract_visual_char_text(start, end);
+                self.cursor_row = start.0;
+                self.cursor_col = start.1;
+                self.clamp_normal_col();
+                YankRegister {
+                    text,
+                    linewise: false,
+                }
+            }
+            VisualKind::Block => {
+                let (sr, sc, er, ec) = self.visual_block_bounds()?;
+                let text = self.extract_visual_block_text(sr, sc, er, ec);
+                self.cursor_row = sr;
+                self.cursor_col = sc;
+                self.clamp_normal_col();
+                YankRegister {
+                    text,
+                    linewise: false,
+                }
             }
         };
         self.visual_anchor = None;
+        self.visual_desired_col = None;
         self.pending_op = None;
         Some(reg)
     }
 
-    pub fn delete_visual(&mut self, linewise: bool, for_change: bool) -> Option<YankRegister> {
-        let reg = if linewise {
-            let (sr, er) = self.visual_line_range()?;
-            if for_change {
+    fn delete_visual(&mut self, kind: VisualKind, for_change: bool) -> Option<YankRegister> {
+        let reg = match kind {
+            VisualKind::Line => {
+                let (sr, er) = self.visual_line_range()?;
+                if for_change {
+                    self.push_undo();
+                    let removed: Vec<String> = self.lines.drain(sr..=er).collect();
+                    self.lines.insert(sr, String::new());
+                    self.cursor_row = sr;
+                    self.cursor_col = 0;
+                    self.dirty = true;
+                    YankRegister {
+                        text: removed.join("\n"),
+                        linewise: true,
+                    }
+                } else {
+                    self.delete_line_range(sr, er)
+                }
+            }
+            VisualKind::Char => {
+                let (start, end) = self.visual_char_bounds()?;
+                let (sr, sc) = start;
+                let (er, ec) = end;
+                let deleted = self.extract_visual_char_text(start, end);
                 self.push_undo();
-                let removed: Vec<String> = self.lines.drain(sr..=er).collect();
-                self.lines.insert(sr, String::new());
+                if sr == er {
+                    if let Some(line) = self.lines.get_mut(sr)
+                        && !line.is_empty()
+                    {
+                        let sb = Self::byte_index(line, sc);
+                        let eb = Self::byte_index(line, ec + 1);
+                        line.drain(sb..eb);
+                    }
+                } else {
+                    let prefix = {
+                        let first = &self.lines[sr];
+                        if first.is_empty() {
+                            String::new()
+                        } else {
+                            first[..Self::byte_index(first, sc)].to_string()
+                        }
+                    };
+                    let suffix = {
+                        let last = &self.lines[er];
+                        if last.is_empty() {
+                            String::new()
+                        } else {
+                            last[Self::byte_index(last, ec + 1)..].to_string()
+                        }
+                    };
+                    self.lines[sr] = format!("{prefix}{suffix}");
+                    self.lines.drain((sr + 1)..=er);
+                }
                 self.cursor_row = sr;
-                self.cursor_col = 0;
+                self.cursor_col = sc;
+                if for_change {
+                    self.cursor_col = self.cursor_col.min(self.current_line_chars());
+                } else {
+                    self.clamp_normal_col();
+                }
                 self.dirty = true;
                 YankRegister {
-                    text: removed.join("\n"),
-                    linewise: true,
+                    text: deleted,
+                    linewise: false,
                 }
-            } else {
-                self.delete_line_range(sr, er)
             }
-        } else {
-            let (start, end) = self.visual_char_bounds()?;
-            let (sr, sc) = start;
-            let (er, ec) = end;
-            let deleted = self.extract_visual_char_text(start, end);
-            self.push_undo();
-            if sr == er {
-                if let Some(line) = self.lines.get_mut(sr)
-                    && !line.is_empty()
-                {
-                    let sb = Self::byte_index(line, sc);
-                    let eb = Self::byte_index(line, ec + 1);
-                    line.drain(sb..eb);
+            VisualKind::Block => {
+                let (sr, sc, er, ec) = self.visual_block_bounds()?;
+                let deleted = self.extract_visual_block_text(sr, sc, er, ec);
+                self.push_undo();
+                for row in sr..=er {
+                    let line = &mut self.lines[row];
+                    let len = line.chars().count();
+                    if len > sc {
+                        let sb = Self::byte_index(line, sc);
+                        let eb = Self::byte_index(line, (ec + 1).min(len));
+                        line.drain(sb..eb);
+                    }
                 }
-            } else {
-                let prefix = {
-                    let first = &self.lines[sr];
-                    if first.is_empty() {
-                        String::new()
-                    } else {
-                        first[..Self::byte_index(first, sc)].to_string()
-                    }
-                };
-                let suffix = {
-                    let last = &self.lines[er];
-                    if last.is_empty() {
-                        String::new()
-                    } else {
-                        last[Self::byte_index(last, ec + 1)..].to_string()
-                    }
-                };
-                self.lines[sr] = format!("{prefix}{suffix}");
-                self.lines.drain((sr + 1)..=er);
-            }
-            self.cursor_row = sr;
-            self.cursor_col = sc;
-            if for_change {
-                self.cursor_col = self.cursor_col.min(self.current_line_chars());
-            } else {
-                self.clamp_normal_col();
-            }
-            self.dirty = true;
-            YankRegister {
-                text: deleted,
-                linewise: false,
+                self.cursor_row = sr;
+                self.cursor_col = sc;
+                if for_change {
+                    self.cursor_col = self.cursor_col.min(self.current_line_chars());
+                    let split_b = Self::byte_index(&self.lines[sr], self.cursor_col);
+                    let prefix = self.lines[sr][..split_b].to_string();
+                    let suffix = self.lines[sr][split_b..].to_string();
+                    self.block_insert = Some(BlockInsertState {
+                        start_row: sr,
+                        end_row: er,
+                        insert_col: sc,
+                        prefix,
+                        suffix,
+                    });
+                } else {
+                    self.clamp_normal_col();
+                }
+                self.dirty = true;
+                YankRegister {
+                    text: deleted,
+                    linewise: false,
+                }
             }
         };
         self.visual_anchor = None;
+        self.visual_desired_col = None;
         self.pending_op = None;
         Some(reg)
     }
@@ -2501,8 +2660,9 @@ impl AppState {
             VimMode::Insert => self.handle_vim_insert_key(key),
             VimMode::Command => self.handle_vim_command_key(key),
             VimMode::Search => self.handle_vim_search_key(key),
-            VimMode::Visual => self.handle_vim_visual_key(key, false),
-            VimMode::VisualLine => self.handle_vim_visual_key(key, true),
+            VimMode::Visual => self.handle_vim_visual_key(key, VisualKind::Char),
+            VimMode::VisualLine => self.handle_vim_visual_key(key, VisualKind::Line),
+            VimMode::VisualBlock => self.handle_vim_visual_key(key, VisualKind::Block),
         }
     }
 
@@ -2699,6 +2859,14 @@ impl AppState {
                 self.editor.visual_anchor = Some((self.editor.cursor_row, self.editor.cursor_col));
                 self.mode = AppMode::Edit {
                     vim_mode: VimMode::VisualLine,
+                };
+                self.clear_status();
+            }
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => {
+                self.editor.visual_anchor = Some((self.editor.cursor_row, self.editor.cursor_col));
+                self.editor.visual_desired_col = None;
+                self.mode = AppMode::Edit {
+                    vim_mode: VimMode::VisualBlock,
                 };
                 self.clear_status();
             }
@@ -2907,7 +3075,7 @@ impl AppState {
         }
     }
 
-    fn handle_vim_visual_key(&mut self, key: KeyEvent, linewise: bool) {
+    fn handle_vim_visual_key(&mut self, key: KeyEvent, kind: VisualKind) {
         let code = key.code;
         let mods = key.modifiers;
 
@@ -2919,20 +3087,46 @@ impl AppState {
             return;
         }
 
+        if kind == VisualKind::Block {
+            match (code, mods) {
+                (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                    let want = self.editor.visual_desired_col.unwrap_or(self.editor.cursor_col);
+                    self.editor.visual_desired_col = Some(want);
+                    if self.editor.cursor_row + 1 < self.editor.lines.len() {
+                        self.editor.cursor_row += 1;
+                    }
+                    self.editor.cursor_col = want;
+                    self.editor.clamp_normal_col();
+                    return;
+                }
+                (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                    let want = self.editor.visual_desired_col.unwrap_or(self.editor.cursor_col);
+                    self.editor.visual_desired_col = Some(want);
+                    self.editor.cursor_row = self.editor.cursor_row.saturating_sub(1);
+                    self.editor.cursor_col = want;
+                    self.editor.clamp_normal_col();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.handle_vim_motion_key(code, mods) {
+            self.editor.visual_desired_col = None;
             return;
         }
 
         match (code, mods) {
             (KeyCode::Esc, _) => {
                 self.editor.visual_anchor = None;
+                self.editor.visual_desired_col = None;
                 self.mode = AppMode::Edit {
                     vim_mode: VimMode::Normal,
                 };
                 self.clear_status();
             }
             (KeyCode::Char('v'), KeyModifiers::NONE) => {
-                if !linewise {
+                if kind == VisualKind::Char {
                     self.editor.visual_anchor = None;
                     self.mode = AppMode::Edit {
                         vim_mode: VimMode::Normal,
@@ -2945,7 +3139,7 @@ impl AppState {
                 self.clear_status();
             }
             (KeyCode::Char('V'), _) => {
-                if linewise {
+                if kind == VisualKind::Line {
                     self.editor.visual_anchor = None;
                     self.mode = AppMode::Edit {
                         vim_mode: VimMode::Normal,
@@ -2957,16 +3151,47 @@ impl AppState {
                 }
                 self.clear_status();
             }
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => {
+                if kind == VisualKind::Block {
+                    self.editor.visual_anchor = None;
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Normal,
+                    };
+                } else {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::VisualBlock,
+                    };
+                }
+                self.clear_status();
+            }
+            (KeyCode::Char('I'), _) if kind == VisualKind::Block => {
+                if self.editor.start_block_insert(false) {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Insert,
+                    };
+                    self.clear_status();
+                }
+            }
+            (KeyCode::Char('A'), _) if kind == VisualKind::Block => {
+                if self.editor.start_block_insert(true) {
+                    self.mode = AppMode::Edit {
+                        vim_mode: VimMode::Insert,
+                    };
+                    self.clear_status();
+                }
+            }
             (KeyCode::Char('o'), KeyModifiers::NONE) => {
                 self.editor.swap_visual_anchor();
             }
             (KeyCode::Char('y'), KeyModifiers::NONE) | (KeyCode::Char('Y'), _) => {
-                if let Some(reg) = self.editor.yank_visual(linewise) {
-                    let msg = if linewise {
-                        let count = reg.text.lines().count().max(1);
-                        format!("Yanked {count} line{}", if count == 1 { "" } else { "s" })
-                    } else {
-                        "Yanked selection".to_string()
+                if let Some(reg) = self.editor.yank_visual(kind) {
+                    let msg = match kind {
+                        VisualKind::Line => {
+                            let count = reg.text.lines().count().max(1);
+                            format!("Yanked {count} line{}", if count == 1 { "" } else { "s" })
+                        }
+                        VisualKind::Block => "Yanked block".to_string(),
+                        VisualKind::Char => "Yanked selection".to_string(),
                     };
                     self.yank_register = reg;
                     self.set_status(msg, false);
@@ -2978,7 +3203,7 @@ impl AppState {
             (KeyCode::Char('d'), KeyModifiers::NONE)
             | (KeyCode::Char('x'), KeyModifiers::NONE)
             | (KeyCode::Char('X'), _) => {
-                if let Some(reg) = self.editor.delete_visual(linewise, false) {
+                if let Some(reg) = self.editor.delete_visual(kind, false) {
                     self.yank_register = reg;
                 }
                 self.mode = AppMode::Edit {
@@ -2989,7 +3214,7 @@ impl AppState {
             (KeyCode::Char('c'), KeyModifiers::NONE)
             | (KeyCode::Char('s'), KeyModifiers::NONE)
             | (KeyCode::Char('S'), _) => {
-                if let Some(reg) = self.editor.delete_visual(linewise, true) {
+                if let Some(reg) = self.editor.delete_visual(kind, true) {
                     self.yank_register = reg;
                 }
                 self.mode = AppMode::Edit {
@@ -3010,6 +3235,7 @@ impl AppState {
                 self.save_editor();
             }
             (KeyCode::Esc, _) => {
+                self.editor.finish_block_insert();
                 if self.editor.cursor_col > 0 {
                     self.editor.cursor_col -= 1;
                 }
@@ -5199,5 +5425,118 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(todays_after, vec!["Evening Event", "Date Only Task"]);
+    }
+
+    #[test]
+    fn vim_visual_block_ctrl_q_yank_delete_change_and_insert() {
+        let tmp = TempDir::new("vim_vblock");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/event Demo");
+        app.execute_command_line("/edit");
+
+        app.editor.lines = vec![
+            "alpha".to_string(),
+            "bb".to_string(),
+            "gamma".to_string(),
+            "delta".to_string(),
+        ];
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 1; // 'l'
+
+        // Enter Visual Block with Ctrl+Q, extend across rows 0..=2 and cols 1..=2
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::VisualBlock
+            }
+        );
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('l'))); // col 2
+
+        // Yank block (`y`) — short row `bb` contributes only col 1 (`b`)
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Normal
+            }
+        );
+        assert_eq!(app.yank_register.text, "lp\nb\nam");
+        assert!(!app.yank_register.linewise);
+
+        // Toggle between Visual (`v`) and Visual Block (`Ctrl+q`), then delete block (`d`)
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 1;
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::VisualBlock
+            }
+        );
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('l')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.editor.lines, vec!["aha", "b", "gma", "delta"]);
+
+        // Undo restores all rows at once
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.editor.lines, vec!["alpha", "bb", "gamma", "delta"]);
+
+        // Block `I` inserts prefix on all selected rows where len >= col
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.mode,
+            AppMode::Edit {
+                vim_mode: VimMode::Insert
+            }
+        );
+        type_str(&mut app, "- ");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.editor.lines,
+            vec!["- alpha", "- bb", "- gamma", "delta"]
+        );
+
+        // Block `A` appends after end column (skipping shorter rows)
+        app.handle_key(key(KeyCode::Char('u')));
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        type_str(&mut app, "!");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.editor.lines,
+            vec!["alp!ha", "bb", "gam!ma", "delta"]
+        );
+
+        // Block `c` replaces rectangular selection across rows
+        app.handle_key(key(KeyCode::Char('u')));
+        app.editor.cursor_row = 2;
+        app.editor.cursor_col = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('l'))); // rows 2..=3, cols 1..=2
+        app.handle_key(key(KeyCode::Char('c')));
+        type_str(&mut app, "XX");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.editor.lines,
+            vec!["alpha", "bb", "gXXma", "dXXta"]
+        );
     }
 }
