@@ -12,20 +12,28 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
     let (border_style, title, content) = match &app.mode {
         AppMode::Command => {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
-            let title = if app.is_project_command_input() {
-                let dests = app.project_destinations();
-                if let Some((path, label)) =
-                    dests.get(app.project_dest_selected.min(dests.len().saturating_sub(1)))
+            let title = if let Some((_, leaf_prefix, matches)) = app.active_project_path_completion()
+            {
+                if let Some(name) =
+                    matches.get(app.project_dest_selected.min(matches.len().saturating_sub(1)))
                 {
-                    let display = if path.is_empty() {
-                        label.as_str()
+                    let suffix = if leaf_prefix.is_empty() {
+                        format!("{name}/")
+                    } else if name
+                        .to_lowercase()
+                        .starts_with(&leaf_prefix.to_lowercase())
+                    {
+                        let rest: String = name.chars().skip(leaf_prefix.chars().count()).collect();
+                        format!("{rest}/")
                     } else {
-                        label.rsplit(" > ").next().unwrap_or(label.as_str())
+                        String::new()
                     };
-                    spans.push(Span::styled(
-                        format!("  {display}"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    if !suffix.is_empty() {
+                        spans.push(Span::styled(
+                            suffix,
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
                 }
                 " Command "
             } else {
@@ -211,16 +219,18 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
     }
 
     if app.is_project_command_input() {
-        let dests = app.project_destinations();
-        let selected = app.project_dest_selected.min(dests.len().saturating_sub(1));
-        let content_rows = (dests.len().max(1) as u16).min(10);
+        let Some((_, _, matches)) = app.active_project_path_completion() else {
+            return;
+        };
+        let selected = app.project_dest_selected.min(matches.len().saturating_sub(1));
+        let content_rows = (matches.len().max(1) as u16).min(10);
         let height = content_rows + 2;
         if command_area.y < height {
             return;
         }
-        let max_label = dests
+        let max_label = matches
             .iter()
-            .map(|(_, l)| l.chars().count())
+            .map(|name| name.chars().count() + 1)
             .max()
             .unwrap_or(0);
         let width = ((max_label + 4) as u16)
@@ -228,10 +238,10 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
             .min(command_area.width.min(68));
         let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
 
-        let items: Vec<ListItem> = dests
+        let items: Vec<ListItem> = matches
             .iter()
             .enumerate()
-            .map(|(idx, (_, label))| {
+            .map(|(idx, name)| {
                 let is_sel = idx == selected;
                 let style = if is_sel {
                     Style::default()
@@ -240,7 +250,7 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
                 } else {
                     Style::default().fg(Color::Gray)
                 };
-                ListItem::new(Line::from(Span::styled(format!(" {label} "), style)))
+                ListItem::new(Line::from(Span::styled(format!(" {name}/ "), style)))
             })
             .collect();
 

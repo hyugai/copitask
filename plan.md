@@ -28,11 +28,18 @@
                 - docs
 
     - project can be nester under another
-        - pop-up window
-            - minimalism
         - inline suggestion
+            - pop-up window
+                - minimalism
+                - matches only
+                - Tab/Shift-Tab: moving backward/forward
+
             - show only the matching name (no placeholders)
-            - Tab/Shift-Tab: moving backward/forward
+
+            - expected behavior
+                - /project abc
+                    - popup will show matches while typing (not display all levels, only 1, like abcdel/)
+                    - `Enter` means to use the selection
 
 - metadata as a editable markdown file in a right-sided panel
     - Vim is the main editor

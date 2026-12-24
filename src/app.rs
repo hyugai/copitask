@@ -2121,7 +2121,7 @@ impl AppState {
         self.command_input = initial.to_string();
         self.command_cursor = self.command_input.chars().count();
         self.command_selected = 0;
-        self.project_dest_selected = self.default_project_dest_index();
+        self.project_dest_selected = 0;
         self.clear_status();
     }
 
@@ -2134,34 +2134,79 @@ impl AppState {
         cmd.eq_ignore_ascii_case("/project")
     }
 
-    /// Returns `(path, display_label)` options for nesting `/project <names>`, starting with root.
-    pub fn project_destinations(&self) -> Vec<(Vec<String>, String)> {
-        let selected_proj: Option<&[String]> = match self.selected_entity() {
-            Some(EntityRef::Project { path }) => Some(path.as_slice()),
-            Some(EntityRef::Task {
-                owner: TaskOwner::Project(path),
-                ..
-            }) => Some(path.as_slice()),
-            _ => None,
-        };
-        let mut out = vec![(Vec::new(), "projects".to_string())];
-        collect_project_destinations(&[], &self.data.projects, "", selected_proj, &mut out);
-        out
+    /// Resolves a sequence of project path segments (matching `slug` or `name` case-insensitively)
+    /// against `self.data.projects`, returning canonical slugs if every segment exists.
+    fn resolve_project_path(&self, segments: &[&str]) -> Option<Vec<String>> {
+        let mut current: &[ProjectItem] = &self.data.projects;
+        let mut resolved = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let found = current
+                .iter()
+                .find(|p| p.slug.eq_ignore_ascii_case(seg) || p.name.eq_ignore_ascii_case(seg))?;
+            resolved.push(found.slug.clone());
+            current = &found.projects;
+        }
+        Some(resolved)
     }
 
-    fn default_project_dest_index(&self) -> usize {
-        let target: Vec<String> = match self.selected_entity() {
-            Some(EntityRef::Project { path }) => path.clone(),
-            Some(EntityRef::Task {
-                owner: TaskOwner::Project(path),
-                ..
-            }) => path.clone(),
-            _ => Vec::new(),
-        };
-        self.project_destinations()
+    /// Returns `(replace_start_byte, leaf_prefix, matching_names)` for single-level
+    /// shell-style path completion on the active comma-separated segment of `/project <path>`.
+    /// Returns `None` when not in `/project <path>`, when a parent segment does not exist,
+    /// or when there are zero matching child projects at the current level.
+    pub fn active_project_path_completion(&self) -> Option<(usize, String, Vec<String>)> {
+        let lead_ws = self.command_input.len() - self.command_input.trim_start().len();
+        let trimmed = &self.command_input[lead_ws..];
+        let (cmd, after_cmd) = trimmed.split_once(char::is_whitespace)?;
+        if !cmd.eq_ignore_ascii_case("/project") {
+            return None;
+        }
+        let args_offset = lead_ws + trimmed.len() - after_cmd.len();
+        let args = &self.command_input[args_offset..];
+        let seg_rel = args.rfind(',').map(|i| i + 1).unwrap_or(0);
+        let seg_raw = &args[seg_rel..];
+        let seg_lead_ws = seg_raw.len() - seg_raw.trim_start().len();
+        let seg_offset = args_offset + seg_rel + seg_lead_ws;
+        let seg = &self.command_input[seg_offset..];
+
+        let (replace_start, parent_segments, leaf_prefix): (usize, Vec<&str>, &str) =
+            if let Some(slash_idx) = seg.rfind('/') {
+                let parent_part = &seg[..slash_idx];
+                let segs: Vec<&str> = parent_part
+                    .split('/')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (seg_offset + slash_idx + 1, segs, &seg[slash_idx + 1..])
+            } else {
+                (seg_offset, Vec::new(), seg)
+            };
+
+        let mut children: &[ProjectItem] = &self.data.projects;
+        for parent in &parent_segments {
+            let found = children.iter().find(|p| {
+                p.slug.eq_ignore_ascii_case(parent) || p.name.eq_ignore_ascii_case(parent)
+            })?;
+            children = &found.projects;
+        }
+
+        let leaf_lower = leaf_prefix.to_lowercase();
+        let mut matches: Vec<String> = children
             .iter()
-            .position(|(p, _)| p == &target)
-            .unwrap_or(0)
+            .filter(|p| !p.done)
+            .filter(|p| {
+                leaf_lower.is_empty()
+                    || p.name.to_lowercase().starts_with(&leaf_lower)
+                    || p.slug.to_lowercase().starts_with(&leaf_lower)
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        matches.sort_by_key(|name| name.to_lowercase());
+
+        if matches.is_empty() {
+            None
+        } else {
+            Some((replace_start, leaf_prefix.to_string(), matches))
+        }
     }
 
     fn yank_selected_details(&mut self) {
@@ -2350,7 +2395,6 @@ impl AppState {
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) {
-        let was_project_cmd = self.is_project_command_input();
         let mut input_changed = false;
 
         match key.code {
@@ -2358,6 +2402,7 @@ impl AppState {
                 self.command_input.clear();
                 self.command_cursor = 0;
                 self.command_selected = 0;
+                self.project_dest_selected = 0;
                 self.mode = self.focus_mode();
                 return;
             }
@@ -2373,34 +2418,34 @@ impl AppState {
                         self.command_input = format!("{} ", spec.name);
                         self.command_cursor = self.command_input.chars().count();
                         self.command_selected = 0;
-                        if self.is_project_command_input() {
-                            self.project_dest_selected = self.default_project_dest_index();
-                        }
+                        self.project_dest_selected = 0;
                         return;
                     }
                 }
-                let dest_override = if self.is_project_command_input() {
-                    let dests = self.project_destinations();
-                    dests
-                        .get(self.project_dest_selected.min(dests.len().saturating_sub(1)))
-                        .map(|(p, _)| p.clone())
-                } else {
-                    None
-                };
-                let raw = self.command_input.clone();
-                self.command_input.clear();
+                // If a single-level path completion is active, Enter ONLY fills `<name>/` (does not create)
+                if let Some((replace_start, _, matches)) = self.active_project_path_completion()
+                    && let Some(name) =
+                        matches.get(self.project_dest_selected.min(matches.len().saturating_sub(1)))
+                {
+                    self.command_input.truncate(replace_start);
+                    self.command_input.push_str(name);
+                    self.command_input.push('/');
+                    self.command_cursor = self.command_input.chars().count();
+                    self.project_dest_selected = 0;
+                    return;
+                }
+                let raw = std::mem::take(&mut self.command_input);
                 self.command_cursor = 0;
                 self.command_selected = 0;
+                self.project_dest_selected = 0;
                 self.mode = self.focus_mode();
-                self.execute_command_line_with_project_dest(&raw, dest_override);
+                self.execute_command_line(&raw);
                 return;
             }
             KeyCode::Tab => {
-                if self.is_project_command_input() {
-                    let len = self.project_destinations().len();
-                    if len > 0 {
-                        self.project_dest_selected = (self.project_dest_selected + 1) % len;
-                    }
+                if let Some((_, _, matches)) = self.active_project_path_completion() {
+                    let len = matches.len();
+                    self.project_dest_selected = (self.project_dest_selected + 1) % len;
                 } else {
                     let len = matching_commands(&self.command_input).len();
                     if len > 0 {
@@ -2409,11 +2454,9 @@ impl AppState {
                 }
             }
             KeyCode::BackTab => {
-                if self.is_project_command_input() {
-                    let len = self.project_destinations().len();
-                    if len > 0 {
-                        self.project_dest_selected = (self.project_dest_selected + len - 1) % len;
-                    }
+                if let Some((_, _, matches)) = self.active_project_path_completion() {
+                    let len = matches.len();
+                    self.project_dest_selected = (self.project_dest_selected + len - 1) % len;
                 } else {
                     let len = matching_commands(&self.command_input).len();
                     if len > 0 {
@@ -2461,22 +2504,11 @@ impl AppState {
 
         if input_changed {
             self.command_selected = 0;
-            if !was_project_cmd && self.is_project_command_input() {
-                self.project_dest_selected = self.default_project_dest_index();
-            }
+            self.project_dest_selected = 0;
         }
     }
 
-    #[cfg(test)]
     pub fn execute_command_line(&mut self, raw: &str) {
-        self.execute_command_line_with_project_dest(raw, None);
-    }
-
-    fn execute_command_line_with_project_dest(
-        &mut self,
-        raw: &str,
-        project_dest_override: Option<Vec<String>>,
-    ) {
         let parsed = match parse_command(raw) {
             Ok(cmd) => cmd,
             Err(err) => {
@@ -2486,38 +2518,81 @@ impl AppState {
         };
 
         match parsed {
-            ParsedCommand::Project(names) => {
+            ParsedCommand::Project(entries) => {
                 if self.is_in_overdue_section() {
                     self.set_status("Cannot create projects, events, or tasks in Overdue", true);
                     return;
                 }
-                let parent_path: Vec<String> = match project_dest_override {
-                    Some(path) => path,
-                    None => match self.selected_entity() {
-                        Some(EntityRef::Project { path }) => path.clone(),
-                        Some(EntityRef::Task {
-                            owner: TaskOwner::Project(path),
-                            ..
-                        }) => path.clone(),
-                        _ => Vec::new(),
-                    },
-                };
-                self.create_batch(
-                    &names,
-                    "project",
-                    |storage, name| storage.create_project_in(&parent_path, name),
-                    |expanded, entity| {
-                        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                        if let EntityRef::Project { path } = entity {
-                            for len in 1..=path.len() {
-                                expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                                    path: path[..len].to_vec(),
-                                }));
-                            }
+                let mut resolved_targets = Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    let entry = entry.trim();
+                    let (parent_path, leaf_name) = if let Some((parent_str, leaf_raw)) =
+                        entry.rsplit_once('/')
+                    {
+                        let leaf = leaf_raw.trim();
+                        if leaf.is_empty() {
+                            self.set_status("Project name cannot be empty", true);
+                            return;
                         }
-                    },
-                    |entity| TreeNodeId::Entity(entity.clone()),
-                );
+                        let parent_segs: Vec<&str> = parent_str
+                            .split('/')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let Some(path) = self.resolve_project_path(&parent_segs) else {
+                            self.set_status(
+                                format!("Parent project \"{}\" not found", parent_str.trim()),
+                                true,
+                            );
+                            return;
+                        };
+                        (path, leaf.to_string())
+                    } else {
+                        (Vec::new(), entry.to_string())
+                    };
+                    resolved_targets.push((parent_path, leaf_name));
+                }
+
+                let mut created = Vec::with_capacity(resolved_targets.len());
+                for (parent_path, leaf_name) in &resolved_targets {
+                    match self.storage.create_project_in(parent_path, leaf_name) {
+                        Ok(entity) => {
+                            self.expanded
+                                .insert(TreeNodeId::Section(SectionKind::Projects));
+                            if let EntityRef::Project { path } = &entity {
+                                for len in 1..=path.len() {
+                                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+                                        path: path[..len].to_vec(),
+                                    }));
+                                }
+                            }
+                            created.push(entity);
+                        }
+                        Err(err) => {
+                            if let Some(last) = created.last() {
+                                let _ = self.reload_from_disk(Some(TreeNodeId::Entity(last.clone())));
+                            }
+                            self.set_status(err.to_string(), true);
+                            return;
+                        }
+                    }
+                }
+
+                let Some(last) = created.last() else {
+                    return;
+                };
+                if let Err(err) = self.reload_from_disk(Some(TreeNodeId::Entity(last.clone()))) {
+                    self.set_status(format!("Created project, reload failed: {err}"), true);
+                    return;
+                }
+                self.panel_mode = PanelMode::Hidden;
+                self.mode = AppMode::Normal;
+                self.sync.notify_local_change();
+                if entries.len() == 1 {
+                    self.set_status(format!("Created project \"{}\"", entries[0]), false);
+                } else {
+                    self.set_status(format!("Created {} projects", entries.len()), false);
+                }
             }
             ParsedCommand::Event(names) => {
                 if self.is_in_overdue_section() {
@@ -3747,30 +3822,6 @@ fn subseq_score(query: &[char], target: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn collect_project_destinations(
-    parent_path: &[String],
-    projects: &[ProjectItem],
-    base_crumb: &str,
-    selected_proj: Option<&[String]>,
-    out: &mut Vec<(Vec<String>, String)>,
-) {
-    for project in projects {
-        let mut path = parent_path.to_vec();
-        path.push(project.slug.clone());
-        let selected_inside = selected_proj.is_some_and(|sp| sp.starts_with(&path));
-        if project.done && !selected_inside {
-            continue;
-        }
-        let crumb = if base_crumb.is_empty() {
-            project.name.clone()
-        } else {
-            format!("{base_crumb} > {}", project.name)
-        };
-        out.push((path.clone(), crumb.clone()));
-        collect_project_destinations(&path, &project.projects, &crumb, selected_proj, out);
-    }
 }
 
 fn collect_fuzzy_project_matches(
@@ -5785,10 +5836,10 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         let mut app = AppState::load_with_date(storage, today).unwrap();
 
-        // Create parent project, then nested sub-project, then sibling sub-project
+        // Create parent project, then nested sub-projects using explicit paths
         app.execute_command_line("/project Parent");
         assert_eq!(app.target_breadcrumb(), "projects > Parent");
-        app.execute_command_line("/project Child A, Child B");
+        app.execute_command_line("/project Parent/Child A, Parent/Child B");
         assert_eq!(app.target_breadcrumb(), "projects > Parent > Child B");
 
         // Create task inside Child B -> undated symlink appears at root of `projects`
@@ -5803,8 +5854,8 @@ mod tests {
                 && r.name == "Sub Undated"
         }));
 
-        // Creating a project while a nested project's task is selected nests inside Child B
-        app.execute_command_line("/project Grandchild");
+        // Creating a grandchild project explicitly by path nests inside Child B
+        app.execute_command_line("/project Parent/Child B/Grandchild");
         assert_eq!(
             app.target_breadcrumb(),
             "projects > Parent > Child B > Grandchild"
@@ -5893,41 +5944,84 @@ mod tests {
         assert_eq!(app.command_input, "/del ");
         app.handle_key(key(KeyCode::Esc));
 
-        // Create Parent > Child, then use `/project ` destination picker to create RootProj at root
+        // Create Parent > Child > Grandchild, plus Alpha at root
         app.execute_command_line("/project Parent");
-        app.execute_command_line("/project Child");
-        assert_eq!(app.target_breadcrumb(), "projects > Parent > Child");
+        app.execute_command_line("/project Parent/Child");
+        app.execute_command_line("/project Parent/Child/Grandchild");
+        app.execute_command_line("/project Alpha");
+        assert_eq!(app.target_breadcrumb(), "projects > Alpha");
 
+        // Typing `/project par` completes 1 level only (`Parent`, NOT `Child` or `Grandchild`)
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project par");
+        let (replace_start, leaf, matches) = app.active_project_path_completion().unwrap();
+        assert_eq!(&app.command_input[replace_start..], "par");
+        assert_eq!(leaf, "par");
+        assert_eq!(matches, vec!["Parent"]);
+
+        // Enter ONLY fills `Parent/` and stays in Command mode (does not create yet)
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_input, "/project Parent/");
+
+        // Next level shows direct child only (`Child`, NOT `Grandchild`)
+        let (_, leaf, matches) = app.active_project_path_completion().unwrap();
+        assert_eq!(leaf, "");
+        assert_eq!(matches, vec!["Child"]);
+
+        // Enter drills into `/project Parent/Child/`
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/project Parent/Child/");
+        let (_, _, matches) = app.active_project_path_completion().unwrap();
+        assert_eq!(matches, vec!["Grandchild"]);
+
+        // Typing a non-matching leaf hides completion; Enter creates inside Parent/Child
+        type_str(&mut app, "LeafNew");
+        assert!(app.active_project_path_completion().is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child > LeafNew"
+        );
+
+        // Plain `/project BrandNew` (no `/`, no match) creates at root
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project BrandNew");
+        assert!(app.active_project_path_completion().is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.target_breadcrumb(), "projects > BrandNew");
+
+        // Tab / BackTab cycle forward / backward across root matches on `/project `
         app.handle_key(key(KeyCode::Char('/')));
         type_str(&mut app, "project ");
-        assert!(app.is_project_command_input());
-        // Destinations: [0] projects, [1] Parent, [2] Parent > Child
-        let dests = app.project_destinations();
-        assert_eq!(dests.len(), 3);
-        assert_eq!(app.project_dest_selected, 2); // defaults to currently selected Child
-
-        // Tab wraps to root (0); BackTab wraps back to Child (2)
+        let (_, _, matches) = app.active_project_path_completion().unwrap();
+        assert_eq!(matches, vec!["Alpha", "BrandNew", "Parent"]);
+        assert_eq!(app.project_dest_selected, 0);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.project_dest_selected, 1);
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.project_dest_selected, 0);
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.project_dest_selected, 2);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.project_dest_selected, 0);
-
-        type_str(&mut app, "RootProj");
+        assert_eq!(app.project_dest_selected, 2); // wraps to Parent
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.target_breadcrumb(), "projects > RootProj");
-        assert!(app.find_project(&["rootproj".to_string()]).is_some());
+        assert_eq!(app.command_input, "/project Parent/");
+        app.handle_key(key(KeyCode::Esc));
 
-        // From RootProj, cycle destination to `projects > Parent` and create nested Sibling
-        app.handle_key(key(KeyCode::Char('/')));
-        type_str(&mut app, "project Sibling");
-        // Destinations: [0] root, [1] Parent, [2] Parent > Child, [3] RootProj (default)
-        assert_eq!(app.project_dest_selected, 3);
-        app.handle_key(key(KeyCode::BackTab)); // 2
-        app.handle_key(key(KeyCode::BackTab)); // 1 (projects > Parent)
-        assert_eq!(app.project_dest_selected, 1);
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.target_breadcrumb(), "projects > Parent > Sibling");
+        // Batch create inside Parent using explicit paths
+        app.execute_command_line("/project Parent/Sub1, Parent/Sub2");
+        assert_eq!(app.target_breadcrumb(), "projects > Parent > Sub2");
+        assert!(
+            app.find_project(&["parent".to_string(), "sub1".to_string()])
+                .is_some()
+        );
+
+        // Unknown parent path reports an error without creating anything
+        app.execute_command_line("/project Missing/Nope");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("not found"))
+        );
     }
 }

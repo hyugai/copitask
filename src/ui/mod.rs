@@ -941,28 +941,65 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(storage, today).unwrap();
-        app.execute_command_line("/project Parent");
+        app.execute_command_line("/project abcdel");
+        app.execute_command_line("/project abcdel/sub");
 
+        // Typing `/project ab` shows single-level match `abcdel/` and inline `cdel/` suffix
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        for ch in "project NewSub".chars() {
+        for ch in "project ab".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
-        let screen = buffer_text(&terminal);
-        assert!(screen.contains("Destination"));
-        assert!(screen.contains("project NewSub  Parent"));
-        assert!(!screen.contains("→"));
-        assert!(!screen.contains("(root)"));
-        assert!(screen.contains(" projects "));
-        assert!(screen.contains(" Parent "));
+        let fbuf = terminal.backend().buffer();
+        let popup_top = (0..17)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| fbuf[(x, y)].symbol()).collect();
+                line.contains("Destination")
+            })
+            .unwrap();
+        let popup_body: String = (popup_top + 1..16)
+            .map(|y| (0..30).map(|x| fbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(popup_body.contains(" abcdel/ "));
+        assert!(!popup_body.contains("sub"));
+        assert!(!popup_body.contains("projects"));
 
-        // Tab cycles to root and updates inline suggestion to matching name only
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        // Verify inline completion suffix `cdel/` is rendered in DarkGray
+        let cmd_row = 18;
+        let cmd_line: String = (0..40).map(|x| fbuf[(x, cmd_row)].symbol()).collect();
+        assert!(cmd_line.contains("/project abcdel/"));
+        let typed_end_byte = cmd_line.find("/project ab").unwrap() + "/project ab".len();
+        let typed_end_x = cmd_line[..typed_end_byte].chars().count() as u16;
+        assert_eq!(fbuf[(typed_end_x, cmd_row)].symbol(), "c");
+        assert_eq!(fbuf[(typed_end_x, cmd_row)].fg, Color::DarkGray);
+
+        // Enter fills `/project abcdel/` and shows only direct child `sub/`
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.command_input, "/project abcdel/");
         terminal.draw(|f| render(f, &mut app)).unwrap();
-        let root_screen = buffer_text(&terminal);
-        assert!(root_screen.contains("project NewSub  projects"));
-        assert!(!root_screen.contains("(root)"));
+        let fbuf = terminal.backend().buffer();
+        let popup_top = (0..17)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| fbuf[(x, y)].symbol()).collect();
+                line.contains("Destination")
+            })
+            .unwrap();
+        let popup_body: String = (popup_top + 1..16)
+            .map(|y| (0..30).map(|x| fbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(popup_body.contains(" sub/ "));
+        assert!(!popup_body.contains("abcdel/"));
+
+        // Typing a non-matching child hides both Destination and Commands popups
+        for ch in "zzz".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(!screen.contains("Destination"));
+        assert!(!screen.contains("Commands"));
     }
 }
