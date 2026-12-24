@@ -2144,14 +2144,8 @@ impl AppState {
             }) => Some(path.as_slice()),
             _ => None,
         };
-        let mut out = vec![(Vec::new(), "projects (root)".to_string())];
-        collect_project_destinations(
-            &[],
-            &self.data.projects,
-            "projects",
-            selected_proj,
-            &mut out,
-        );
+        let mut out = vec![(Vec::new(), "projects".to_string())];
+        collect_project_destinations(&[], &self.data.projects, "", selected_proj, &mut out);
         out
     }
 
@@ -3769,7 +3763,11 @@ fn collect_project_destinations(
         if project.done && !selected_inside {
             continue;
         }
-        let crumb = format!("{base_crumb} > {}", project.name);
+        let crumb = if base_crumb.is_empty() {
+            project.name.clone()
+        } else {
+            format!("{base_crumb} > {}", project.name)
+        };
         out.push((path.clone(), crumb.clone()));
         collect_project_destinations(&path, &project.projects, &crumb, selected_proj, out);
     }
@@ -5903,7 +5901,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('/')));
         type_str(&mut app, "project ");
         assert!(app.is_project_command_input());
-        // Destinations: [0] projects (root), [1] projects > Parent, [2] projects > Parent > Child
+        // Destinations: [0] projects, [1] Parent, [2] Parent > Child
         let dests = app.project_destinations();
         assert_eq!(dests.len(), 3);
         assert_eq!(app.project_dest_selected, 2); // defaults to currently selected Child

@@ -2,8 +2,11 @@ pub mod auth;
 pub mod gdrive;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +22,8 @@ use gdrive::{DriveBackend, GoogleDriveClient, RemoteFile};
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(1500);
 const PERIODIC_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MANIFEST_FILENAME: &str = ".sync_manifest.json";
+const LOCK_FILENAME: &str = ".sync.lock";
+const CLI_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncStatus {
@@ -69,15 +74,26 @@ pub struct SyncHandle {
     cmd_tx: Sender<SyncCommand>,
     event_rx: Receiver<SyncEvent>,
     worker: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    dirty_gen: Arc<AtomicU64>,
+    synced_gen: Arc<AtomicU64>,
+    signed_in: bool,
 }
 
 impl SyncHandle {
     pub fn spawn(data_dir: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SyncCommand>();
         let (event_tx, event_rx) = mpsc::channel::<SyncEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dirty_gen = Arc::new(AtomicU64::new(0));
+        let synced_gen = Arc::new(AtomicU64::new(0));
+        let signed_in = AuthStore::default_store().is_some_and(|a| a.is_signed_in());
 
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_dirty = Arc::clone(&dirty_gen);
+        let worker_synced = Arc::clone(&synced_gen);
         let worker = thread::spawn(move || {
-            run_sync_worker(data_dir, cmd_rx, event_tx);
+            run_sync_worker(data_dir, cmd_rx, event_tx, worker_cancel, worker_dirty, worker_synced);
         });
 
         // Implicit initial sync on startup
@@ -87,6 +103,10 @@ impl SyncHandle {
             cmd_tx,
             event_rx,
             worker: Some(worker),
+            cancel,
+            dirty_gen,
+            synced_gen,
+            signed_in,
         }
     }
 
@@ -97,10 +117,15 @@ impl SyncHandle {
             cmd_tx,
             event_rx,
             worker: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dirty_gen: Arc::new(AtomicU64::new(0)),
+            synced_gen: Arc::new(AtomicU64::new(0)),
+            signed_in: false,
         }
     }
 
     pub fn notify_local_change(&self) {
+        self.dirty_gen.fetch_add(1, Ordering::Release);
         let _ = self.cmd_tx.send(SyncCommand::TriggerDebounced);
     }
 
@@ -120,17 +145,73 @@ impl SyncHandle {
         events
     }
 
-    pub fn shutdown(&mut self) {
+    /// Signals the worker to cancel cooperatively without blocking the terminal teardown.
+    /// Returns `true` when a detached background `copitask sync` should finish syncing.
+    pub fn request_shutdown_for_exit(&mut self, was_syncing: bool, current_status: &SyncStatus) -> bool {
+        self.cancel.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(SyncCommand::Shutdown);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        let has_unsynced_changes =
+            self.dirty_gen.load(Ordering::Acquire) > self.synced_gen.load(Ordering::Acquire);
+        let is_signed_in = self.signed_in || !matches!(current_status, SyncStatus::LocalOnly);
+        self.worker.is_some() && is_signed_in && (was_syncing || has_unsynced_changes)
     }
 }
 
 impl Drop for SyncHandle {
     fn drop(&mut self) {
-        self.shutdown();
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(SyncCommand::Shutdown);
+        // Intentionally do not block on `join()` so quitting or unwinding never freezes the terminal.
+    }
+}
+
+/// Spawns a detached `copitask --data-dir <data_dir> sync` subprocess to complete syncing
+/// after the TUI has already restored the terminal and exited.
+pub fn spawn_detached_sync(data_dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("sync")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let _ = cmd.spawn();
+}
+
+struct SyncLock(File);
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_sync_lock(data_dir: &Path, max_wait: Duration) -> Option<SyncLock> {
+    let lock_path = data_dir.join(LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(SyncLock(file)),
+            Err(_) if start.elapsed() < max_wait => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -141,7 +222,14 @@ fn build_http_client() -> Result<Client> {
         .context("failed to build HTTP client")
 }
 
-fn run_sync_worker(data_dir: PathBuf, cmd_rx: Receiver<SyncCommand>, event_tx: Sender<SyncEvent>) {
+fn run_sync_worker(
+    data_dir: PathBuf,
+    cmd_rx: Receiver<SyncCommand>,
+    event_tx: Sender<SyncEvent>,
+    cancel: Arc<AtomicBool>,
+    dirty_gen: Arc<AtomicU64>,
+    synced_gen: Arc<AtomicU64>,
+) {
     let Some(auth) = AuthStore::default_store() else {
         let _ = event_tx.send(SyncEvent::Status(SyncStatus::LocalOnly));
         return;
@@ -230,10 +318,6 @@ fn run_sync_worker(data_dir: PathBuf, cmd_rx: Receiver<SyncCommand>, event_tx: S
                 }
             }
             Ok(SyncCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                if pending_at.is_some() && auth.is_signed_in() {
-                    let mut drive = GoogleDriveClient::new(client.clone(), auth.clone());
-                    let _ = sync_once(&data_dir, &mut drive);
-                }
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -244,16 +328,26 @@ fn run_sync_worker(data_dir: PathBuf, cmd_rx: Receiver<SyncCommand>, event_tx: S
             }
         }
 
-        if run_sync_now {
+        if run_sync_now && !cancel.load(Ordering::Acquire) {
             if !auth.is_signed_in() {
                 let _ = event_tx.send(SyncEvent::Status(SyncStatus::LocalOnly));
                 last_sync = Instant::now();
                 continue;
             }
+            let Some(_lock) = acquire_sync_lock(&data_dir, Duration::ZERO) else {
+                // Another copitask / detached sync process is already running.
+                last_sync = Instant::now();
+                continue;
+            };
+            let gen_at_start = dirty_gen.load(Ordering::Acquire);
             let _ = event_tx.send(SyncEvent::Status(SyncStatus::Syncing));
             let mut drive = GoogleDriveClient::new(client.clone(), auth.clone());
-            match sync_once(&data_dir, &mut drive) {
+            match sync_once_cancellable(&data_dir, &mut drive, &cancel) {
                 Ok(stats) => {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    synced_gen.store(gen_at_start, Ordering::Release);
                     let _ = event_tx.send(SyncEvent::Status(SyncStatus::Synced));
                     if stats.pulled > 0 || stats.conflicts > 0 {
                         let _ = event_tx.send(SyncEvent::PulledUpdates {
@@ -263,6 +357,9 @@ fn run_sync_worker(data_dir: PathBuf, cmd_rx: Receiver<SyncCommand>, event_tx: S
                     }
                 }
                 Err(err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
                     let _ = event_tx.send(SyncEvent::Status(SyncStatus::Offline(err.to_string())));
                 }
             }
@@ -284,7 +381,7 @@ pub fn cli_login(data_dir: &Path) -> Result<()> {
     fs::create_dir_all(data_dir.join("events"))?;
     fs::create_dir_all(data_dir.join("projects"))?;
     let mut drive = GoogleDriveClient::new(client, auth);
-    match sync_once(data_dir, &mut drive) {
+    match sync_once_cancellable(data_dir, &mut drive, &AtomicBool::new(false)) {
         Ok(stats) => {
             println!(
                 "Initial sync complete (pulled: {}, pushed: {}, conflicts: {}).",
@@ -315,13 +412,26 @@ pub fn cli_sync(data_dir: &Path) -> Result<SyncStats> {
     if !auth.is_signed_in() {
         anyhow::bail!("Not signed in to Google Drive. Run `copitask login` first.");
     }
+    let _lock = acquire_sync_lock(data_dir, CLI_LOCK_WAIT)
+        .context("another copitask sync is still running")?;
     let client = build_http_client()?;
     let mut drive = GoogleDriveClient::new(client, auth);
-    sync_once(data_dir, &mut drive)
+    sync_once_cancellable(data_dir, &mut drive, &AtomicBool::new(false))
 }
 
 /// Performs one two-way sync pass between `data_dir` and `backend` using `.sync_manifest.json`.
+#[cfg(test)]
 pub fn sync_once(data_dir: &Path, backend: &mut dyn DriveBackend) -> Result<SyncStats> {
+    sync_once_cancellable(data_dir, backend, &AtomicBool::new(false))
+}
+
+/// Performs one two-way sync pass, stopping cleanly between files when `cancel` is set
+/// and saving completed manifest entries atomically before returning.
+pub fn sync_once_cancellable(
+    data_dir: &Path,
+    backend: &mut dyn DriveBackend,
+    cancel: &AtomicBool,
+) -> Result<SyncStats> {
     fs::create_dir_all(data_dir.join("events"))?;
     fs::create_dir_all(data_dir.join("projects"))?;
 
@@ -341,6 +451,10 @@ pub fn sync_once(data_dir: &Path, backend: &mut dyn DriveBackend) -> Result<Sync
     let mut stats = SyncStats::default();
 
     for rel in all_paths {
+        if cancel.load(Ordering::Acquire) {
+            save_manifest(data_dir, &manifest)?;
+            return Ok(stats);
+        }
         let local = local_files.get(&rel);
         let remote = remote_files.get(&rel);
         let prev = manifest.entries.get(&rel).cloned();
@@ -534,8 +648,10 @@ fn load_manifest(data_dir: &Path) -> Result<SyncManifest> {
 
 fn save_manifest(data_dir: &Path, manifest: &SyncManifest) -> Result<()> {
     let path = data_dir.join(MANIFEST_FILENAME);
+    let tmp_path = data_dir.join(format!("{MANIFEST_FILENAME}.tmp"));
     let json = serde_json::to_string_pretty(manifest)?;
-    fs::write(&path, json).with_context(|| format!("failed to write {}", path.display()))?;
+    fs::write(&tmp_path, json).with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &path).with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
@@ -808,5 +924,37 @@ mod tests {
             fs::read(tmp.path.join("projects/web/_project.md")).unwrap(),
             b"remote v2"
         );
+    }
+
+    #[test]
+    fn cancel_flag_stops_sync_and_saves_manifest_and_lock_is_exclusive() {
+        let tmp = TempDir::new("sync_cancel_lock");
+        let mut drive = MockDriveBackend::default();
+        fs::create_dir_all(tmp.path.join("events")).unwrap();
+        fs::create_dir_all(tmp.path.join("projects")).unwrap();
+        write_local_file(&tmp.path, "events/a.md", b"a").unwrap();
+        write_local_file(&tmp.path, "events/b.md", b"b").unwrap();
+
+        // Pre-canceled sync skips uploading files and writes valid manifest without crashing
+        let cancel = AtomicBool::new(true);
+        let stats = sync_once_cancellable(&tmp.path, &mut drive, &cancel).unwrap();
+        assert_eq!(stats.pushed, 0);
+        assert_eq!(stats.pulled, 0);
+        assert!(drive.files.is_empty());
+        assert!(tmp.path.join(MANIFEST_FILENAME).is_file());
+
+        // Lockfile prevents overlapping sync passes until dropped
+        let lock1 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        assert!(lock1.is_some());
+        let lock2 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        assert!(lock2.is_none());
+        drop(lock1);
+        let lock3 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        assert!(lock3.is_some());
+
+        // request_shutdown_for_exit returns false for inert / LocalOnly handle
+        let mut inert = SyncHandle::inert();
+        inert.notify_local_change();
+        assert!(!inert.request_shutdown_for_exit(true, &SyncStatus::LocalOnly));
     }
 }

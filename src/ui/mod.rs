@@ -372,7 +372,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let suggest_screen = buffer_text(&terminal);
         assert!(suggest_screen.contains("/details"));
-        assert!(suggest_screen.contains("> /details"));
+        assert!(!suggest_screen.contains("<names>"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Expand events so fallback selection after /done lands on canonical Design Sync
@@ -951,16 +951,18 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("Project Destination (Tab/S-Tab)"));
-        assert!(screen.contains("→ projects > Parent"));
-        assert!(screen.contains("projects (root)"));
-        assert!(screen.contains("> projects > Parent"));
+        assert!(screen.contains("Destination"));
+        assert!(screen.contains("project NewSub  Parent"));
+        assert!(!screen.contains("→"));
+        assert!(!screen.contains("(root)"));
+        assert!(screen.contains(" projects "));
+        assert!(screen.contains(" Parent "));
 
-        // Tab cycles to root and updates both inline hint and popup highlight
+        // Tab cycles to root and updates inline suggestion to matching name only
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let root_screen = buffer_text(&terminal);
-        assert!(root_screen.contains("→ projects (root)"));
-        assert!(root_screen.contains("> projects (root)"));
+        assert!(root_screen.contains("project NewSub  projects"));
+        assert!(!root_screen.contains("(root)"));
     }
 }

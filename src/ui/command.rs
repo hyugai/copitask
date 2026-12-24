@@ -14,15 +14,20 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
             let title = if app.is_project_command_input() {
                 let dests = app.project_destinations();
-                if let Some((_, label)) =
+                if let Some((path, label)) =
                     dests.get(app.project_dest_selected.min(dests.len().saturating_sub(1)))
                 {
+                    let display = if path.is_empty() {
+                        label.as_str()
+                    } else {
+                        label.rsplit(" > ").next().unwrap_or(label.as_str())
+                    };
                     spans.push(Span::styled(
-                        format!("  → {label}"),
-                        Style::default().fg(Color::Cyan),
+                        format!("  {display}"),
+                        Style::default().fg(Color::DarkGray),
                     ));
                 }
-                " Command (Tab/S-Tab: destination | Enter: create | Esc: cancel) "
+                " Command "
             } else {
                 let matches = matching_commands(&app.command_input);
                 if autocomplete_candidate(&app.command_input).is_some()
@@ -38,7 +43,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
                         ));
                     }
                 }
-                " Command (Tab/S-Tab: cycle | Enter: complete/run | Esc: cancel) "
+                " Command "
             };
             (
                 Style::default().fg(Color::Yellow),
@@ -213,7 +218,14 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
         if command_area.y < height {
             return;
         }
-        let width = command_area.width.min(68);
+        let max_label = dests
+            .iter()
+            .map(|(_, l)| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        let width = ((max_label + 4) as u16)
+            .max(15)
+            .min(command_area.width.min(68));
         let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
 
         let items: Vec<ListItem> = dests
@@ -221,7 +233,6 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
             .enumerate()
             .map(|(idx, (_, label))| {
                 let is_sel = idx == selected;
-                let prefix = if is_sel { "> " } else { "  " };
                 let style = if is_sel {
                     Style::default()
                         .fg(Color::Cyan)
@@ -229,15 +240,7 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
                 } else {
                     Style::default().fg(Color::Gray)
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        prefix,
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(label.clone(), style),
-                ]))
+                ListItem::new(Line::from(Span::styled(format!(" {label} "), style)))
             })
             .collect();
 
@@ -250,7 +253,7 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Project Destination (Tab/S-Tab) "),
+                    .title(" Destination "),
             );
         frame.render_stateful_widget(list, popup_area, &mut list_state);
         return;
@@ -265,7 +268,14 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
     if command_area.y < height {
         return;
     }
-    let width = command_area.width.min(68);
+    let max_name = matches
+        .iter()
+        .map(|s| s.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = ((max_name + 4) as u16)
+        .max(12)
+        .min(command_area.width.min(40));
     let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
 
     let trimmed = app.command_input.trim_start();
@@ -277,28 +287,20 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
         .enumerate()
         .map(|(idx, spec)| {
             let is_sel = has_suggestion && idx == selected;
-            let prefix = if is_sel { "> " } else { "  " };
+            let style = if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
             let item_style = if is_sel {
                 Style::default().bg(Color::DarkGray)
             } else {
                 Style::default()
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    prefix,
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<18}", spec.usage),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(spec.description, Style::default().fg(Color::Gray)),
-            ]))
-            .style(item_style)
+            ListItem::new(Line::from(Span::styled(format!(" {} ", spec.name), style)))
+                .style(item_style)
         })
         .collect();
 
@@ -307,7 +309,7 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(" Commands (Tab/S-Tab) "),
+            .title(" Commands "),
     );
     frame.render_widget(list, popup_area);
 }

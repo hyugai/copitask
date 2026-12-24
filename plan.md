@@ -28,8 +28,11 @@
                 - docs
 
     - project can be nester under another
+        - pop-up window
+            - minimalism
         - inline suggestion
-        - Tab/Shift-Tab: moving backward/forward
+            - show only the matching name (no placeholders)
+            - Tab/Shift-Tab: moving backward/forward
 
 - metadata as a editable markdown file in a right-sided panel
     - Vim is the main editor

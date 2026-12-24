@@ -220,9 +220,16 @@ fn main() -> Result<()> {
         }
     }
 
-    app.sync.shutdown();
+    let should_bg_sync = app
+        .sync
+        .request_shutdown_for_exit(app.sync_status == sync::SyncStatus::Syncing, &app.sync_status);
     let should_update = app.pending_update;
+    let sync_data_dir = app.storage.root().to_path_buf();
     drop(guard);
+
+    if should_bg_sync {
+        sync::spawn_detached_sync(&sync_data_dir);
+    }
 
     if should_update {
         update::run_update()?;
