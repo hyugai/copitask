@@ -1984,7 +1984,7 @@ impl AppState {
                 self.pending_g = false;
                 self.clear_status();
             }
-            (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
+            (KeyCode::Char('/'), KeyModifiers::NONE) => {
                 self.enter_command_mode("/");
             }
             (KeyCode::Char('f'), KeyModifiers::NONE) => {
@@ -2040,9 +2040,6 @@ impl AppState {
                 self.mode = AppMode::Normal;
                 self.pending_g = false;
                 self.clear_status();
-            }
-            (KeyCode::Char('/'), KeyModifiers::NONE) | (KeyCode::Char(':'), _) => {
-                self.enter_command_mode("/");
             }
             (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
                 self.panel_mode = PanelMode::Hidden;
@@ -2125,13 +2122,13 @@ impl AppState {
         self.clear_status();
     }
 
-    /// Returns true when the command input is currently accepting arguments for `/project`.
-    pub fn is_project_command_input(&self) -> bool {
+    /// Returns true when the command input is currently accepting arguments for `/project` or `/task`.
+    pub fn is_path_command_input(&self) -> bool {
         let trimmed = self.command_input.trim_start();
         let Some((cmd, _)) = trimmed.split_once(char::is_whitespace) else {
             return false;
         };
-        cmd.eq_ignore_ascii_case("/project")
+        cmd.eq_ignore_ascii_case("/project") || cmd.eq_ignore_ascii_case("/task")
     }
 
     /// Resolves a sequence of project path segments (matching `slug` or `name` case-insensitively)
@@ -2149,15 +2146,110 @@ impl AppState {
         Some(resolved)
     }
 
+    /// Returns the base `(TaskOwner, task_path, due_today)` scope for `/task` based on the
+    /// currently selected tree row. For `Today` header, points at `inbox` (even if not yet on disk).
+    fn current_task_scope(&self) -> Option<(TaskOwner, Vec<String>, bool)> {
+        match self.selected_row().map(|r| &r.id) {
+            Some(TreeNodeId::Section(SectionKind::Todays)) => {
+                Some((TaskOwner::Project(vec!["inbox".to_string()]), Vec::new(), true))
+            }
+            Some(TreeNodeId::InTodays(entity)) => match entity {
+                EntityRef::Event { slug } => Some((TaskOwner::Event(slug.clone()), Vec::new(), true)),
+                EntityRef::Project { path } => {
+                    Some((TaskOwner::Project(path.clone()), Vec::new(), true))
+                }
+                EntityRef::Task { owner, path } => Some((owner.clone(), path.clone(), true)),
+            },
+            Some(TreeNodeId::Entity(entity)) => match entity {
+                EntityRef::Event { slug } => {
+                    Some((TaskOwner::Event(slug.clone()), Vec::new(), false))
+                }
+                EntityRef::Project { path } => {
+                    Some((TaskOwner::Project(path.clone()), Vec::new(), false))
+                }
+                EntityRef::Task { owner, path } => Some((owner.clone(), path.clone(), false)),
+            },
+            _ => None,
+        }
+    }
+
+    /// Walks `segments` starting from global root (`projects` + `events`) for `/task`.
+    /// Level 0 matches a top-level project (preferred) or event.
+    /// Once inside a project (with empty `task_path`), segments traverse nested sub-projects
+    /// or direct tasks. Once inside a task (or an event), segments traverse tasks/subtasks only.
+    fn resolve_task_path_from_root(&self, segments: &[&str]) -> Option<(TaskOwner, Vec<String>)> {
+        let (&first, rest) = segments.split_first()?;
+        let mut cur_owner = if let Some(proj) = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.slug.eq_ignore_ascii_case(first) || p.name.eq_ignore_ascii_case(first))
+        {
+            TaskOwner::Project(vec![proj.slug.clone()])
+        } else if let Some(ev) = self
+            .data
+            .events
+            .iter()
+            .find(|e| e.slug.eq_ignore_ascii_case(first) || e.name.eq_ignore_ascii_case(first))
+        {
+            TaskOwner::Event(ev.slug.clone())
+        } else {
+            return None;
+        };
+        let mut cur_task_path: Vec<String> = Vec::new();
+
+        for seg in rest {
+            if cur_task_path.is_empty() {
+                match &cur_owner {
+                    TaskOwner::Project(proj_path) => {
+                        let proj = self.find_project(proj_path)?;
+                        if let Some(sub) = proj.projects.iter().find(|p| {
+                            p.slug.eq_ignore_ascii_case(seg) || p.name.eq_ignore_ascii_case(seg)
+                        }) {
+                            let mut next = proj_path.clone();
+                            next.push(sub.slug.clone());
+                            cur_owner = TaskOwner::Project(next);
+                        } else if let Some(task) = proj.tasks.iter().find(|t| {
+                            t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
+                        }) {
+                            cur_task_path.push(task.slug.clone());
+                        } else {
+                            return None;
+                        }
+                    }
+                    TaskOwner::Event(slug) => {
+                        let ev = self.find_event(slug)?;
+                        let task = ev.tasks.iter().find(|t| {
+                            t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
+                        })?;
+                        cur_task_path.push(task.slug.clone());
+                    }
+                }
+            } else {
+                let task = self.find_task(&cur_owner, &cur_task_path)?;
+                let sub = task.subtasks.iter().find(|t| {
+                    t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
+                })?;
+                cur_task_path.push(sub.slug.clone());
+            }
+        }
+
+        Some((cur_owner, cur_task_path))
+    }
+
     /// Returns `(replace_start_byte, leaf_prefix, matching_names)` for single-level
-    /// shell-style path completion on the active comma-separated segment of `/project <path>`.
-    /// Returns `None` when not in `/project <path>`, when a parent segment does not exist,
-    /// or when there are zero matching child projects at the current level.
-    pub fn active_project_path_completion(&self) -> Option<(usize, String, Vec<String>)> {
+    /// shell-style path completion on the active comma-separated segment of `/project <path>`
+    /// or `/task <path>`. For `/task`, completion always starts from global root
+    /// (top-level projects and events) regardless of the selected row.
+    /// Returns `None` when not in a path command, when a parent segment does not exist,
+    /// or when there are zero matching children at the current level.
+    pub fn active_path_completion(&self) -> Option<(usize, String, Vec<String>)> {
         let lead_ws = self.command_input.len() - self.command_input.trim_start().len();
         let trimmed = &self.command_input[lead_ws..];
         let (cmd, after_cmd) = trimmed.split_once(char::is_whitespace)?;
-        if !cmd.eq_ignore_ascii_case("/project") {
+        let is_project = cmd.eq_ignore_ascii_case("/project");
+        let is_task = cmd.eq_ignore_ascii_case("/task");
+        if !is_project && !is_task {
             return None;
         }
         let args_offset = lead_ws + trimmed.len() - after_cmd.len();
@@ -2181,26 +2273,80 @@ impl AppState {
                 (seg_offset, Vec::new(), seg)
             };
 
-        let mut children: &[ProjectItem] = &self.data.projects;
-        for parent in &parent_segments {
-            let found = children.iter().find(|p| {
-                p.slug.eq_ignore_ascii_case(parent) || p.name.eq_ignore_ascii_case(parent)
-            })?;
-            children = &found.projects;
-        }
-
         let leaf_lower = leaf_prefix.to_lowercase();
-        let mut matches: Vec<String> = children
-            .iter()
-            .filter(|p| !p.done)
-            .filter(|p| {
-                leaf_lower.is_empty()
-                    || p.name.to_lowercase().starts_with(&leaf_lower)
-                    || p.slug.to_lowercase().starts_with(&leaf_lower)
-            })
-            .map(|p| p.name.clone())
-            .collect();
+        let matches_leaf = |name: &str, slug: &str| {
+            leaf_lower.is_empty()
+                || name.to_lowercase().starts_with(&leaf_lower)
+                || slug.to_lowercase().starts_with(&leaf_lower)
+        };
+
+        let mut matches: Vec<String> = if is_project {
+            let mut children: &[ProjectItem] = &self.data.projects;
+            for parent in &parent_segments {
+                let found = children.iter().find(|p| {
+                    p.slug.eq_ignore_ascii_case(parent) || p.name.eq_ignore_ascii_case(parent)
+                })?;
+                children = &found.projects;
+            }
+            children
+                .iter()
+                .filter(|p| !p.done && matches_leaf(&p.name, &p.slug))
+                .map(|p| p.name.clone())
+                .collect()
+        } else {
+            let mut names = Vec::new();
+            if parent_segments.is_empty() {
+                for p in &self.data.projects {
+                    if !p.done && matches_leaf(&p.name, &p.slug) {
+                        names.push(p.name.clone());
+                    }
+                }
+                for e in &self.data.events {
+                    if !e.done && matches_leaf(&e.name, &e.slug) {
+                        names.push(e.name.clone());
+                    }
+                }
+            } else {
+                let (cur_owner, cur_task_path) =
+                    self.resolve_task_path_from_root(&parent_segments)?;
+                if cur_task_path.is_empty() {
+                    match &cur_owner {
+                        TaskOwner::Project(proj_path) => {
+                            let proj = self.find_project(proj_path)?;
+                            for p in &proj.projects {
+                                if !p.done && matches_leaf(&p.name, &p.slug) {
+                                    names.push(p.name.clone());
+                                }
+                            }
+                            for t in &proj.tasks {
+                                if !t.done && matches_leaf(&t.name, &t.slug) {
+                                    names.push(t.name.clone());
+                                }
+                            }
+                        }
+                        TaskOwner::Event(slug) => {
+                            let ev = self.find_event(slug)?;
+                            for t in &ev.tasks {
+                                if !t.done && matches_leaf(&t.name, &t.slug) {
+                                    names.push(t.name.clone());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let task = self.find_task(&cur_owner, &cur_task_path)?;
+                    for t in &task.subtasks {
+                        if !t.done && matches_leaf(&t.name, &t.slug) {
+                            names.push(t.name.clone());
+                        }
+                    }
+                }
+            }
+            names
+        };
+
         matches.sort_by_key(|name| name.to_lowercase());
+        matches.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
         if matches.is_empty() {
             None
@@ -2423,7 +2569,7 @@ impl AppState {
                     }
                 }
                 // If a single-level path completion is active, Enter ONLY fills `<name>/` (does not create)
-                if let Some((replace_start, _, matches)) = self.active_project_path_completion()
+                if let Some((replace_start, _, matches)) = self.active_path_completion()
                     && let Some(name) =
                         matches.get(self.project_dest_selected.min(matches.len().saturating_sub(1)))
                 {
@@ -2443,7 +2589,7 @@ impl AppState {
                 return;
             }
             KeyCode::Tab => {
-                if let Some((_, _, matches)) = self.active_project_path_completion() {
+                if let Some((_, _, matches)) = self.active_path_completion() {
                     let len = matches.len();
                     self.project_dest_selected = (self.project_dest_selected + 1) % len;
                 } else {
@@ -2454,7 +2600,7 @@ impl AppState {
                 }
             }
             KeyCode::BackTab => {
-                if let Some((_, _, matches)) = self.active_project_path_completion() {
+                if let Some((_, _, matches)) = self.active_path_completion() {
                     let len = matches.len();
                     self.project_dest_selected = (self.project_dest_selected + len - 1) % len;
                 } else {
@@ -2609,40 +2755,67 @@ impl AppState {
                     |entity| TreeNodeId::Entity(entity.clone()),
                 );
             }
-            ParsedCommand::Task(names) => {
+            ParsedCommand::Task(entries) => {
                 if self.is_in_overdue_section() {
                     self.set_status("Cannot create projects, events, or tasks in Overdue", true);
                     return;
                 }
-                let selected_id = self.selected_row().map(|r| r.id.clone());
                 let today_str = self.today.format("%Y-%m-%d").to_string();
-                match selected_id {
-                    Some(TreeNodeId::Section(SectionKind::Todays)) => {
-                        match self.storage.ensure_project("inbox", "Inbox") {
-                            Ok(slug) => {
-                                self.create_tasks_under(
-                                    &TaskOwner::Project(vec![slug]),
-                                    &[],
-                                    &names,
-                                    Some(&today_str),
-                                    true,
-                                );
-                            }
-                            Err(err) => {
-                                self.set_status(format!("Failed to prepare Inbox: {err}"), true);
-                            }
+                let is_today_header = matches!(
+                    self.selected_row().map(|r| &r.id),
+                    Some(TreeNodeId::Section(SectionKind::Todays))
+                );
+
+                let mut resolved_targets = Vec::with_capacity(entries.len());
+                let mut needs_inbox = false;
+                for entry in &entries {
+                    let entry = entry.trim();
+                    let target = if let Some((parent_str, leaf_raw)) = entry.rsplit_once('/') {
+                        let leaf = leaf_raw.trim();
+                        if leaf.is_empty() {
+                            self.set_status("Task name cannot be empty", true);
+                            return;
                         }
-                    }
-                    Some(TreeNodeId::InTodays(entity)) => {
-                        self.create_tasks_for_entity(entity, &names, Some(&today_str), true);
-                    }
-                    Some(TreeNodeId::Entity(entity)) => {
-                        self.create_tasks_for_entity(entity, &names, None, false);
-                    }
-                    _ => {
-                        self.set_status("Select Today, an event, project, or task first", true);
-                    }
+                        let parent_segs: Vec<&str> = parent_str
+                            .split('/')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let Some((owner, path)) = self.resolve_task_path_from_root(&parent_segs)
+                        else {
+                            self.set_status(
+                                format!("Parent \"{}\" not found", parent_str.trim()),
+                                true,
+                            );
+                            return;
+                        };
+                        (owner, path, leaf.to_string(), None, false)
+                    } else {
+                        let Some((base_owner, base_task_path, in_todays)) =
+                            self.current_task_scope()
+                        else {
+                            self.set_status("Select Today, an event, project, or task first", true);
+                            return;
+                        };
+                        if is_today_header {
+                            needs_inbox = true;
+                        }
+                        let due = if in_todays {
+                            Some(today_str.clone())
+                        } else {
+                            None
+                        };
+                        (base_owner, base_task_path, entry.to_string(), due, in_todays)
+                    };
+                    resolved_targets.push(target);
                 }
+
+                if needs_inbox && let Err(err) = self.storage.ensure_project("inbox", "Inbox") {
+                    self.set_status(format!("Failed to prepare Inbox: {err}"), true);
+                    return;
+                }
+
+                self.create_task_targets(&resolved_targets, &entries);
             }
             ParsedCommand::Details => {
                 if self.selected_row().is_none() {
@@ -2740,85 +2913,84 @@ impl AppState {
         )
     }
 
-    fn create_tasks_for_entity(
+    fn create_task_targets(
         &mut self,
-        target: EntityRef,
-        names: &[String],
-        due: Option<&str>,
-        select_in_todays: bool,
+        targets: &[(TaskOwner, Vec<String>, String, Option<String>, bool)],
+        display_entries: &[String],
     ) {
-        match target {
-            EntityRef::Event { slug } => {
-                self.create_tasks_under(
-                    &TaskOwner::Event(slug),
-                    &[],
-                    names,
-                    due,
-                    select_in_todays,
-                );
-            }
-            EntityRef::Project { path } => {
-                self.create_tasks_under(
-                    &TaskOwner::Project(path),
-                    &[],
-                    names,
-                    due,
-                    select_in_todays,
-                );
-            }
-            EntityRef::Task { owner, path } => {
-                self.create_tasks_under(&owner, &path, names, due, select_in_todays);
-            }
-        }
-    }
-
-    fn create_tasks_under(
-        &mut self,
-        owner: &TaskOwner,
-        parent_path: &[String],
-        names: &[String],
-        due: Option<&str>,
-        select_in_todays: bool,
-    ) {
-        self.create_batch(
-            names,
-            "task",
-            |storage, name| storage.create_task_with_due(owner, parent_path, name, due),
-            |expanded, _| {
-                if select_in_todays {
-                    expanded.insert(TreeNodeId::Section(SectionKind::Todays));
-                }
-                match owner {
-                    TaskOwner::Event(slug) => {
-                        expanded.insert(TreeNodeId::Section(SectionKind::Events));
-                        expanded.insert(TreeNodeId::Entity(EntityRef::Event {
-                            slug: slug.clone(),
-                        }));
+        let mut created: Vec<(EntityRef, bool)> = Vec::with_capacity(targets.len());
+        for (owner, parent_path, name, due, select_in_todays) in targets {
+            match self
+                .storage
+                .create_task_with_due(owner, parent_path, name, due.as_deref())
+            {
+                Ok(entity) => {
+                    if *select_in_todays {
+                        self.expanded
+                            .insert(TreeNodeId::Section(SectionKind::Todays));
                     }
-                    TaskOwner::Project(proj_path) => {
-                        expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                        for len in 1..=proj_path.len() {
-                            expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                                path: proj_path[..len].to_vec(),
+                    match owner {
+                        TaskOwner::Event(slug) => {
+                            self.expanded
+                                .insert(TreeNodeId::Section(SectionKind::Events));
+                            self.expanded.insert(TreeNodeId::Entity(EntityRef::Event {
+                                slug: slug.clone(),
                             }));
                         }
+                        TaskOwner::Project(proj_path) => {
+                            self.expanded
+                                .insert(TreeNodeId::Section(SectionKind::Projects));
+                            for len in 1..=proj_path.len() {
+                                self.expanded
+                                    .insert(TreeNodeId::Entity(EntityRef::Project {
+                                        path: proj_path[..len].to_vec(),
+                                    }));
+                            }
+                        }
                     }
+                    for len in 1..=parent_path.len() {
+                        self.expanded.insert(TreeNodeId::Entity(EntityRef::Task {
+                            owner: owner.clone(),
+                            path: parent_path[..len].to_vec(),
+                        }));
+                    }
+                    created.push((entity, *select_in_todays));
                 }
-                for len in 1..=parent_path.len() {
-                    expanded.insert(TreeNodeId::Entity(EntityRef::Task {
-                        owner: owner.clone(),
-                        path: parent_path[..len].to_vec(),
-                    }));
+                Err(err) => {
+                    if let Some((last, in_todays)) = created.last() {
+                        let node = if *in_todays {
+                            TreeNodeId::InTodays(last.clone())
+                        } else {
+                            TreeNodeId::Entity(last.clone())
+                        };
+                        let _ = self.reload_from_disk(Some(node));
+                    }
+                    self.set_status(err.to_string(), true);
+                    return;
                 }
-            },
-            |entity| {
-                if select_in_todays {
-                    TreeNodeId::InTodays(entity.clone())
-                } else {
-                    TreeNodeId::Entity(entity.clone())
-                }
-            },
-        );
+            }
+        }
+
+        let Some((last, in_todays)) = created.last() else {
+            return;
+        };
+        let target_node = if *in_todays {
+            TreeNodeId::InTodays(last.clone())
+        } else {
+            TreeNodeId::Entity(last.clone())
+        };
+        if let Err(err) = self.reload_from_disk(Some(target_node)) {
+            self.set_status(format!("Created task, reload failed: {err}"), true);
+            return;
+        }
+        self.panel_mode = PanelMode::Hidden;
+        self.mode = AppMode::Normal;
+        self.sync.notify_local_change();
+        if display_entries.len() == 1 {
+            self.set_status(format!("Created task \"{}\"", display_entries[0]), false);
+        } else {
+            self.set_status(format!("Created {} tasks", display_entries.len()), false);
+        }
     }
 
     fn create_batch(
@@ -4277,10 +4449,8 @@ mod tests {
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.details_scroll, 0);
 
-        // Command mode Esc from Details returns to Details
+        // `/` in Details does NOT enter Command mode (only Normal mode does)
         app.handle_key(key(KeyCode::Char('/')));
-        assert_eq!(app.mode, AppMode::Command);
-        app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Details);
 
         // `h` / `Tab` returns focus to Left Hierarchy without closing Details
@@ -5954,7 +6124,7 @@ mod tests {
         // Typing `/project par` completes 1 level only (`Parent`, NOT `Child` or `Grandchild`)
         app.handle_key(key(KeyCode::Char('/')));
         type_str(&mut app, "project par");
-        let (replace_start, leaf, matches) = app.active_project_path_completion().unwrap();
+        let (replace_start, leaf, matches) = app.active_path_completion().unwrap();
         assert_eq!(&app.command_input[replace_start..], "par");
         assert_eq!(leaf, "par");
         assert_eq!(matches, vec!["Parent"]);
@@ -5965,19 +6135,19 @@ mod tests {
         assert_eq!(app.command_input, "/project Parent/");
 
         // Next level shows direct child only (`Child`, NOT `Grandchild`)
-        let (_, leaf, matches) = app.active_project_path_completion().unwrap();
+        let (_, leaf, matches) = app.active_path_completion().unwrap();
         assert_eq!(leaf, "");
         assert_eq!(matches, vec!["Child"]);
 
         // Enter drills into `/project Parent/Child/`
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.command_input, "/project Parent/Child/");
-        let (_, _, matches) = app.active_project_path_completion().unwrap();
+        let (_, _, matches) = app.active_path_completion().unwrap();
         assert_eq!(matches, vec!["Grandchild"]);
 
         // Typing a non-matching leaf hides completion; Enter creates inside Parent/Child
         type_str(&mut app, "LeafNew");
-        assert!(app.active_project_path_completion().is_none());
+        assert!(app.active_path_completion().is_none());
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(
@@ -5988,14 +6158,14 @@ mod tests {
         // Plain `/project BrandNew` (no `/`, no match) creates at root
         app.handle_key(key(KeyCode::Char('/')));
         type_str(&mut app, "project BrandNew");
-        assert!(app.active_project_path_completion().is_none());
+        assert!(app.active_path_completion().is_none());
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.target_breadcrumb(), "projects > BrandNew");
 
         // Tab / BackTab cycle forward / backward across root matches on `/project `
         app.handle_key(key(KeyCode::Char('/')));
         type_str(&mut app, "project ");
-        let (_, _, matches) = app.active_project_path_completion().unwrap();
+        let (_, _, matches) = app.active_path_completion().unwrap();
         assert_eq!(matches, vec!["Alpha", "BrandNew", "Parent"]);
         assert_eq!(app.project_dest_selected, 0);
         app.handle_key(key(KeyCode::Tab));
@@ -6023,5 +6193,212 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(msg, is_err)| *is_err && msg.contains("not found"))
         );
+    }
+
+    #[test]
+    fn task_path_completion_and_nested_creation() {
+        let tmp = TempDir::new("task_path_completion");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Build hierarchy:
+        // - projects: Work > Backend (sub-project) > API (task) > Auth (subtask), Work > Docs > Readme,
+        //   Work > Archived (done), DoneProj (done)
+        // - events: Launch > Checklist, DoneEvent (done)
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/project Work/Backend");
+        app.execute_command_line("/task API");
+        app.execute_command_line("/task Auth");
+        app.rebuild_rows(Some(TreeNodeId::Entity(EntityRef::Project {
+            path: vec!["work".to_string()],
+        })));
+        app.execute_command_line("/task Docs");
+        app.execute_command_line("/task Readme");
+        app.rebuild_rows(Some(TreeNodeId::Entity(EntityRef::Project {
+            path: vec!["work".to_string()],
+        })));
+        app.execute_command_line("/task Archived");
+        app.execute_command_line("/done");
+        app.execute_command_line("/project DoneProj");
+        app.execute_command_line("/done");
+        app.execute_command_line("/event Launch");
+        app.execute_command_line("/task Checklist");
+        app.execute_command_line("/event DoneEvent");
+        app.execute_command_line("/done");
+
+        // Regardless of selection position (even `projects` header, `events` header, or nested task),
+        // `/task ` suggests top-level undone projects AND events only (1 level at a time).
+        for sel in [
+            TreeNodeId::Section(SectionKind::Projects),
+            TreeNodeId::Section(SectionKind::Events),
+            TreeNodeId::Section(SectionKind::Todays),
+            TreeNodeId::Entity(EntityRef::Task {
+                owner: TaskOwner::Project(vec!["work".to_string(), "backend".to_string()]),
+                path: vec!["api".to_string()],
+            }),
+        ] {
+            app.rebuild_rows(Some(sel));
+            app.handle_key(key(KeyCode::Char('/')));
+            type_str(&mut app, "task ");
+            assert!(app.is_path_command_input());
+            let (_, leaf, matches) = app.active_path_completion().unwrap();
+            assert_eq!(leaf, "");
+            assert_eq!(matches, vec!["Launch", "Work"]);
+            app.handle_key(key(KeyCode::Esc));
+        }
+
+        // From `projects` header, Tab/BackTab cycle across top-level matches and drill down 1 level at a time
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Projects)));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "task ");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.project_dest_selected, 1); // Work
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.project_dest_selected, 0); // Launch
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_input, "/task Work/");
+
+        // Inside `Work/`: direct sub-project (`Backend`) and direct undone task (`Docs`), NOT `API`/`Readme`/`Archived`
+        let (_, leaf, matches) = app.active_path_completion().unwrap();
+        assert_eq!(leaf, "");
+        assert_eq!(matches, vec!["Backend", "Docs"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/task Work/Backend/");
+
+        // Inside `Work/Backend/`: direct task `API` (not `Auth`)
+        let (_, _, matches) = app.active_path_completion().unwrap();
+        assert_eq!(matches, vec!["API"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/task Work/Backend/API/");
+
+        // Inside `Work/Backend/API/`: direct subtask `Auth`
+        let (_, _, matches) = app.active_path_completion().unwrap();
+        assert_eq!(matches, vec!["Auth"]);
+
+        // Typing a non-matching leaf hides completion; Enter creates nested subtask from `projects` header
+        type_str(&mut app, "RateLimit");
+        assert!(app.active_path_completion().is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Work > Backend > API > RateLimit"
+        );
+
+        // From `events` header, drill into an event and create a nested subtask
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Events)));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "task la");
+        let (_, leaf, matches) = app.active_path_completion().unwrap();
+        assert_eq!(leaf, "la");
+        assert_eq!(matches, vec!["Launch"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/task Launch/");
+        let (_, _, matches) = app.active_path_completion().unwrap();
+        assert_eq!(matches, vec!["Checklist"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/task Launch/Checklist/");
+        type_str(&mut app, "Verify DNS");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.target_breadcrumb(),
+            "events > Launch > Checklist > Verify DNS"
+        );
+
+        // Mixed batch while `Today` is selected: explicit path gets NO due date; plain name goes in Inbox with due=today
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Todays)));
+        app.execute_command_line("/task Work/Backend/Metrics, Launch/Standup, TodayErrand");
+        let metrics = app
+            .find_task(
+                &TaskOwner::Project(vec!["work".to_string(), "backend".to_string()]),
+                &["metrics".to_string()],
+            )
+            .unwrap();
+        assert_eq!(metrics.due, "");
+        let standup = app
+            .find_task(&TaskOwner::Event("launch".to_string()), &["standup".to_string()])
+            .unwrap();
+        assert_eq!(standup.due, "");
+        let errand = app
+            .find_task(
+                &TaskOwner::Project(vec!["inbox".to_string()]),
+                &["todayerrand".to_string()],
+            )
+            .unwrap();
+        assert_eq!(errand.due, "2026-12-17");
+
+        // Unknown parent path, empty leaf, and leading slash report errors atomically
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Projects)));
+        app.execute_command_line("/task Missing/Nope");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("not found"))
+        );
+        app.execute_command_line("/task Work/");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("cannot be empty"))
+        );
+        app.execute_command_line("/task Work/ShouldNotExist, Missing/Bad");
+        assert!(
+            app.find_task(
+                &TaskOwner::Project(vec!["work".to_string()]),
+                &["shouldnotexist".to_string()]
+            )
+            .is_none()
+        );
+
+        // Overdue guard blocks all `/task` creation (both plain and explicit paths)
+        app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Overdue)));
+        app.execute_command_line("/task Work/Nope");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("Overdue"))
+        );
+        app.execute_command_line("/task Nope");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("Overdue"))
+        );
+        // Completion still shows top-level projects/events regardless of selection
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "task ");
+        assert_eq!(
+            app.active_path_completion().unwrap().2,
+            vec!["Inbox", "Launch", "Work"]
+        );
+        app.handle_key(key(KeyCode::Esc));
+    }
+
+    #[test]
+    fn command_mode_only_triggered_by_slash_in_normal_mode() {
+        let tmp = TempDir::new("cmd_mode_key");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Alpha");
+
+        // In Normal mode, `:` does NOT enter Command mode; `/` does.
+        assert_eq!(app.mode, AppMode::Normal);
+        app.handle_key(key(KeyCode::Char(':')));
+        assert_eq!(app.mode, AppMode::Normal);
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Normal);
+
+        // In Details mode (right pane focused), neither `/` nor `:` enters Command mode.
+        app.execute_command_line("/details");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.mode, AppMode::Details);
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Details);
+        app.handle_key(key(KeyCode::Char(':')));
+        assert_eq!(app.mode, AppMode::Details);
     }
 }

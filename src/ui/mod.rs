@@ -111,7 +111,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Normal => "  |  j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
             AppMode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
             AppMode::Details => {
-                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
+                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit {
@@ -1001,5 +1001,69 @@ mod tests {
         let screen = buffer_text(&terminal);
         assert!(!screen.contains("Destination"));
         assert!(!screen.contains("Commands"));
+    }
+
+    #[test]
+    fn renders_task_destination_popup_and_inline_hint() {
+        use crate::model::TreeNodeId;
+
+        let tmp = TempDir::new("task_dest_ui");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.execute_command_line("/project work");
+        app.execute_command_line("/project work/backend");
+        app.execute_command_line("/task api");
+        app.execute_command_line("/event launch");
+        // Select the `events` section header to verify `/task` suggests top-level projects & events regardless of selection
+        app.rebuild_rows(Some(TreeNodeId::Section(crate::model::SectionKind::Events)));
+
+        // Typing `/task wo` shows top-level match `work/` and inline `rk/` suffix
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "task wo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let fbuf = terminal.backend().buffer();
+        let popup_top = (0..17)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| fbuf[(x, y)].symbol()).collect();
+                line.contains("Destination")
+            })
+            .unwrap();
+        let popup_body: String = (popup_top + 1..16)
+            .map(|y| (0..30).map(|x| fbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(popup_body.contains(" work/ "));
+        assert!(!popup_body.contains("backend"));
+        assert!(!popup_body.contains("launch"));
+
+        let cmd_row = 18;
+        let cmd_line: String = (0..40).map(|x| fbuf[(x, cmd_row)].symbol()).collect();
+        assert!(cmd_line.contains("/task work/"));
+        let typed_end_byte = cmd_line.find("/task wo").unwrap() + "/task wo".len();
+        let typed_end_x = cmd_line[..typed_end_byte].chars().count() as u16;
+        assert_eq!(fbuf[(typed_end_x, cmd_row)].symbol(), "r");
+        assert_eq!(fbuf[(typed_end_x, cmd_row)].fg, Color::DarkGray);
+
+        // Enter fills `/task work/` and shows only direct child `backend/`
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.command_input, "/task work/");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let fbuf = terminal.backend().buffer();
+        let popup_top = (0..17)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| fbuf[(x, y)].symbol()).collect();
+                line.contains("Destination")
+            })
+            .unwrap();
+        let popup_body: String = (popup_top + 1..16)
+            .map(|y| (0..30).map(|x| fbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(popup_body.contains(" backend/ "));
+        assert!(!popup_body.contains("api"));
     }
 }

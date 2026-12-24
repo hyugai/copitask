@@ -12,8 +12,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
     let (border_style, title, content) = match &app.mode {
         AppMode::Command => {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
-            let title = if let Some((_, leaf_prefix, matches)) = app.active_project_path_completion()
-            {
+            let title = if let Some((_, leaf_prefix, matches)) = app.active_path_completion() {
                 if let Some(name) =
                     matches.get(app.project_dest_selected.min(matches.len().saturating_sub(1)))
                 {
@@ -212,14 +211,14 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &AppState)
 }
 
 /// Renders an autocomplete popup directly above the bottom Command box when typing `/...`
-/// or a destination picker when typing `/project <names>`.
+/// or a single-level destination picker when typing `/project <path>` or `/task <path>`.
 pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppState) {
     if !matches!(app.mode, AppMode::Command) {
         return;
     }
 
-    if app.is_project_command_input() {
-        let Some((_, _, matches)) = app.active_project_path_completion() else {
+    if app.is_path_command_input() {
+        let Some((_, _, matches)) = app.active_path_completion() else {
             return;
         };
         let selected = app.project_dest_selected.min(matches.len().saturating_sub(1));
