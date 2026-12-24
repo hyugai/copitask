@@ -456,7 +456,7 @@ mod tests {
         storage.create_task(&ev_owner, &[], "Book Venue").unwrap();
         storage.create_project("EmptyProj").unwrap();
         storage.create_project("ActiveProj").unwrap();
-        let owner = crate::model::TaskOwner::Project("activeproj".to_string());
+        let owner = crate::model::TaskOwner::Project(vec!["activeproj".to_string()]);
         storage.create_task(&owner, &[], "Undone Task").unwrap();
         storage.create_task(&owner, &[], "Done Task").unwrap();
         storage
@@ -486,7 +486,7 @@ mod tests {
             .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects));
         app.expanded
             .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
-                slug: "activeproj".to_string(),
+                path: vec!["activeproj".to_string()],
             }));
         app.rebuild_rows(None);
 
@@ -518,7 +518,7 @@ mod tests {
             .remove(&crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
         app.expanded
             .remove(&crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
-                slug: "activeproj".to_string(),
+                path: vec!["activeproj".to_string()],
             }));
         app.rebuild_rows(None);
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -558,7 +558,7 @@ mod tests {
             )
             .unwrap();
         storage.create_project("Work").unwrap();
-        let owner = crate::model::TaskOwner::Project("work".to_string());
+        let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
         for (name, due) in [
             ("Due A", "2026-12-17"),
             ("Due B", "2026-12-17 15:00"),
@@ -604,7 +604,7 @@ mod tests {
             )
             .unwrap();
         storage.create_project("Work").unwrap();
-        let work_owner = crate::model::TaskOwner::Project("work".to_string());
+        let work_owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
         let crate::model::EntityRef::Task { path: dated_p, .. } =
             storage.create_task(&work_owner, &[], "Dated Task").unwrap()
         else {
@@ -631,7 +631,7 @@ mod tests {
         dated_app
             .expanded
             .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
-                slug: "work".to_string(),
+                path: vec!["work".to_string()],
             }));
         dated_app.rebuild_rows(None);
         terminal.draw(|f| render(f, &mut dated_app)).unwrap();
@@ -695,7 +695,7 @@ mod tests {
                 slug: "done-event".to_string(),
             }),
             crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
-                slug: "work".to_string(),
+                path: vec!["work".to_string()],
             }),
             crate::model::TreeNodeId::Entity(crate::model::EntityRef::Task {
                 owner: work_owner.clone(),
@@ -832,7 +832,7 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         storage.create_project("Book").unwrap();
-        let owner = crate::model::TaskOwner::Project("book".to_string());
+        let owner = crate::model::TaskOwner::Project(vec!["book".to_string()]);
         storage.create_task(&owner, &[], "Chap 01").unwrap();
         storage.create_task(&owner, &[], "Chap 02").unwrap();
 

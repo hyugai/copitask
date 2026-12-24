@@ -158,7 +158,7 @@ fn count_missing_project_dates(projects: &[ProjectItem]) -> usize {
     projects
         .iter()
         .filter(|p| !p.done)
-        .map(|p| count_missing_dates_in_tasks(&p.tasks))
+        .map(|p| count_missing_project_dates(&p.projects) + count_missing_dates_in_tasks(&p.tasks))
         .sum()
 }
 

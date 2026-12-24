@@ -76,16 +76,7 @@ impl Storage {
             }
         }
 
-        let mut projects = Vec::new();
-        for entry in fs::read_dir(self.projects_dir())? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir()
-                && let Some(slug) = path.file_name().and_then(|s| s.to_str())
-            {
-                projects.push(load_project(slug, &path)?);
-            }
-        }
+        let projects = load_projects_in_dir(&self.projects_dir())?;
 
         let mut data = StoreData { events, projects };
         sort_store_data(&mut data, today);
@@ -111,24 +102,56 @@ impl Storage {
         Ok(EntityRef::Event { slug })
     }
 
-    /// Creates a new Project directory + `_project.md` and returns its `EntityRef`.
+    /// Returns the filesystem directory for a project path (`projects/<p1>/projects/<p2>/...`).
+    pub fn project_dir(&self, path: &[String]) -> PathBuf {
+        let mut dir = self.projects_dir();
+        for (i, slug) in path.iter().enumerate() {
+            if i > 0 {
+                dir.push("projects");
+            }
+            dir.push(slug);
+        }
+        dir
+    }
+
+    /// Creates a new top-level Project directory + `_project.md` and returns its `EntityRef`.
+    #[cfg(test)]
     pub fn create_project(&self, name: &str) -> Result<EntityRef> {
+        self.create_project_in(&[], name)
+    }
+
+    /// Creates a new Project at top-level (`parent_path` empty) or nested inside `parent_path`.
+    pub fn create_project_in(&self, parent_path: &[String], name: &str) -> Result<EntityRef> {
         let name = name.trim();
         if name.is_empty() {
             bail!("project name cannot be empty");
         }
         self.ensure_dirs()?;
 
+        let container_dir = if parent_path.is_empty() {
+            self.projects_dir()
+        } else {
+            let parent_dir = self.project_dir(parent_path);
+            if !parent_dir.is_dir() {
+                bail!("parent project '{}' does not exist", parent_path.join("/"));
+            }
+            let sub_dir = parent_dir.join("projects");
+            fs::create_dir_all(&sub_dir)?;
+            sub_dir
+        };
+
         let slug = unique_slug(&slugify(name), |candidate| {
-            self.projects_dir().join(candidate).exists()
+            container_dir.join(candidate).exists()
         });
-        let project_dir = self.projects_dir().join(&slug);
+        let project_dir = container_dir.join(&slug);
         fs::create_dir_all(project_dir.join("tasks"))?;
         let md_path = project_dir.join("_project.md");
         fs::write(&md_path, project_template(name))
             .with_context(|| format!("failed to write {}", md_path.display()))?;
 
-        Ok(EntityRef::Project { slug })
+        let mut path = parent_path.to_vec();
+        path.push(slug);
+        Ok(EntityRef::Project { path })
     }
 
     /// Ensures a project directory with `_project.md` exists for `slug`, returning `slug`.
@@ -225,8 +248,11 @@ impl Storage {
                         .with_context(|| format!("failed to remove {}", dir_node.display()))?;
                 }
             }
-            EntityRef::Project { slug } => {
-                let dir = self.projects_dir().join(slug);
+            EntityRef::Project { path } => {
+                if path.is_empty() {
+                    bail!("invalid empty project path");
+                }
+                let dir = self.project_dir(path);
                 if dir.exists() {
                     fs::remove_dir_all(&dir)
                         .with_context(|| format!("failed to remove {}", dir.display()))?;
@@ -257,7 +283,7 @@ impl Storage {
     fn task_list_dir(&self, owner: &TaskOwner, parent_path: &[String]) -> PathBuf {
         let mut dir = match owner {
             TaskOwner::Event(slug) => self.events_dir().join(slug),
-            TaskOwner::Project(slug) => self.projects_dir().join(slug),
+            TaskOwner::Project(path) => self.project_dir(path),
         }
         .join("tasks");
         for slug in parent_path {
@@ -287,10 +313,13 @@ impl Storage {
                 )?;
                 tasks_dir
             }
-            TaskOwner::Project(slug) => {
-                let project_dir = self.projects_dir().join(slug);
+            TaskOwner::Project(path) => {
+                if path.is_empty() {
+                    bail!("invalid empty project path");
+                }
+                let project_dir = self.project_dir(path);
                 if !project_dir.is_dir() {
-                    bail!("project '{slug}' does not exist");
+                    bail!("project '{}' does not exist", path.join("/"));
                 }
                 project_dir.join("tasks")
             }
@@ -354,6 +383,20 @@ fn load_event_file(slug: &str, path: &Path, tasks: Vec<TaskItem>) -> Result<Even
     })
 }
 
+fn load_projects_in_dir(dir: &Path) -> Result<Vec<ProjectItem>> {
+    let mut projects = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+        {
+            projects.push(load_project(slug, &path)?);
+        }
+    }
+    Ok(projects)
+}
+
 fn load_project(slug: &str, dir: &Path) -> Result<ProjectItem> {
     let md_path = dir.join("_project.md");
     let raw_markdown = if md_path.is_file() {
@@ -361,6 +404,12 @@ fn load_project(slug: &str, dir: &Path) -> Result<ProjectItem> {
             .with_context(|| format!("failed to read {}", md_path.display()))?
     } else {
         project_template(slug)
+    };
+    let subprojects_dir = dir.join("projects");
+    let projects = if subprojects_dir.is_dir() {
+        load_projects_in_dir(&subprojects_dir)?
+    } else {
+        Vec::new()
     };
     let (fields, _) = parse_frontmatter(&raw_markdown);
     let tasks_dir = dir.join("tasks");
@@ -376,6 +425,7 @@ fn load_project(slug: &str, dir: &Path) -> Result<ProjectItem> {
         done: field_bool(&fields, "done"),
         file_path: md_path,
         raw_markdown,
+        projects,
         tasks,
     })
 }
@@ -642,12 +692,17 @@ pub fn sort_store_data(data: &mut StoreData, today: NaiveDate) {
     for event in &mut data.events {
         sort_tasks_recursive(&mut event.tasks, today);
     }
-    data.projects.sort_by(|a, b| {
+    sort_projects_recursive(&mut data.projects, today);
+}
+
+fn sort_projects_recursive(projects: &mut [ProjectItem], today: NaiveDate) {
+    projects.sort_by(|a, b| {
         a.done
             .cmp(&b.done)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    for project in &mut data.projects {
+    for project in projects.iter_mut() {
+        sort_projects_recursive(&mut project.projects, today);
         sort_tasks_recursive(&mut project.tasks, today);
     }
 }
@@ -837,11 +892,11 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
 
         let proj = storage.create_project("Backend").unwrap();
-        let EntityRef::Project { slug: proj_slug } = proj else {
+        let EntityRef::Project { path: proj_path } = proj else {
             panic!("expected project");
         };
 
-        let owner = TaskOwner::Project(proj_slug.clone());
+        let owner = TaskOwner::Project(proj_path.clone());
         let task = storage
             .create_task(&owner, &[], "Design API Schema")
             .unwrap();
@@ -867,7 +922,9 @@ mod tests {
         let after_sub_del = storage.load_all().unwrap();
         assert!(after_sub_del.projects[0].tasks[0].subtasks.is_empty());
 
-        storage.delete_entity(&EntityRef::Project { slug: proj_slug }).unwrap();
+        storage
+            .delete_entity(&EntityRef::Project { path: proj_path })
+            .unwrap();
         let after_proj_del = storage.load_all().unwrap();
         assert!(after_proj_del.projects.is_empty());
     }
@@ -928,11 +985,11 @@ mod tests {
         write_event("e_multiday", "Summit", "2026-12-16 09:00", "2026-12-18 17:00");
 
         let proj = storage.create_project("Backend").unwrap();
-        let EntityRef::Project { slug: proj_slug } = proj else {
+        let EntityRef::Project { path: proj_path } = proj else {
             panic!("expected project");
         };
 
-        let owner = TaskOwner::Project(proj_slug);
+        let owner = TaskOwner::Project(proj_path);
         let make_task = |parent: &[String], name: &str, due: &str| {
             let EntityRef::Task { path, .. } = storage.create_task(&owner, parent, name).unwrap() else {
                 panic!("expected task");
@@ -1020,10 +1077,10 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
 
         let make_proj = |name: &str| {
-            let EntityRef::Project { slug } = storage.create_project(name).unwrap() else {
+            let EntityRef::Project { path } = storage.create_project(name).unwrap() else {
                 panic!("expected project");
             };
-            slug
+            path
         };
 
         let zeta_u = make_proj("Zeta Undated");
@@ -1045,9 +1102,8 @@ mod tests {
         };
         storage
             .save_markdown(
-                &tmp.path
-                    .join("projects")
-                    .join(&alpha_dated)
+                &storage
+                    .project_dir(&alpha_dated)
                     .join("tasks")
                     .join(format!("{}.md", a_t[0])),
                 "---\nname: Dated Only\ndue: 2026-12-18\n---\n",
@@ -1055,10 +1111,7 @@ mod tests {
             .unwrap();
         storage
             .set_markdown_done(
-                &tmp.path
-                    .join("projects")
-                    .join(&archived)
-                    .join("_project.md"),
+                &storage.project_dir(&archived).join("_project.md"),
                 true,
             )
             .unwrap();
@@ -1188,7 +1241,7 @@ mod tests {
             .set_markdown_done(&tmp.path.join("projects").join("alpha").join("_project.md"), true)
             .unwrap();
 
-        let owner = TaskOwner::Project("beta".to_string());
+        let owner = TaskOwner::Project(vec!["beta".to_string()]);
         storage.create_task(&owner, &[], "Active Task").unwrap();
         storage.create_task(&owner, &[], "Done Task").unwrap();
         storage
@@ -1293,5 +1346,71 @@ mod tests {
         ));
         assert!(!event_is_overdue(&make("2026-12-17", "", false), now));
         assert!(!event_is_overdue(&make("", "", false), now));
+    }
+
+    #[test]
+    fn create_load_sort_and_delete_nested_projects() {
+        let tmp = TempDir::new("nested_projects");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let EntityRef::Project { path: parent } = storage.create_project("Parent").unwrap() else {
+            panic!("expected project");
+        };
+        let EntityRef::Project { path: child_b } =
+            storage.create_project_in(&parent, "Zeta Sub").unwrap()
+        else {
+            panic!("expected sub-project");
+        };
+        let EntityRef::Project { path: child_a } =
+            storage.create_project_in(&parent, "Alpha Sub").unwrap()
+        else {
+            panic!("expected sub-project");
+        };
+        let EntityRef::Project { path: grandchild } =
+            storage.create_project_in(&child_a, "Deep Leaf").unwrap()
+        else {
+            panic!("expected grandchild project");
+        };
+
+        assert_eq!(grandchild, vec!["parent", "alpha-sub", "deep-leaf"]);
+        assert!(
+            tmp.path
+                .join("projects/parent/projects/alpha-sub/projects/deep-leaf/_project.md")
+                .is_file()
+        );
+
+        let deep_owner = TaskOwner::Project(grandchild.clone());
+        storage
+            .create_task(&deep_owner, &[], "Deep Task")
+            .unwrap();
+
+        let data = storage.load_all_with_date(today).unwrap();
+        assert_eq!(data.projects.len(), 1);
+        let sub_names: Vec<&str> = data.projects[0]
+            .projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(sub_names, vec!["Alpha Sub", "Zeta Sub"]);
+        assert_eq!(data.projects[0].projects[0].projects[0].name, "Deep Leaf");
+        assert_eq!(
+            data.projects[0].projects[0].projects[0].tasks[0].name,
+            "Deep Task"
+        );
+
+        // Deleting one nested sub-project leaves sibling and parent intact
+        storage
+            .delete_entity(&EntityRef::Project { path: child_b })
+            .unwrap();
+        let after_child_del = storage.load_all_with_date(today).unwrap();
+        assert_eq!(after_child_del.projects[0].projects.len(), 1);
+
+        // Deleting parent removes entire nested subtree
+        storage
+            .delete_entity(&EntityRef::Project { path: parent })
+            .unwrap();
+        let after_parent_del = storage.load_all_with_date(today).unwrap();
+        assert!(after_parent_del.projects.is_empty());
     }
 }

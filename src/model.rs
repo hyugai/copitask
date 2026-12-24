@@ -24,14 +24,14 @@ impl SectionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TaskOwner {
     Event(String),
-    Project(String),
+    Project(Vec<String>),
 }
 
 /// Canonical identifier of a persisted entity on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntityRef {
     Event { slug: String },
-    Project { slug: String },
+    Project { path: Vec<String> },
     Task { owner: TaskOwner, path: Vec<String> },
 }
 
@@ -102,7 +102,7 @@ pub struct TaskItem {
     pub subtasks: Vec<TaskItem>,
 }
 
-/// Parsed metadata and top-level tasks for a Project.
+/// Parsed metadata, nested sub-projects, and top-level tasks for a Project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectItem {
     pub slug: String,
@@ -110,6 +110,7 @@ pub struct ProjectItem {
     pub done: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
+    pub projects: Vec<ProjectItem>,
     pub tasks: Vec<TaskItem>,
 }
 

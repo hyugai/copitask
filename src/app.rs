@@ -1476,13 +1476,11 @@ impl AppState {
         let projects_id = TreeNodeId::Section(SectionKind::Projects);
         let projects_expanded = self.expanded.contains(&projects_id);
         let mut missing_project_tasks: Vec<(EntityRef, String)> = Vec::new();
-        for project in &self.data.projects {
-            if project.done {
-                continue;
-            }
-            let owner = TaskOwner::Project(project.slug.clone());
-            collect_missing_date_tasks_in(&owner, &[], &project.tasks, &mut missing_project_tasks);
-        }
+        collect_missing_project_tasks_in(
+            &[],
+            &self.data.projects,
+            &mut missing_project_tasks,
+        );
         missing_project_tasks.sort_by_key(|a| a.1.to_lowercase());
         rows.push(TreeRow {
             id: projects_id,
@@ -1504,24 +1502,7 @@ impl AppState {
                 });
             }
             for project in &self.data.projects {
-                let project_id = TreeNodeId::Entity(EntityRef::Project {
-                    slug: project.slug.clone(),
-                });
-                let project_expanded = self.expanded.contains(&project_id);
-                rows.push(TreeRow {
-                    id: project_id,
-                    name: project.name.clone(),
-                    depth: 1,
-                    has_children: !project.tasks.is_empty(),
-                    expanded: project_expanded,
-                    done: project.done,
-                });
-                if project_expanded {
-                    let owner = TaskOwner::Project(project.slug.clone());
-                    for task in &project.tasks {
-                        self.push_task_rows(&owner, Vec::new(), task, 2, &mut rows);
-                    }
-                }
+                self.push_project_rows(Vec::new(), project, 1, &mut rows);
             }
         }
 
@@ -1548,6 +1529,37 @@ impl AppState {
         }
 
         self.selected_index = self.selected_index.min(self.rows.len() - 1);
+    }
+
+    fn push_project_rows(
+        &self,
+        mut parent_path: Vec<String>,
+        project: &ProjectItem,
+        depth: usize,
+        out: &mut Vec<TreeRow>,
+    ) {
+        parent_path.push(project.slug.clone());
+        let project_id = TreeNodeId::Entity(EntityRef::Project {
+            path: parent_path.clone(),
+        });
+        let project_expanded = self.expanded.contains(&project_id);
+        out.push(TreeRow {
+            id: project_id,
+            name: project.name.clone(),
+            depth,
+            has_children: !project.projects.is_empty() || !project.tasks.is_empty(),
+            expanded: project_expanded,
+            done: project.done,
+        });
+        if project_expanded {
+            for sub in &project.projects {
+                self.push_project_rows(parent_path.clone(), sub, depth + 1, out);
+            }
+            let owner = TaskOwner::Project(parent_path);
+            for task in &project.tasks {
+                self.push_task_rows(&owner, Vec::new(), task, depth + 1, out);
+            }
+        }
     }
 
     fn push_event_rows(&self, event: &EventItem, out: &mut Vec<TreeRow>) {
@@ -1627,22 +1639,13 @@ impl AppState {
                 );
             }
         }
-        for project in &self.data.projects {
-            if project.done {
-                continue;
-            }
-            let owner = TaskOwner::Project(project.slug.clone());
-            for task in &project.tasks {
-                collect_matching_tasks(
-                    &owner,
-                    Vec::new(),
-                    task,
-                    self.now,
-                    |t, now| task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
-                    &mut items,
-                );
-            }
-        }
+        collect_matching_project_tasks(
+            &[],
+            &self.data.projects,
+            self.now,
+            |t, now| task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
+            &mut items,
+        );
         items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
         items
             .into_iter()
@@ -1677,22 +1680,13 @@ impl AppState {
                 );
             }
         }
-        for project in &self.data.projects {
-            if project.done {
-                continue;
-            }
-            let owner = TaskOwner::Project(project.slug.clone());
-            for task in &project.tasks {
-                collect_matching_tasks(
-                    &owner,
-                    Vec::new(),
-                    task,
-                    self.now,
-                    task_is_overdue,
-                    &mut items,
-                );
-            }
-        }
+        collect_matching_project_tasks(
+            &[],
+            &self.data.projects,
+            self.now,
+            task_is_overdue,
+            &mut items,
+        );
         items.sort_by(|a, b| cmp_overdue_items(a.0, &a.2, b.0, &b.2));
         items
             .into_iter()
@@ -1710,14 +1704,21 @@ impl AppState {
         self.data.events.iter().find(|e| e.slug == slug)
     }
 
-    pub fn find_project(&self, slug: &str) -> Option<&ProjectItem> {
-        self.data.projects.iter().find(|p| p.slug == slug)
+    pub fn find_project(&self, path: &[String]) -> Option<&ProjectItem> {
+        let mut current_list = &self.data.projects;
+        let mut found: Option<&ProjectItem> = None;
+        for slug in path {
+            let item = current_list.iter().find(|p| p.slug == *slug)?;
+            found = Some(item);
+            current_list = &item.projects;
+        }
+        found
     }
 
     pub fn find_task(&self, owner: &TaskOwner, path: &[String]) -> Option<&TaskItem> {
         let mut current_list = match owner {
             TaskOwner::Event(slug) => &self.find_event(slug)?.tasks,
-            TaskOwner::Project(slug) => &self.find_project(slug)?.tasks,
+            TaskOwner::Project(proj_path) => &self.find_project(proj_path)?.tasks,
         };
         let mut found: Option<&TaskItem> = None;
         for slug in path {
@@ -1734,8 +1735,8 @@ impl AppState {
             EntityRef::Event { slug } => self
                 .find_event(slug)
                 .map(|e| (e.name.as_str(), &e.file_path, e.raw_markdown.as_str())),
-            EntityRef::Project { slug } => self
-                .find_project(slug)
+            EntityRef::Project { path } => self
+                .find_project(path)
                 .map(|p| (p.name.as_str(), &p.file_path, p.raw_markdown.as_str())),
             EntityRef::Task { owner, path } => self
                 .find_task(owner, path)
@@ -1746,7 +1747,7 @@ impl AppState {
     fn entity_done_status(&self, entity: &EntityRef) -> Option<bool> {
         match entity {
             EntityRef::Event { slug } => self.find_event(slug).map(|e| e.done),
-            EntityRef::Project { slug } => self.find_project(slug).map(|p| p.done),
+            EntityRef::Project { path } => self.find_project(path).map(|p| p.done),
             EntityRef::Task { owner, path } => self.find_task(owner, path).map(|t| t.done),
         }
     }
@@ -1784,29 +1785,53 @@ impl AppState {
                 let name = self.find_event(slug).map(|e| e.name.as_str()).unwrap_or(slug);
                 format!("events > {name}")
             }
-            EntityRef::Project { slug } => {
-                let name = self
-                    .find_project(slug)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or(slug);
-                format!("projects > {name}")
+            EntityRef::Project { path } => {
+                let mut parts = vec!["projects".to_string()];
+                let mut list = &self.data.projects;
+                for slug in path {
+                    if let Some(proj) = list.iter().find(|p| p.slug == *slug) {
+                        parts.push(proj.name.clone());
+                        list = &proj.projects;
+                    } else {
+                        parts.push(slug.clone());
+                        break;
+                    }
+                }
+                parts.join(" > ")
             }
             EntityRef::Task { owner, path } => {
-                let (section, owner_slug, owner_info) = match owner {
-                    TaskOwner::Event(slug) => (
-                        "events",
-                        slug.as_str(),
-                        self.find_event(slug).map(|e| (e.name.as_str(), &e.tasks)),
-                    ),
-                    TaskOwner::Project(slug) => (
-                        "projects",
-                        slug.as_str(),
-                        self.find_project(slug).map(|p| (p.name.as_str(), &p.tasks)),
-                    ),
+                let mut parts = Vec::new();
+                let owner_tasks = match owner {
+                    TaskOwner::Event(slug) => {
+                        parts.push("events".to_string());
+                        if let Some(e) = self.find_event(slug) {
+                            parts.push(e.name.clone());
+                            Some(&e.tasks)
+                        } else {
+                            parts.push(slug.clone());
+                            None
+                        }
+                    }
+                    TaskOwner::Project(proj_path) => {
+                        parts.push("projects".to_string());
+                        let mut list = &self.data.projects;
+                        let mut last_tasks = None;
+                        for (idx, slug) in proj_path.iter().enumerate() {
+                            if let Some(proj) = list.iter().find(|p| p.slug == *slug) {
+                                parts.push(proj.name.clone());
+                                list = &proj.projects;
+                                if idx + 1 == proj_path.len() {
+                                    last_tasks = Some(&proj.tasks);
+                                }
+                            } else {
+                                parts.push(slug.clone());
+                                break;
+                            }
+                        }
+                        last_tasks
+                    }
                 };
-                let mut parts = vec![section.to_string()];
-                if let Some((owner_name, tasks)) = owner_info {
-                    parts.push(owner_name.to_string());
+                if let Some(tasks) = owner_tasks {
                     let mut list = tasks;
                     for slug in path {
                         if let Some(task) = list.iter().find(|t| t.slug == *slug) {
@@ -1818,7 +1843,6 @@ impl AppState {
                         }
                     }
                 } else {
-                    parts.push(owner_slug.to_string());
                     parts.extend(path.iter().cloned());
                 }
                 parts.join(" > ")
@@ -2184,34 +2208,15 @@ impl AppState {
         }
 
         let projects_section = TreeNodeId::Section(SectionKind::Projects);
-        for project in &self.data.projects {
-            let project_id = TreeNodeId::Entity(EntityRef::Project {
-                slug: project.slug.clone(),
-            });
-            let breadcrumb = "projects".to_string();
-            if let Some(score) = fuzzy_score(&self.fuzzy_input, &project.name, &breadcrumb) {
-                out.push(FuzzyMatch {
-                    name: project.name.clone(),
-                    breadcrumb,
-                    target: project_id.clone(),
-                    ancestors: vec![projects_section.clone()],
-                    done: project.done,
-                    score,
-                });
-            }
-            let owner = TaskOwner::Project(project.slug.clone());
-            let mut ancestors = vec![projects_section.clone(), project_id];
-            let base_crumb = format!("projects > {}", project.name);
-            collect_fuzzy_task_matches(
-                &owner,
-                &[],
-                &project.tasks,
-                &base_crumb,
-                &self.fuzzy_input,
-                &mut ancestors,
-                &mut out,
-            );
-        }
+        let mut proj_ancestors = vec![projects_section];
+        collect_fuzzy_project_matches(
+            &[],
+            &self.data.projects,
+            "projects",
+            &self.fuzzy_input,
+            &mut proj_ancestors,
+            &mut out,
+        );
 
         if !self.fuzzy_input.is_empty() {
             out.sort_by(|a, b| {
@@ -2376,13 +2381,27 @@ impl AppState {
                     self.set_status("Cannot create projects, events, or tasks in Overdue", true);
                     return;
                 }
+                let parent_path: Vec<String> = match self.selected_entity() {
+                    Some(EntityRef::Project { path }) => path.clone(),
+                    Some(EntityRef::Task {
+                        owner: TaskOwner::Project(path),
+                        ..
+                    }) => path.clone(),
+                    _ => Vec::new(),
+                };
                 self.create_batch(
                     &names,
                     "project",
-                    |storage, name| storage.create_project(name),
+                    |storage, name| storage.create_project_in(&parent_path, name),
                     |expanded, entity| {
                         expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                        expanded.insert(TreeNodeId::Entity(entity.clone()));
+                        if let EntityRef::Project { path } = entity {
+                            for len in 1..=path.len() {
+                                expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+                                    path: path[..len].to_vec(),
+                                }));
+                            }
+                        }
                     },
                     |entity| TreeNodeId::Entity(entity.clone()),
                 );
@@ -2414,7 +2433,7 @@ impl AppState {
                         match self.storage.ensure_project("inbox", "Inbox") {
                             Ok(slug) => {
                                 self.create_tasks_under(
-                                    &TaskOwner::Project(slug),
+                                    &TaskOwner::Project(vec![slug]),
                                     &[],
                                     &names,
                                     Some(&today_str),
@@ -2550,9 +2569,9 @@ impl AppState {
                     select_in_todays,
                 );
             }
-            EntityRef::Project { slug } => {
+            EntityRef::Project { path } => {
                 self.create_tasks_under(
-                    &TaskOwner::Project(slug),
+                    &TaskOwner::Project(path),
                     &[],
                     names,
                     due,
@@ -2588,11 +2607,13 @@ impl AppState {
                             slug: slug.clone(),
                         }));
                     }
-                    TaskOwner::Project(slug) => {
+                    TaskOwner::Project(proj_path) => {
                         expanded.insert(TreeNodeId::Section(SectionKind::Projects));
-                        expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                            slug: slug.clone(),
-                        }));
+                        for len in 1..=proj_path.len() {
+                            expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+                                path: proj_path[..len].to_vec(),
+                            }));
+                        }
                     }
                 }
                 for len in 1..=parent_path.len() {
@@ -3615,6 +3636,52 @@ fn subseq_score(query: &[char], target: &str) -> Option<usize> {
     None
 }
 
+fn collect_fuzzy_project_matches(
+    parent_path: &[String],
+    projects: &[ProjectItem],
+    base_crumb: &str,
+    query: &str,
+    ancestors: &mut Vec<TreeNodeId>,
+    out: &mut Vec<FuzzyMatch>,
+) {
+    for project in projects {
+        let mut path = parent_path.to_vec();
+        path.push(project.slug.clone());
+        let project_id = TreeNodeId::Entity(EntityRef::Project { path: path.clone() });
+        if let Some(score) = fuzzy_score(query, &project.name, base_crumb) {
+            out.push(FuzzyMatch {
+                name: project.name.clone(),
+                breadcrumb: base_crumb.to_string(),
+                target: project_id.clone(),
+                ancestors: ancestors.clone(),
+                done: project.done,
+                score,
+            });
+        }
+        let child_crumb = format!("{base_crumb} > {}", project.name);
+        ancestors.push(project_id);
+        collect_fuzzy_project_matches(
+            &path,
+            &project.projects,
+            &child_crumb,
+            query,
+            ancestors,
+            out,
+        );
+        let owner = TaskOwner::Project(path);
+        collect_fuzzy_task_matches(
+            &owner,
+            &[],
+            &project.tasks,
+            &child_crumb,
+            query,
+            ancestors,
+            out,
+        );
+        ancestors.pop();
+    }
+}
+
 fn collect_fuzzy_task_matches(
     owner: &TaskOwner,
     parent_path: &[String],
@@ -3653,6 +3720,44 @@ fn collect_fuzzy_task_matches(
             out,
         );
         ancestors.pop();
+    }
+}
+
+fn collect_missing_project_tasks_in(
+    parent_path: &[String],
+    projects: &[ProjectItem],
+    out: &mut Vec<(EntityRef, String)>,
+) {
+    for project in projects {
+        if project.done {
+            continue;
+        }
+        let mut path = parent_path.to_vec();
+        path.push(project.slug.clone());
+        collect_missing_project_tasks_in(&path, &project.projects, out);
+        let owner = TaskOwner::Project(path);
+        collect_missing_date_tasks_in(&owner, &[], &project.tasks, out);
+    }
+}
+
+fn collect_matching_project_tasks(
+    parent_path: &[String],
+    projects: &[ProjectItem],
+    now: NaiveDateTime,
+    predicate: fn(&TaskItem, NaiveDateTime) -> bool,
+    out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
+) {
+    for project in projects {
+        if project.done {
+            continue;
+        }
+        let mut path = parent_path.to_vec();
+        path.push(project.slug.clone());
+        collect_matching_project_tasks(&path, &project.projects, now, predicate, out);
+        let owner = TaskOwner::Project(path);
+        for task in &project.tasks {
+            collect_matching_tasks(&owner, Vec::new(), task, now, predicate, out);
+        }
     }
 }
 
@@ -4055,13 +4160,13 @@ mod tests {
 
         // Create multiple sibling tasks under selected project "Web"
         app.execute_command_line("/task Setup UI, Add Auth, Write Tests");
-        let web = app.find_project("web").unwrap();
+        let web = app.find_project(&["web".to_string()]).unwrap();
         assert_eq!(web.tasks.len(), 3);
         assert_eq!(app.selected_row().unwrap().name, "Write Tests");
 
         // Create multiple sibling subtasks under selected task "Write Tests"
         app.execute_command_line("/task Unit, Integration");
-        let web = app.find_project("web").unwrap();
+        let web = app.find_project(&["web".to_string()]).unwrap();
         let write_tests = web.tasks.iter().find(|t| t.name == "Write Tests").unwrap();
         assert_eq!(write_tests.subtasks.len(), 2);
         assert_eq!(app.selected_row().unwrap().name, "Integration");
@@ -4103,10 +4208,10 @@ mod tests {
         )
         .unwrap();
 
-        let EntityRef::Project { slug: proj_slug } = storage.create_project("Backend").unwrap() else {
+        let EntityRef::Project { path: proj_path } = storage.create_project("Backend").unwrap() else {
             panic!("expected project");
         };
-        let owner = TaskOwner::Project(proj_slug.clone());
+        let owner = TaskOwner::Project(proj_path.clone());
         let EntityRef::Task { path: t1, .. } = storage.create_task(&owner, &[], "Midday Task").unwrap() else {
             panic!("expected task");
         };
@@ -4114,7 +4219,7 @@ mod tests {
             panic!("expected task");
         };
 
-        let p_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+        let p_dir = storage.project_dir(&proj_path).join("tasks");
         fs::write(
             p_dir.join(format!("{}.md", t1[0])),
             "---\nname: Midday Task\ndue: 2026-12-17 11:00\n---\n",
@@ -4424,10 +4529,10 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
 
-        let EntityRef::Project { slug: proj_slug } = storage.create_project("Work").unwrap() else {
+        let EntityRef::Project { path: proj_path } = storage.create_project("Work").unwrap() else {
             panic!("expected project");
         };
-        let owner = TaskOwner::Project(proj_slug);
+        let owner = TaskOwner::Project(proj_path);
         let EntityRef::Task { path: t1_path, .. } = storage.create_task(&owner, &[], "Alpha").unwrap() else {
             panic!("expected task");
         };
@@ -4460,7 +4565,7 @@ mod tests {
         app.expanded
             .insert(TreeNodeId::Section(SectionKind::Projects));
         let work_id = TreeNodeId::Entity(EntityRef::Project {
-            slug: "work".to_string(),
+            path: vec!["work".to_string()],
         });
         app.expanded.insert(work_id);
         app.rebuild_rows(None);
@@ -4768,7 +4873,7 @@ mod tests {
             "Today > projects > Inbox > Buy Milk"
         );
 
-        let inbox = app.find_project("inbox").unwrap();
+        let inbox = app.find_project(&["inbox".to_string()]).unwrap();
         assert_eq!(inbox.tasks.len(), 2);
         assert!(inbox.tasks.iter().all(|t| t.due == "2026-12-17"));
 
@@ -4850,12 +4955,12 @@ mod tests {
             )
             .unwrap();
 
-        let EntityRef::Project { slug: proj_slug } = storage.create_project("Backend").unwrap()
+        let EntityRef::Project { path: proj_path } = storage.create_project("Backend").unwrap()
         else {
             panic!("expected project");
         };
-        let proj_owner = TaskOwner::Project(proj_slug.clone());
-        let tasks_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+        let proj_owner = TaskOwner::Project(proj_path.clone());
+        let tasks_dir = storage.project_dir(&proj_path).join("tasks");
 
         for (name, due, done) in [
             ("Recent Overdue", "2026-12-16 14:00", false),
@@ -4879,16 +4984,13 @@ mod tests {
         }
 
         // Subtask under a done project should be excluded from Overdue
-        let EntityRef::Project { slug: done_proj } = storage.create_project("Archived").unwrap()
+        let EntityRef::Project { path: done_proj } = storage.create_project("Archived").unwrap()
         else {
             panic!("expected project");
         };
         storage
             .set_markdown_done(
-                &tmp.path
-                    .join("projects")
-                    .join(&done_proj)
-                    .join("_project.md"),
+                &storage.project_dir(&done_proj).join("_project.md"),
                 true,
             )
             .unwrap();
@@ -4901,9 +5003,8 @@ mod tests {
         };
         storage
             .save_markdown(
-                &tmp.path
-                    .join("projects")
-                    .join(&done_proj)
+                &storage
+                    .project_dir(&done_proj)
                     .join("tasks")
                     .join(format!("{}.md", arch_t[0])),
                 "---\nname: Archived Overdue\ndue: 2026-12-10\n---\n",
@@ -5012,7 +5113,7 @@ mod tests {
             .unwrap();
 
         storage.create_project("Work").unwrap();
-        let work_owner = TaskOwner::Project("work".to_string());
+        let work_owner = TaskOwner::Project(vec!["work".to_string()]);
         let EntityRef::Task { path: p_task, .. } =
             storage.create_task(&work_owner, &[], "Middle Task").unwrap()
         else {
@@ -5030,7 +5131,7 @@ mod tests {
                 slug: "standup".to_string(),
             }),
             TreeNodeId::Entity(EntityRef::Project {
-                slug: "work".to_string(),
+                path: vec!["work".to_string()],
             }),
             TreeNodeId::Entity(EntityRef::Task {
                 owner: work_owner,
@@ -5137,7 +5238,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
 
         storage.create_project("Work").unwrap();
-        let owner = TaskOwner::Project("work".to_string());
+        let owner = TaskOwner::Project(vec!["work".to_string()]);
         for i in 1..=12 {
             storage
                 .create_task(&owner, &[], &format!("Task {i:02}"))
@@ -5201,7 +5302,7 @@ mod tests {
 
         storage.create_event("Chap Kickoff").unwrap();
         storage.create_project("Book").unwrap();
-        let owner = TaskOwner::Project("book".to_string());
+        let owner = TaskOwner::Project(vec!["book".to_string()]);
         let EntityRef::Task { path: chap1, .. } =
             storage.create_task(&owner, &[], "Chap 01").unwrap()
         else {
@@ -5361,11 +5462,11 @@ mod tests {
         )
         .unwrap();
 
-        let EntityRef::Project { slug: proj_slug } = storage.create_project("Work").unwrap() else {
+        let EntityRef::Project { path: proj_path } = storage.create_project("Work").unwrap() else {
             panic!("expected project");
         };
-        let owner = TaskOwner::Project(proj_slug.clone());
-        let tasks_dir = tmp.path.join("projects").join(&proj_slug).join("tasks");
+        let owner = TaskOwner::Project(proj_path.clone());
+        let tasks_dir = storage.project_dir(&proj_path).join("tasks");
         for (name, due) in [
             ("Early Task", "2026-12-17 12:00"),
             ("Late Task", "2026-12-17 16:00"),
@@ -5537,6 +5638,101 @@ mod tests {
         assert_eq!(
             app.editor.lines,
             vec!["alpha", "bb", "gXXma", "dXXta"]
+        );
+    }
+
+    #[test]
+    fn nested_projects_crud_collections_breadcrumbs_fuzzy_and_done() {
+        let tmp = TempDir::new("nested_proj_app");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+
+        // Create parent project, then nested sub-project, then sibling sub-project
+        app.execute_command_line("/project Parent");
+        assert_eq!(app.target_breadcrumb(), "projects > Parent");
+        app.execute_command_line("/project Child A, Child B");
+        assert_eq!(app.target_breadcrumb(), "projects > Parent > Child B");
+
+        // Create task inside Child B -> undated symlink appears at root of `projects`
+        app.execute_command_line("/task Sub Undated");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child B > Sub Undated"
+        );
+        assert!(app.rows.iter().any(|r| {
+            matches!(r.id, TreeNodeId::InMissingDate(_))
+                && r.depth == 1
+                && r.name == "Sub Undated"
+        }));
+
+        // Creating a project while a nested project's task is selected nests inside Child B
+        app.execute_command_line("/project Grandchild");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child B > Grandchild"
+        );
+
+        // Add due-today and overdue tasks inside Grandchild
+        let gc_path = vec![
+            "parent".to_string(),
+            "child-b".to_string(),
+            "grandchild".to_string(),
+        ];
+        let gc_owner = TaskOwner::Project(gc_path.clone());
+        let EntityRef::Task { path: t_today, .. } = app
+            .storage
+            .create_task_with_due(&gc_owner, &[], "GC Today", Some("2026-12-17 23:00"))
+            .unwrap()
+        else {
+            panic!("expected task");
+        };
+        let EntityRef::Task { path: t_late, .. } = app
+            .storage
+            .create_task_with_due(&gc_owner, &[], "GC Overdue", Some("2026-12-15"))
+            .unwrap()
+        else {
+            panic!("expected task");
+        };
+        let _ = (t_today, t_late);
+        app.reload_from_disk(None).unwrap();
+
+        let today_names: Vec<String> = app
+            .collect_todays_items()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(today_names, vec!["GC Today"]);
+        let overdue_names: Vec<String> = app
+            .collect_overdue_tasks()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(overdue_names, vec!["GC Overdue"]);
+
+        // Fuzzy search finds nested sub-project and its task with full breadcrumb
+        app.handle_key(key(KeyCode::Char('f')));
+        app.handle_key(key(KeyCode::Char('f')));
+        type_str(&mut app, "grandchild");
+        let hits = app.fuzzy_matches();
+        assert_eq!(hits[0].name, "Grandchild");
+        assert_eq!(hits[0].breadcrumb, "projects > Parent > Child B");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Marking Parent done excludes all nested tasks from Today, Overdue, and missing-date symlinks
+        let parent_idx = app
+            .rows
+            .iter()
+            .position(|r| r.name == "Parent")
+            .unwrap();
+        app.selected_index = parent_idx;
+        app.execute_command_line("/done");
+        assert!(app.collect_todays_items().is_empty());
+        assert!(app.collect_overdue_tasks().is_empty());
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InMissingDate(_)))
         );
     }
 }

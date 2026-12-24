@@ -8,14 +8,17 @@
         - tasks and events only
         - not any entity is allowed to be created under `Overdue` section
         - sorted by date then alphabet
+
     - Today 
         - tasks/events due today
+
     - events
         - metadata
             - name
             - time from start to end
             - estimated time to complete
             - related docs/notes
+
     - projects, events
         - tasks (can be nested to create subtasks)
             - metadata as a markdown file in a right-sided panel
@@ -23,6 +26,8 @@
                 - due date + estimated remaining time
                 - estimated time to complete
                 - docs
+
+    - project can be nester under another
 
 - metadata as a editable markdown file in a right-sided panel
     - Vim is the main editor
