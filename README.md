@@ -17,7 +17,8 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
   - Linewise (`yy`, `Y`, `dd`) pastes as full lines below/above (`p` / `P`).
   - Inline (`yw`, `y$`, `y0`, `x`) pastes inline after/before the cursor (`p` / `P`).
 - **`/command` Mode with Autocomplete & Batch Create**:
-  - Typing a prefix like `/de` highlights the longest match (`/details`); pressing `Enter` completes `/details ` and pressing `Enter` again confirms.
+  - Typing a prefix like `/de` highlights the longest match (`/details`); use `Tab`/`Shift+Tab` to cycle suggestions, press `Enter` to complete `/details `, and press `Enter` again to confirm.
+  - When typing `/project <names>`, a separate **Project Destination** popup (plus inline `→ <destination>` hint) lets you choose `projects (root)` or any existing project path with `Tab`/`Shift+Tab`.
   - Create multiple items at once using commas (e.g., `/task Setup DB, Auth API, Write Tests`).
 
 ## Installation (Global Command)

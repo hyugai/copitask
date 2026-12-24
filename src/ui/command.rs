@@ -12,19 +12,37 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
     let (border_style, title, content) = match &app.mode {
         AppMode::Command => {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
-            if let Some(spec) = autocomplete_candidate(&app.command_input) {
-                let typed_len = app.command_input.trim_start().chars().count();
-                let suffix: String = spec.name.chars().skip(typed_len).collect();
-                if !suffix.is_empty() {
+            let title = if app.is_project_command_input() {
+                let dests = app.project_destinations();
+                if let Some((_, label)) =
+                    dests.get(app.project_dest_selected.min(dests.len().saturating_sub(1)))
+                {
                     spans.push(Span::styled(
-                        format!("{suffix} "),
-                        Style::default().fg(Color::DarkGray),
+                        format!("  → {label}"),
+                        Style::default().fg(Color::Cyan),
                     ));
                 }
-            }
+                " Command (Tab/S-Tab: destination | Enter: create | Esc: cancel) "
+            } else {
+                let matches = matching_commands(&app.command_input);
+                if autocomplete_candidate(&app.command_input).is_some()
+                    && let Some(spec) =
+                        matches.get(app.command_selected.min(matches.len().saturating_sub(1)))
+                {
+                    let typed_len = app.command_input.trim_start().chars().count();
+                    let suffix: String = spec.name.chars().skip(typed_len).collect();
+                    if !suffix.is_empty() {
+                        spans.push(Span::styled(
+                            format!("{suffix} "),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
+                " Command (Tab/S-Tab: cycle | Enter: complete/run | Esc: cancel) "
+            };
             (
                 Style::default().fg(Color::Yellow),
-                " Command (Enter: complete/run | Tab: complete | Esc: cancel) ",
+                title,
                 Line::from(spans),
             )
         }
@@ -180,9 +198,61 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &AppState)
     }
 }
 
-/// Renders an autocomplete popup directly above the bottom Command box when typing `/...`.
+/// Renders an autocomplete popup directly above the bottom Command box when typing `/...`
+/// or a destination picker when typing `/project <names>`.
 pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppState) {
     if !matches!(app.mode, AppMode::Command) {
+        return;
+    }
+
+    if app.is_project_command_input() {
+        let dests = app.project_destinations();
+        let selected = app.project_dest_selected.min(dests.len().saturating_sub(1));
+        let content_rows = (dests.len().max(1) as u16).min(10);
+        let height = content_rows + 2;
+        if command_area.y < height {
+            return;
+        }
+        let width = command_area.width.min(68);
+        let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
+
+        let items: Vec<ListItem> = dests
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, label))| {
+                let is_sel = idx == selected;
+                let prefix = if is_sel { "> " } else { "  " };
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(label.clone(), style),
+                ]))
+            })
+            .collect();
+
+        frame.render_widget(Clear, popup_area);
+        let mut list_state = ListState::default();
+        list_state.select(Some(selected));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Project Destination (Tab/S-Tab) "),
+            );
+        frame.render_stateful_widget(list, popup_area, &mut list_state);
         return;
     }
 
@@ -198,13 +268,17 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
     let width = command_area.width.min(68);
     let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
 
-    let has_suggestion = autocomplete_candidate(&app.command_input).is_some();
+    let trimmed = app.command_input.trim_start();
+    let has_suggestion = autocomplete_candidate(&app.command_input).is_some()
+        || (trimmed == "/" && app.command_selected > 0);
+    let selected = app.command_selected.min(matches.len().saturating_sub(1));
     let items: Vec<ListItem> = matches
         .iter()
         .enumerate()
         .map(|(idx, spec)| {
-            let prefix = if has_suggestion && idx == 0 { "> " } else { "  " };
-            let item_style = if has_suggestion && idx == 0 {
+            let is_sel = has_suggestion && idx == selected;
+            let prefix = if is_sel { "> " } else { "  " };
+            let item_style = if is_sel {
                 Style::default().bg(Color::DarkGray)
             } else {
                 Style::default()
@@ -233,7 +307,7 @@ pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppStat
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(" Commands "),
+            .title(" Commands (Tab/S-Tab) "),
     );
     frame.render_widget(list, popup_area);
 }

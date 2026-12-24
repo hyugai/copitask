@@ -934,4 +934,33 @@ mod tests {
         assert_eq!(vbuf[(a_x + 2, r0 + 2)].bg, Color::Blue);
         assert_eq!(vbuf[(a_x + 3, r0 + 2)].bg, Color::Blue);
     }
+
+    #[test]
+    fn renders_project_destination_popup_and_inline_hint() {
+        let tmp = TempDir::new("proj_dest_ui");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.execute_command_line("/project Parent");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "project NewSub".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Project Destination (Tab/S-Tab)"));
+        assert!(screen.contains("→ projects > Parent"));
+        assert!(screen.contains("projects (root)"));
+        assert!(screen.contains("> projects > Parent"));
+
+        // Tab cycles to root and updates both inline hint and popup highlight
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let root_screen = buffer_text(&terminal);
+        assert!(root_screen.contains("→ projects (root)"));
+        assert!(root_screen.contains("> projects (root)"));
+    }
 }

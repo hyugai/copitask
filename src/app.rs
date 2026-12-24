@@ -1161,6 +1161,8 @@ pub struct AppState {
     pub details_scroll: u16,
     pub command_input: String,
     pub command_cursor: usize,
+    pub command_selected: usize,
+    pub project_dest_selected: usize,
     pub fuzzy_input: String,
     pub fuzzy_cursor: usize,
     pub fuzzy_selected: usize,
@@ -1210,6 +1212,8 @@ impl AppState {
             details_scroll: 0,
             command_input: String::new(),
             command_cursor: 0,
+            command_selected: 0,
+            project_dest_selected: 0,
             fuzzy_input: String::new(),
             fuzzy_cursor: 0,
             fuzzy_selected: 0,
@@ -2116,7 +2120,54 @@ impl AppState {
         self.mode = AppMode::Command;
         self.command_input = initial.to_string();
         self.command_cursor = self.command_input.chars().count();
+        self.command_selected = 0;
+        self.project_dest_selected = self.default_project_dest_index();
         self.clear_status();
+    }
+
+    /// Returns true when the command input is currently accepting arguments for `/project`.
+    pub fn is_project_command_input(&self) -> bool {
+        let trimmed = self.command_input.trim_start();
+        let Some((cmd, _)) = trimmed.split_once(char::is_whitespace) else {
+            return false;
+        };
+        cmd.eq_ignore_ascii_case("/project")
+    }
+
+    /// Returns `(path, display_label)` options for nesting `/project <names>`, starting with root.
+    pub fn project_destinations(&self) -> Vec<(Vec<String>, String)> {
+        let selected_proj: Option<&[String]> = match self.selected_entity() {
+            Some(EntityRef::Project { path }) => Some(path.as_slice()),
+            Some(EntityRef::Task {
+                owner: TaskOwner::Project(path),
+                ..
+            }) => Some(path.as_slice()),
+            _ => None,
+        };
+        let mut out = vec![(Vec::new(), "projects (root)".to_string())];
+        collect_project_destinations(
+            &[],
+            &self.data.projects,
+            "projects",
+            selected_proj,
+            &mut out,
+        );
+        out
+    }
+
+    fn default_project_dest_index(&self) -> usize {
+        let target: Vec<String> = match self.selected_entity() {
+            Some(EntityRef::Project { path }) => path.clone(),
+            Some(EntityRef::Task {
+                owner: TaskOwner::Project(path),
+                ..
+            }) => path.clone(),
+            _ => Vec::new(),
+        };
+        self.project_destinations()
+            .iter()
+            .position(|(p, _)| p == &target)
+            .unwrap_or(0)
     }
 
     fn yank_selected_details(&mut self) {
@@ -2305,29 +2356,75 @@ impl AppState {
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) {
+        let was_project_cmd = self.is_project_command_input();
+        let mut input_changed = false;
+
         match key.code {
             KeyCode::Esc => {
                 self.command_input.clear();
                 self.command_cursor = 0;
+                self.command_selected = 0;
                 self.mode = self.focus_mode();
+                return;
             }
             KeyCode::Enter => {
-                if let Some(spec) = autocomplete_candidate(&self.command_input) {
-                    self.command_input = format!("{} ", spec.name);
-                    self.command_cursor = self.command_input.chars().count();
-                    return;
+                let trimmed = self.command_input.trim_start();
+                let should_complete_prefix = !trimmed.contains(char::is_whitespace)
+                    && (autocomplete_candidate(&self.command_input).is_some()
+                        || (trimmed == "/" && self.command_selected > 0));
+                if should_complete_prefix {
+                    let matches = matching_commands(&self.command_input);
+                    let idx = self.command_selected.min(matches.len().saturating_sub(1));
+                    if let Some(spec) = matches.get(idx) {
+                        self.command_input = format!("{} ", spec.name);
+                        self.command_cursor = self.command_input.chars().count();
+                        self.command_selected = 0;
+                        if self.is_project_command_input() {
+                            self.project_dest_selected = self.default_project_dest_index();
+                        }
+                        return;
+                    }
                 }
+                let dest_override = if self.is_project_command_input() {
+                    let dests = self.project_destinations();
+                    dests
+                        .get(self.project_dest_selected.min(dests.len().saturating_sub(1)))
+                        .map(|(p, _)| p.clone())
+                } else {
+                    None
+                };
                 let raw = self.command_input.clone();
                 self.command_input.clear();
                 self.command_cursor = 0;
+                self.command_selected = 0;
                 self.mode = self.focus_mode();
-                self.execute_command_line(&raw);
+                self.execute_command_line_with_project_dest(&raw, dest_override);
+                return;
             }
             KeyCode::Tab => {
-                let matches = matching_commands(&self.command_input);
-                if let Some(first) = matches.first() {
-                    self.command_input = format!("{} ", first.name);
-                    self.command_cursor = self.command_input.chars().count();
+                if self.is_project_command_input() {
+                    let len = self.project_destinations().len();
+                    if len > 0 {
+                        self.project_dest_selected = (self.project_dest_selected + 1) % len;
+                    }
+                } else {
+                    let len = matching_commands(&self.command_input).len();
+                    if len > 0 {
+                        self.command_selected = (self.command_selected + 1) % len;
+                    }
+                }
+            }
+            KeyCode::BackTab => {
+                if self.is_project_command_input() {
+                    let len = self.project_destinations().len();
+                    if len > 0 {
+                        self.project_dest_selected = (self.project_dest_selected + len - 1) % len;
+                    }
+                } else {
+                    let len = matching_commands(&self.command_input).len();
+                    if len > 0 {
+                        self.command_selected = (self.command_selected + len - 1) % len;
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -2335,6 +2432,7 @@ impl AppState {
                     let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor - 1);
                     self.command_input.remove(idx);
                     self.command_cursor -= 1;
+                    input_changed = true;
                 }
             }
             KeyCode::Delete => {
@@ -2342,6 +2440,7 @@ impl AppState {
                 if self.command_cursor < len {
                     let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor);
                     self.command_input.remove(idx);
+                    input_changed = true;
                 }
             }
             KeyCode::Left => {
@@ -2361,12 +2460,29 @@ impl AppState {
                 let idx = MarkdownEditor::byte_index(&self.command_input, self.command_cursor);
                 self.command_input.insert(idx, ch);
                 self.command_cursor += 1;
+                input_changed = true;
             }
             _ => {}
         }
+
+        if input_changed {
+            self.command_selected = 0;
+            if !was_project_cmd && self.is_project_command_input() {
+                self.project_dest_selected = self.default_project_dest_index();
+            }
+        }
     }
 
+    #[cfg(test)]
     pub fn execute_command_line(&mut self, raw: &str) {
+        self.execute_command_line_with_project_dest(raw, None);
+    }
+
+    fn execute_command_line_with_project_dest(
+        &mut self,
+        raw: &str,
+        project_dest_override: Option<Vec<String>>,
+    ) {
         let parsed = match parse_command(raw) {
             Ok(cmd) => cmd,
             Err(err) => {
@@ -2381,13 +2497,16 @@ impl AppState {
                     self.set_status("Cannot create projects, events, or tasks in Overdue", true);
                     return;
                 }
-                let parent_path: Vec<String> = match self.selected_entity() {
-                    Some(EntityRef::Project { path }) => path.clone(),
-                    Some(EntityRef::Task {
-                        owner: TaskOwner::Project(path),
-                        ..
-                    }) => path.clone(),
-                    _ => Vec::new(),
+                let parent_path: Vec<String> = match project_dest_override {
+                    Some(path) => path,
+                    None => match self.selected_entity() {
+                        Some(EntityRef::Project { path }) => path.clone(),
+                        Some(EntityRef::Task {
+                            owner: TaskOwner::Project(path),
+                            ..
+                        }) => path.clone(),
+                        _ => Vec::new(),
+                    },
                 };
                 self.create_batch(
                     &names,
@@ -3634,6 +3753,26 @@ fn subseq_score(query: &[char], target: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn collect_project_destinations(
+    parent_path: &[String],
+    projects: &[ProjectItem],
+    base_crumb: &str,
+    selected_proj: Option<&[String]>,
+    out: &mut Vec<(Vec<String>, String)>,
+) {
+    for project in projects {
+        let mut path = parent_path.to_vec();
+        path.push(project.slug.clone());
+        let selected_inside = selected_proj.is_some_and(|sp| sp.starts_with(&path));
+        if project.done && !selected_inside {
+            continue;
+        }
+        let crumb = format!("{base_crumb} > {}", project.name);
+        out.push((path.clone(), crumb.clone()));
+        collect_project_destinations(&path, &project.projects, &crumb, selected_proj, out);
+    }
 }
 
 fn collect_fuzzy_project_matches(
@@ -5734,5 +5873,63 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r.id, TreeNodeId::InMissingDate(_)))
         );
+    }
+
+    #[test]
+    fn command_and_project_destination_tab_and_shift_tab_cycling() {
+        let tmp = TempDir::new("cmd_dest_tab");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Command-name cycling on `/de` (["/details", "/del"])
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "de");
+        assert_eq!(app.command_selected, 0);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.command_selected, 1);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.command_selected, 0);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.command_selected, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.command_input, "/del ");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Create Parent > Child, then use `/project ` destination picker to create RootProj at root
+        app.execute_command_line("/project Parent");
+        app.execute_command_line("/project Child");
+        assert_eq!(app.target_breadcrumb(), "projects > Parent > Child");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project ");
+        assert!(app.is_project_command_input());
+        // Destinations: [0] projects (root), [1] projects > Parent, [2] projects > Parent > Child
+        let dests = app.project_destinations();
+        assert_eq!(dests.len(), 3);
+        assert_eq!(app.project_dest_selected, 2); // defaults to currently selected Child
+
+        // Tab wraps to root (0); BackTab wraps back to Child (2)
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.project_dest_selected, 0);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.project_dest_selected, 2);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.project_dest_selected, 0);
+
+        type_str(&mut app, "RootProj");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.target_breadcrumb(), "projects > RootProj");
+        assert!(app.find_project(&["rootproj".to_string()]).is_some());
+
+        // From RootProj, cycle destination to `projects > Parent` and create nested Sibling
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project Sibling");
+        // Destinations: [0] root, [1] Parent, [2] Parent > Child, [3] RootProj (default)
+        assert_eq!(app.project_dest_selected, 3);
+        app.handle_key(key(KeyCode::BackTab)); // 2
+        app.handle_key(key(KeyCode::BackTab)); // 1 (projects > Parent)
+        assert_eq!(app.project_dest_selected, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.target_breadcrumb(), "projects > Parent > Sibling");
     }
 }
