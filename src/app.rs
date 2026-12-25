@@ -14,9 +14,10 @@ use crate::model::{
     TreeRow,
 };
 use crate::storage::{
-    Storage, cmp_by_date_to_today, cmp_overdue_items, effective_event_datetime, event_is_overdue,
-    event_is_today, event_missing_start, overdue_event_datetime, parse_datetime_prefix,
-    task_is_due_today, task_is_ongoing, task_is_overdue, task_missing_due,
+    Storage, cmp_by_date_to_today, cmp_overdue_items, effective_event_datetime, event_is_ongoing,
+    event_is_overdue, event_is_today, event_missing_start, overdue_event_datetime,
+    parse_datetime_prefix, parse_frontmatter, slugify, task_is_due_today, task_is_ongoing,
+    task_is_overdue, task_missing_due,
 };
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
@@ -1380,7 +1381,7 @@ impl AppState {
             }
         }
 
-        // 2. ongoing section (in-progress tasks only)
+        // 2. ongoing section (in-progress events and tasks)
         let ongoing_id = TreeNodeId::Section(SectionKind::Ongoing);
         let ongoing_items = self.collect_ongoing_tasks();
         let ongoing_expanded = self.expanded.contains(&ongoing_id);
@@ -1489,6 +1490,7 @@ impl AppState {
                         self.push_event_rows(event, &mut rows);
                     }
                     EventTopItem::UndatedTask(entity_ref, name) => {
+                        let ongoing = self.entity_ongoing_status(&entity_ref);
                         rows.push(TreeRow {
                             id: TreeNodeId::InMissingDate(entity_ref),
                             name,
@@ -1496,7 +1498,7 @@ impl AppState {
                             has_children: false,
                             expanded: false,
                             done: false,
-                            ongoing: false,
+                            ongoing,
                         });
                     }
                 }
@@ -1530,6 +1532,7 @@ impl AppState {
         });
         if projects_expanded {
             for (entity_ref, name) in missing_project_tasks {
+                let ongoing = self.entity_ongoing_status(&entity_ref);
                 rows.push(TreeRow {
                     id: TreeNodeId::InMissingDate(entity_ref),
                     name,
@@ -1537,7 +1540,7 @@ impl AppState {
                     has_children: false,
                     expanded: false,
                     done: false,
-                    ongoing: false,
+                    ongoing,
                 });
             }
             for project in &self.data.projects {
@@ -1614,7 +1617,7 @@ impl AppState {
             has_children: !event.tasks.is_empty(),
             expanded: event_expanded,
             done: event.done,
-            ongoing: false,
+            ongoing: event.ongoing,
         });
         if event_expanded {
             let owner = TaskOwner::Event(event.slug.clone());
@@ -1660,7 +1663,10 @@ impl AppState {
             if event.done {
                 continue;
             }
-            if event_is_today(event, self.today) && !event_is_overdue(event, self.now) {
+            if !event.ongoing
+                && event_is_today(event, self.today)
+                && !event_is_overdue(event, self.now)
+            {
                 items.push((
                     effective_event_datetime(event, self.today),
                     EntityRef::Event {
@@ -1703,6 +1709,15 @@ impl AppState {
             if event.done {
                 continue;
             }
+            if event_is_ongoing(event) {
+                items.push((
+                    overdue_event_datetime(event),
+                    EntityRef::Event {
+                        slug: event.slug.clone(),
+                    },
+                    event.name.clone(),
+                ));
+            }
             let owner = TaskOwner::Event(event.slug.clone());
             for task in &event.tasks {
                 collect_matching_tasks(
@@ -1735,7 +1750,7 @@ impl AppState {
             if event.done {
                 continue;
             }
-            if event_is_overdue(event, self.now) {
+            if !event.ongoing && event_is_overdue(event, self.now) {
                 items.push((
                     overdue_event_datetime(event),
                     EntityRef::Event {
@@ -2225,6 +2240,31 @@ impl AppState {
         Some(resolved)
     }
 
+    /// Returns the base project path for `/project <name>` when no `/` path separator is given:
+    /// the selected project itself, or the owning project if a project task/subtask is selected
+    /// (including via `Today` or missing-date symlinks). Otherwise returns root (`Vec::new()`).
+    fn current_project_scope(&self) -> Vec<String> {
+        match self.selected_row().map(|r| &r.id) {
+            Some(
+                TreeNodeId::Entity(EntityRef::Project { path })
+                | TreeNodeId::InTodays(EntityRef::Project { path })
+                | TreeNodeId::Entity(EntityRef::Task {
+                    owner: TaskOwner::Project(path),
+                    ..
+                })
+                | TreeNodeId::InTodays(EntityRef::Task {
+                    owner: TaskOwner::Project(path),
+                    ..
+                })
+                | TreeNodeId::InMissingDate(EntityRef::Task {
+                    owner: TaskOwner::Project(path),
+                    ..
+                }),
+            ) => path.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Returns the base `(TaskOwner, task_path, due_today)` scope for `/task` based on the
     /// currently selected tree row. For `Today` header, points at `inbox` (even if not yet on disk).
     fn current_task_scope(&self) -> Option<(TaskOwner, Vec<String>, bool)> {
@@ -2239,7 +2279,7 @@ impl AppState {
                 }
                 EntityRef::Task { owner, path } => Some((owner.clone(), path.clone(), true)),
             },
-            Some(TreeNodeId::Entity(entity)) => match entity {
+            Some(TreeNodeId::Entity(entity) | TreeNodeId::InMissingDate(entity)) => match entity {
                 EntityRef::Event { slug } => {
                     Some((TaskOwner::Event(slug.clone()), Vec::new(), false))
                 }
@@ -2753,6 +2793,7 @@ impl AppState {
                     return;
                 }
                 let mut resolved_targets = Vec::with_capacity(entries.len());
+                let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
                 for entry in &entries {
                     let entry = entry.trim();
                     let (parent_path, leaf_name) = if let Some((parent_str, leaf_raw)) =
@@ -2777,8 +2818,18 @@ impl AppState {
                         };
                         (path, leaf.to_string())
                     } else {
-                        (Vec::new(), entry.to_string())
+                        (self.current_project_scope(), entry.to_string())
                     };
+                    let slug = slugify(&leaf_name);
+                    if self.project_sibling_exists(&parent_path, &leaf_name, None)
+                        || !seen.insert((parent_path.clone(), slug))
+                    {
+                        self.set_status(
+                            format!("Project \"{leaf_name}\" already exists here"),
+                            true,
+                        );
+                        return;
+                    }
                     resolved_targets.push((parent_path, leaf_name));
                 }
 
@@ -2831,6 +2882,15 @@ impl AppState {
                     );
                     return;
                 }
+                let mut seen: HashSet<String> = HashSet::new();
+                for name in &names {
+                    let trimmed = name.trim();
+                    let slug = slugify(trimmed);
+                    if self.event_sibling_exists(trimmed, None) || !seen.insert(slug) {
+                        self.set_status(format!("Event \"{trimmed}\" already exists"), true);
+                        return;
+                    }
+                }
                 self.create_batch(
                     &names,
                     "event",
@@ -2856,6 +2916,7 @@ impl AppState {
                 );
 
                 let mut resolved_targets = Vec::with_capacity(entries.len());
+                let mut seen: HashSet<(TaskOwner, Vec<String>, String)> = HashSet::new();
                 let mut needs_inbox = false;
                 for entry in &entries {
                     let entry = entry.trim();
@@ -2896,6 +2957,16 @@ impl AppState {
                         };
                         (base_owner, base_task_path, entry.to_string(), due, in_todays)
                     };
+                    let slug = slugify(&target.2);
+                    if self.task_sibling_exists(&target.0, &target.1, &target.2, None)
+                        || !seen.insert((target.0.clone(), target.1.clone(), slug))
+                    {
+                        self.set_status(
+                            format!("Task \"{}\" already exists here", target.2),
+                            true,
+                        );
+                        return;
+                    }
                     resolved_targets.push(target);
                 }
 
@@ -2967,24 +3038,30 @@ impl AppState {
             }
             ParsedCommand::Ongoing => {
                 let Some(entity) = self.selected_entity().cloned() else {
-                    self.set_status("Select a task or subtask to mark ongoing", true);
+                    self.set_status("Select an event, task, or subtask to mark ongoing", true);
                     return;
                 };
-                let EntityRef::Task {
-                    ref owner,
-                    ref path,
-                } = entity
-                else {
-                    self.set_status("Select a task or subtask to mark ongoing", true);
-                    return;
+                let (label, file_path, current_ongoing) = match &entity {
+                    EntityRef::Event { slug } => {
+                        let Some(event) = self.find_event(slug) else {
+                            self.set_status("Selected event could not be loaded", true);
+                            return;
+                        };
+                        (event.name.clone(), event.file_path.clone(), event.ongoing)
+                    }
+                    EntityRef::Task { owner, path } => {
+                        let Some(task) = self.find_task(owner, path) else {
+                            self.set_status("Selected task could not be loaded", true);
+                            return;
+                        };
+                        (task.name.clone(), task.file_path.clone(), task.ongoing)
+                    }
+                    EntityRef::Project { .. } => {
+                        self.set_status("Select an event, task, or subtask to mark ongoing", true);
+                        return;
+                    }
                 };
-                let Some(task) = self.find_task(owner, path) else {
-                    self.set_status("Selected task could not be loaded", true);
-                    return;
-                };
-                let label = task.name.clone();
-                let file_path = task.file_path.clone();
-                let next_ongoing = !task.ongoing;
+                let next_ongoing = !current_ongoing;
                 if let Err(err) = self.storage.set_markdown_ongoing(&file_path, next_ongoing) {
                     self.set_status(format!("Failed to update status: {err}"), true);
                     return;
@@ -3039,6 +3116,111 @@ impl AppState {
             }
             Some(TreeNodeId::Section(SectionKind::Ongoing) | TreeNodeId::InOngoing(_)) => {
                 Some("Ongoing")
+            }
+            _ => None,
+        }
+    }
+
+    fn entity_ongoing_status(&self, entity: &EntityRef) -> bool {
+        match entity {
+            EntityRef::Event { slug } => self.find_event(slug).is_some_and(event_is_ongoing),
+            EntityRef::Task { owner, path } => {
+                self.find_task(owner, path).is_some_and(task_is_ongoing)
+            }
+            EntityRef::Project { .. } => false,
+        }
+    }
+
+    fn projects_at(&self, parent_path: &[String]) -> &[ProjectItem] {
+        if parent_path.is_empty() {
+            &self.data.projects
+        } else {
+            self.find_project(parent_path)
+                .map(|p| p.projects.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    fn tasks_at(&self, owner: &TaskOwner, parent_path: &[String]) -> &[TaskItem] {
+        if parent_path.is_empty() {
+            match owner {
+                TaskOwner::Event(slug) => self
+                    .find_event(slug)
+                    .map(|e| e.tasks.as_slice())
+                    .unwrap_or(&[]),
+                TaskOwner::Project(path) => self
+                    .find_project(path)
+                    .map(|p| p.tasks.as_slice())
+                    .unwrap_or(&[]),
+            }
+        } else {
+            self.find_task(owner, parent_path)
+                .map(|t| t.subtasks.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    fn event_sibling_exists(&self, name: &str, exclude_slug: Option<&str>) -> bool {
+        let slug = slugify(name);
+        self.data.events.iter().any(|e| {
+            exclude_slug != Some(e.slug.as_str())
+                && (e.slug == slug || e.name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn project_sibling_exists(
+        &self,
+        parent_path: &[String],
+        name: &str,
+        exclude_slug: Option<&str>,
+    ) -> bool {
+        let slug = slugify(name);
+        self.projects_at(parent_path).iter().any(|p| {
+            exclude_slug != Some(p.slug.as_str())
+                && (p.slug == slug || p.name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn task_sibling_exists(
+        &self,
+        owner: &TaskOwner,
+        parent_path: &[String],
+        name: &str,
+        exclude_slug: Option<&str>,
+    ) -> bool {
+        let slug = slugify(name);
+        self.tasks_at(owner, parent_path).iter().any(|t| {
+            exclude_slug != Some(t.slug.as_str())
+                && (t.slug == slug || t.name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn duplicate_sibling_error_for_entity(&self, entity: &EntityRef, new_name: &str) -> Option<String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return None;
+        }
+        match entity {
+            EntityRef::Event { slug } if self.event_sibling_exists(new_name, Some(slug)) => {
+                Some(format!("Event \"{new_name}\" already exists"))
+            }
+            EntityRef::Project { path } if !path.is_empty() => {
+                let parent = &path[..path.len() - 1];
+                let own_slug = path.last().map(String::as_str);
+                if self.project_sibling_exists(parent, new_name, own_slug) {
+                    Some(format!("Project \"{new_name}\" already exists here"))
+                } else {
+                    None
+                }
+            }
+            EntityRef::Task { owner, path } if !path.is_empty() => {
+                let parent = &path[..path.len() - 1];
+                let own_slug = path.last().map(String::as_str);
+                if self.task_sibling_exists(owner, parent, new_name, own_slug) {
+                    Some(format!("Task \"{new_name}\" already exists here"))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -3969,6 +4151,17 @@ impl AppState {
             return false;
         };
         let content = self.editor.text();
+        if let Some(entity) = self.editor.entity.as_ref() {
+            let (fields, _) = parse_frontmatter(&content);
+            if let Some((_, new_name)) = fields
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+                && let Some(err) = self.duplicate_sibling_error_for_entity(entity, new_name)
+            {
+                self.set_status(err, true);
+                return false;
+            }
+        }
         if let Err(err) = self.storage.save_markdown(&path, &content) {
             self.set_status(format!("Save failed: {err}"), true);
             return false;
@@ -6250,11 +6443,11 @@ mod tests {
         assert_eq!(app.command_input, "/del ");
         app.handle_key(key(KeyCode::Esc));
 
-        // Create Parent > Child > Grandchild, plus Alpha at root
+        // Create Parent > Child > Grandchild, plus Alpha at root via explicit leading `/`
         app.execute_command_line("/project Parent");
         app.execute_command_line("/project Parent/Child");
         app.execute_command_line("/project Parent/Child/Grandchild");
-        app.execute_command_line("/project Alpha");
+        app.execute_command_line("/project /Alpha");
         assert_eq!(app.target_breadcrumb(), "projects > Alpha");
 
         // Typing `/project par` completes 1 level only (`Parent`, NOT `Child` or `Grandchild`)
@@ -6291,9 +6484,31 @@ mod tests {
             "projects > Parent > Child > LeafNew"
         );
 
-        // Plain `/project BrandNew` (no `/`, no match) creates at root
+        // Plain `/project BrandNew` (no `/`, no match) while a nested project is selected creates under it
         app.handle_key(key(KeyCode::Char('/')));
-        type_str(&mut app, "project BrandNew");
+        type_str(&mut app, "project SubFromSel");
+        assert!(app.active_path_completion().is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child > LeafNew > SubFromSel"
+        );
+
+        // Plain `/project` while a task inside a project is selected creates inside that task's owning project
+        app.execute_command_line("/task TaskInSub");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child > LeafNew > SubFromSel > TaskInSub"
+        );
+        app.execute_command_line("/project SiblingProj");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Parent > Child > LeafNew > SubFromSel > SiblingProj"
+        );
+
+        // Explicit leading `/` escapes back to root even when a nested project is selected
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "project /BrandNew");
         assert!(app.active_path_completion().is_none());
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.target_breadcrumb(), "projects > BrandNew");
@@ -6355,7 +6570,7 @@ mod tests {
         })));
         app.execute_command_line("/task Archived");
         app.execute_command_line("/done");
-        app.execute_command_line("/project DoneProj");
+        app.execute_command_line("/project /DoneProj");
         app.execute_command_line("/done");
         app.execute_command_line("/event Launch");
         app.execute_command_line("/task Checklist");
@@ -6464,6 +6679,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(errand.due, "2026-12-17");
+
+        // Creating a task or project while a missing-date symlink is selected targets that task / its owning project
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Projects));
+        app.rebuild_rows(Some(TreeNodeId::InMissingDate(EntityRef::Task {
+            owner: TaskOwner::Project(vec!["work".to_string()]),
+            path: vec!["docs".to_string()],
+        })));
+        app.execute_command_line("/task FromSymlink");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Work > Docs > FromSymlink"
+        );
+        app.execute_command_line("/project FromSymlinkProj");
+        assert_eq!(
+            app.target_breadcrumb(),
+            "projects > Work > FromSymlinkProj"
+        );
 
         // Unknown parent path, empty leaf, and leading slash report errors atomically
         app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Projects)));
@@ -6659,5 +6892,175 @@ mod tests {
             .unwrap();
         assert!(saved_task.done);
         assert!(!saved_task.ongoing);
+    }
+
+    #[test]
+    fn prevents_duplicate_siblings_in_create_batch_and_edit_rename() {
+        let tmp = TempDir::new("no_dup_siblings_app");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // In-batch duplicate on Today does not create an empty Inbox project
+        app.execute_command_line("/task Pay, pay");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("already exists"))
+        );
+        assert!(app.find_project(&["inbox".to_string()]).is_none());
+
+        // Atomic batch rejection for events and projects
+        app.execute_command_line("/event Sync");
+        app.execute_command_line("/event Demo, Sync");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("already exists"))
+        );
+        assert!(app.find_event("demo").is_none());
+
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/project /Other, /Work");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("already exists"))
+        );
+        assert!(app.find_project(&["other".to_string()]).is_none());
+
+        // Duplicate done sibling is also blocked
+        app.execute_command_line("/project /Work/DoneSub");
+        app.execute_command_line("/done");
+        app.execute_command_line("/project /Work/donesub");
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("already exists"))
+        );
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().projects.len(), 1);
+
+        // Same name allowed under a different parent
+        app.execute_command_line("/project /Other");
+        app.execute_command_line("/project /Other/DoneSub");
+        assert!(
+            app.find_project(&["other".to_string(), "donesub".to_string()])
+                .is_some()
+        );
+
+        // Option A: direct task and sub-project under Work may share the same name
+        app.execute_command_line("/task /Work/DoneSub");
+        assert!(
+            app.find_task(
+                &TaskOwner::Project(vec!["work".to_string()]),
+                &["donesub".to_string()],
+            )
+            .is_some()
+        );
+
+        // Duplicate rename via /edit is blocked and keeps editor open/dirty
+        app.execute_command_line("/task /Work/Alpha");
+        app.execute_command_line("/task /Work/Beta");
+        app.execute_command_line("/edit");
+        app.editor.lines[1] = "name: alpha".to_string();
+        app.editor.dirty = true;
+        assert!(!app.save_editor());
+        assert!(app.editor.dirty);
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("already exists"))
+        );
+
+        // Recasing own name via /edit is still allowed
+        app.editor.lines[1] = "name: BETA".to_string();
+        assert!(app.save_editor());
+        assert!(!app.editor.dirty);
+    }
+
+    #[test]
+    fn ongoing_supports_events_exclusively_with_independent_child_tasks() {
+        let tmp = TempDir::new("ongoing_events");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.create_event("Today Conf").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("today-conf.md"),
+                "---\nname: Today Conf\nstart: 2026-12-17 09:00\nend: 2026-12-17 18:00\n---\n",
+            )
+            .unwrap();
+        let ev_owner = TaskOwner::Event("today-conf".to_string());
+        storage
+            .create_task_with_due(&ev_owner, &[], "Conf Prep", Some("2026-12-17"))
+            .unwrap();
+        storage.create_event("Past Summit").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("past-summit.md"),
+                "---\nname: Past Summit\nstart: 2026-12-15 09:00\nend: 2026-12-15 17:00\n---\n",
+            )
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Ongoing));
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Todays));
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Overdue));
+        app.rebuild_rows(None);
+
+        // Mark Today Conf ongoing -> moves from Today to Ongoing, while its child task stays in Today
+        app.rebuild_rows(Some(TreeNodeId::Entity(EntityRef::Event {
+            slug: "today-conf".to_string(),
+        })));
+        app.execute_command_line("/ongoing");
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOngoing(_)) && r.name == "Today Conf")
+        );
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Today Conf")
+        );
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Conf Prep")
+        );
+
+        // Mark Past Summit ongoing -> moves from Overdue to Ongoing (sorted desc)
+        app.rebuild_rows(Some(TreeNodeId::Entity(EntityRef::Event {
+            slug: "past-summit".to_string(),
+        })));
+        app.execute_command_line("/ongoing");
+        let ongoing_names: Vec<&str> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOngoing(_)))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(ongoing_names, vec!["Today Conf", "Past Summit"]);
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Past Summit")
+        );
+
+        // Marking an ongoing event /done clears ongoing and removes it from Ongoing
+        app.rebuild_rows(Some(TreeNodeId::InOngoing(EntityRef::Event {
+            slug: "today-conf".to_string(),
+        })));
+        app.execute_command_line("/done");
+        let ev = app.find_event("today-conf").unwrap();
+        assert!(ev.done);
+        assert!(!ev.ongoing);
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOngoing(_)) && r.name == "Today Conf")
+        );
     }
 }

@@ -103,8 +103,6 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             Some(EntityRef::Task { .. }) => {
                 if row.done {
                     (ICON_TASK_DONE, Style::default().fg(Color::Green))
-                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
-                    (ICON_ONGOING, Style::default().fg(Color::Blue))
                 } else {
                     (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
                 }
@@ -208,10 +206,10 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let (overdue_tasks, overdue_events) = count_items(&app.collect_overdue_tasks());
-    let (ongoing_tasks, _) = count_items(&app.collect_ongoing_tasks());
+    let (ongoing_tasks, ongoing_events) = count_items(&app.collect_ongoing_tasks());
     let (today_tasks, today_events) = count_items(&app.collect_todays_items());
     let overdue_summary = format_section_summary(overdue_tasks, overdue_events);
-    let ongoing_summary = format_section_summary(ongoing_tasks, 0);
+    let ongoing_summary = format_section_summary(ongoing_tasks, ongoing_events);
     let today_summary = format_section_summary(today_tasks, today_events);
     let events_missing_summary =
         format_missing_date_summary(count_missing_event_dates(&app.data.events));
@@ -295,11 +293,17 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             }
             _ => format!("{icon} "),
         };
-        let mut spans = vec![
-            Span::raw(indent),
-            Span::styled(icon_text, icon_style),
-            Span::styled(row.name.as_str(), name_style),
-        ];
+        let mut spans = vec![Span::raw(indent)];
+        if row.ongoing && !row.done && !matches!(row.id, TreeNodeId::InOngoing(_)) {
+            let prefix_style = if is_selected {
+                selected_text_style
+            } else {
+                Style::default().fg(Color::Blue)
+            };
+            spans.push(Span::styled(format!("{ICON_ONGOING}  "), prefix_style));
+        }
+        spans.push(Span::styled(icon_text, icon_style));
+        spans.push(Span::styled(row.name.as_str(), name_style));
         let summary = match &row.id {
             TreeNodeId::Section(SectionKind::Overdue) => {
                 overdue_summary.as_deref().map(|s| (s, Color::DarkGray))
@@ -449,9 +453,10 @@ mod tests {
             row_icon_and_style(&app, &in_ongoing_row),
             (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
         );
+        // Canonical ongoing tasks keep their default leading icon; ICON_ONGOING is prepended in render_hierarchy
         assert_eq!(
             row_icon_and_style(&app, &canonical_row),
-            (ICON_ONGOING, Style::default().fg(Color::Blue))
+            (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
         );
     }
 }

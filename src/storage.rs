@@ -91,10 +91,12 @@ impl Storage {
         }
         self.ensure_dirs()?;
 
-        let slug = unique_slug(&slugify(name), |candidate| {
-            self.events_dir().join(format!("{candidate}.md")).exists()
-                || self.events_dir().join(candidate).exists()
-        });
+        let slug = slugify(name);
+        if self.events_dir().join(format!("{slug}.md")).exists()
+            || self.events_dir().join(&slug).exists()
+        {
+            bail!("event \"{name}\" already exists");
+        }
         let path = self.events_dir().join(format!("{slug}.md"));
         fs::write(&path, event_template(name))
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -135,14 +137,14 @@ impl Storage {
             if !parent_dir.is_dir() {
                 bail!("parent project '{}' does not exist", parent_path.join("/"));
             }
-            let sub_dir = parent_dir.join("projects");
-            fs::create_dir_all(&sub_dir)?;
-            sub_dir
+            parent_dir.join("projects")
         };
 
-        let slug = unique_slug(&slugify(name), |candidate| {
-            container_dir.join(candidate).exists()
-        });
+        let slug = slugify(name);
+        if container_dir.join(&slug).exists() {
+            bail!("project \"{name}\" already exists here");
+        }
+        fs::create_dir_all(&container_dir)?;
         let project_dir = container_dir.join(&slug);
         fs::create_dir_all(project_dir.join("tasks"))?;
         let md_path = project_dir.join("_project.md");
@@ -187,13 +189,15 @@ impl Storage {
         }
         self.ensure_dirs()?;
 
+        let slug = slugify(name);
+        let check_dir = self.task_list_dir(owner, parent_path);
+        if check_dir.join(format!("{slug}.md")).exists() || check_dir.join(&slug).exists() {
+            bail!("task \"{name}\" already exists here");
+        }
+
         let container_dir = self.resolve_task_container_for_insert(owner, parent_path)?;
         fs::create_dir_all(&container_dir)?;
 
-        let slug = unique_slug(&slugify(name), |candidate| {
-            container_dir.join(format!("{candidate}.md")).exists()
-                || container_dir.join(candidate).exists()
-        });
         let task_file = container_dir.join(format!("{slug}.md"));
         fs::write(&task_file, task_template_with_due(name, due))
             .with_context(|| format!("failed to write {}", task_file.display()))?;
@@ -400,6 +404,7 @@ fn load_event_file(slug: &str, path: &Path, tasks: Vec<TaskItem>) -> Result<Even
         end: field_or(&fields, "end", ""),
         estimated: field_or(&fields, "estimated", ""),
         done: field_bool(&fields, "done"),
+        ongoing: field_bool(&fields, "ongoing"),
         file_path: path.to_path_buf(),
         raw_markdown,
         tasks,
@@ -770,6 +775,11 @@ pub fn cmp_overdue_items(
     .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
 }
 
+/// Returns true when an Event is marked `ongoing: true` and not `done`.
+pub fn event_is_ongoing(event: &EventItem) -> bool {
+    !event.done && event.ongoing
+}
+
 /// Returns true when a Task is marked `ongoing: true` and not `done`.
 pub fn task_is_ongoing(task: &TaskItem) -> bool {
     !task.done && task.ongoing
@@ -854,23 +864,6 @@ pub fn slugify(name: &str) -> String {
         "untitled".to_string()
     } else {
         slug
-    }
-}
-
-fn unique_slug<F>(base: &str, mut exists: F) -> String
-where
-    F: FnMut(&str) -> bool,
-{
-    if !exists(base) {
-        return base.to_string();
-    }
-    let mut counter = 2usize;
-    loop {
-        let candidate = format!("{base}-{counter}");
-        if !exists(&candidate) {
-            return candidate;
-        }
-        counter += 1;
     }
 }
 
@@ -968,6 +961,7 @@ mod tests {
             end: "2026-12-18 17:00".into(),
             estimated: "16h".into(),
             done: false,
+            ongoing: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             tasks: Vec::new(),
@@ -1347,6 +1341,7 @@ mod tests {
             end: end.into(),
             estimated: String::new(),
             done,
+            ongoing: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             tasks: Vec::new(),
@@ -1443,5 +1438,57 @@ mod tests {
             .unwrap();
         let after_parent_del = storage.load_all_with_date(today).unwrap();
         assert!(after_parent_del.projects.is_empty());
+    }
+
+    #[test]
+    fn rejects_duplicate_siblings_per_entity_type_without_side_effects() {
+        let tmp = TempDir::new("reject_dup_siblings");
+        let storage = Storage::new(tmp.path.clone());
+
+        // Duplicate events (case/punctuation slug collision)
+        storage.create_event("Standup").unwrap();
+        assert!(storage.create_event("standup").is_err());
+        assert!(storage.create_event("Standup!").is_err());
+        assert!(!tmp.path.join("events").join("standup-2.md").exists());
+
+        // Duplicate projects at root and nested level
+        let EntityRef::Project { path: work } = storage.create_project("Work").unwrap() else {
+            panic!("expected project");
+        };
+        assert!(storage.create_project("work").is_err());
+        assert!(!tmp.path.join("projects").join("work-2").exists());
+        storage.create_project_in(&work, "API").unwrap();
+        assert!(storage.create_project_in(&work, "api").is_err());
+        // Same project name under a different parent is allowed
+        storage.create_project("API").unwrap();
+
+        // Option A: direct task and sub-project under the same project may share a name
+        let owner = TaskOwner::Project(work.clone());
+        storage.create_task(&owner, &[], "API").unwrap();
+        // Duplicate task under the same parent is rejected without `-2` file
+        assert!(storage.create_task(&owner, &[], "api!").is_err());
+        assert!(
+            !tmp.path
+                .join("projects")
+                .join("work")
+                .join("tasks")
+                .join("api-2.md")
+                .exists()
+        );
+
+        // Duplicate task under a flat event is rejected without promoting the event
+        storage.create_event("Launch").unwrap();
+        let ev_owner = TaskOwner::Event("launch".to_string());
+        storage.create_task(&ev_owner, &[], "Checklist").unwrap();
+        assert!(storage.create_task(&ev_owner, &[], "checklist").is_err());
+        // Duplicate subtask under a flat task is rejected without promoting the task
+        storage
+            .create_task(&ev_owner, &["checklist".to_string()], "DNS")
+            .unwrap();
+        assert!(
+            storage
+                .create_task(&ev_owner, &["checklist".to_string()], "dns")
+                .is_err()
+        );
     }
 }

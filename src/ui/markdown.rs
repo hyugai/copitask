@@ -344,11 +344,11 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(format!(
-                "Total ongoing tasks: {}",
+                "Total ongoing items: {}",
                 app.collect_ongoing_tasks().len()
             )));
             lines.push(Line::from(
-                "Lists undone tasks and subtasks marked ongoing: true.",
+                "Lists undone events, tasks, and subtasks marked ongoing: true.",
             ));
             lines.push(Line::from(
                 "Creating projects, events, or tasks is disabled in this section; use /ongoing, /done, /edit, or /del on any item.",

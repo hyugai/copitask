@@ -1105,4 +1105,78 @@ mod tests {
         assert!(popup_body.contains(" backend/ "));
         assert!(!popup_body.contains("api"));
     }
+
+    #[test]
+    fn renders_ongoing_summary_default_icons_inside_and_prepended_outside() {
+        let tmp = TempDir::new("ongoing_ui_icons");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_event("Live Conf").unwrap();
+        storage
+            .set_markdown_ongoing(&tmp.path.join("events").join("live-conf.md"), true)
+            .unwrap();
+        storage.create_project("Work").unwrap();
+        let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
+        storage.create_task(&owner, &[], "Build API").unwrap();
+        storage
+            .set_markdown_ongoing(
+                &tmp.path
+                    .join("projects")
+                    .join("work")
+                    .join("tasks")
+                    .join("build-api.md"),
+                true,
+            )
+            .unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Ongoing));
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects));
+        app.expanded
+            .insert(crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
+                path: vec!["work".to_string()],
+            }));
+        app.rebuild_rows(None);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+
+        // Header counts both task (1) and event (1)
+        assert!(screen.contains("\u{f28c}  Ongoing (\u{f063b} : 1, \u{f0820} : 1)"));
+
+        // Inside Ongoing: default icons only (no prepended \u{f28c})
+        assert!(screen.contains("  \u{f0130}  Build API"));
+        assert!(!screen.contains("  \u{f28c}  \u{f0130}  Build API\n  \u{f28c}"));
+        assert!(screen.contains("  \u{f06d5} Live Conf"));
+
+        // Outside Ongoing (canonical & missing-date symlink): prepend blue \u{f28c}  before default icon
+        assert!(screen.contains("  \u{f28c}  \u{f06d5} Live Conf"));
+        assert!(screen.contains("    \u{f28c}  \u{f0130}  Build API"));
+        assert!(screen.contains("  \u{f28c}  \u{f0130}  Build API \u{f128}"));
+
+        // Prepended ongoing icon is Color::Blue on unselected canonical rows
+        let buf = terminal.backend().buffer();
+        let find_fg = |row_needle: &str, sym: &str| -> Color {
+            let y = (0..buf.area.height)
+                .find(|&y| {
+                    let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    line.contains(row_needle)
+                })
+                .unwrap();
+            let x = (0..buf.area.width)
+                .find(|&x| buf[(x, y)].symbol() == sym)
+                .unwrap();
+            buf[(x, y)].fg
+        };
+        assert_eq!(find_fg("    \u{f28c}  \u{f0130}  Build API", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  \u{f06d5} Live Conf", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  \u{f0130}  Build API \u{f128}", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  \u{f0130}  Build API \u{f128}", "\u{f0130}"), Color::Red);
+    }
 }

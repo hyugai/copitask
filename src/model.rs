@@ -88,6 +88,7 @@ pub struct EventItem {
     pub end: String,
     pub estimated: String,
     pub done: bool,
+    pub ongoing: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
     pub tasks: Vec<TaskItem>,
