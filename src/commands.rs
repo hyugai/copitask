@@ -38,6 +38,11 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         description: "Toggle done status on selected entity",
     },
     CommandSpec {
+        name: "/ongoing",
+        usage: "/ongoing",
+        description: "Toggle ongoing (in-progress) status on selected task",
+    },
+    CommandSpec {
         name: "/del",
         usage: "/del",
         description: "Delete selected entity",
@@ -68,6 +73,7 @@ pub enum ParsedCommand {
     Details,
     Edit,
     Done,
+    Ongoing,
     Del,
     Login,
     Logout,
@@ -135,6 +141,13 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
                 Err("Usage: /done (takes no arguments)".to_string())
             } else {
                 Ok(ParsedCommand::Done)
+            }
+        }
+        "/ongoing" => {
+            if !arg.is_empty() {
+                Err("Usage: /ongoing (takes no arguments)".to_string())
+            } else {
+                Ok(ParsedCommand::Ongoing)
             }
         }
         "/del" => {
@@ -253,6 +266,7 @@ mod tests {
         assert_eq!(parse_command("/details"), Ok(ParsedCommand::Details));
         assert_eq!(parse_command("/edit"), Ok(ParsedCommand::Edit));
         assert_eq!(parse_command("/done"), Ok(ParsedCommand::Done));
+        assert_eq!(parse_command("/ongoing"), Ok(ParsedCommand::Ongoing));
         assert_eq!(parse_command("/del"), Ok(ParsedCommand::Del));
         assert_eq!(parse_command("/login"), Ok(ParsedCommand::Login));
         assert_eq!(parse_command("/logout"), Ok(ParsedCommand::Logout));
@@ -271,6 +285,7 @@ mod tests {
         assert!(parse_command("/details extra").is_err());
         assert!(parse_command("/edit extra").is_err());
         assert!(parse_command("/done extra").is_err());
+        assert!(parse_command("/ongoing extra").is_err());
         assert!(parse_command("/del extra").is_err());
         assert!(parse_command("/login extra").is_err());
         assert!(parse_command("/logout extra").is_err());

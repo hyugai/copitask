@@ -217,6 +217,7 @@ impl Storage {
     }
 
     /// Updates the `done` YAML frontmatter field on an existing entity's `.md` file.
+    /// Marking an entity as `done: true` also clears `ongoing: false`.
     pub fn set_markdown_done(&self, file_path: &Path, done: bool) -> Result<()> {
         let raw = if file_path.is_file() {
             fs::read_to_string(file_path)
@@ -229,7 +230,29 @@ impl Storage {
                 .unwrap_or("item");
             project_template(fallback_name)
         };
-        let updated = set_frontmatter_field(&raw, "done", if done { "true" } else { "false" });
+        let mut updated = set_frontmatter_field(&raw, "done", if done { "true" } else { "false" });
+        if done {
+            let (fields, _) = parse_frontmatter(&updated);
+            if field_bool(&fields, "ongoing") {
+                updated = set_frontmatter_field(&updated, "ongoing", "false");
+            }
+        }
+        self.save_markdown(file_path, &updated)
+    }
+
+    /// Updates the `ongoing` YAML frontmatter field on an existing task's `.md` file.
+    /// Marking a task as `ongoing: true` also clears `done: false`.
+    pub fn set_markdown_ongoing(&self, file_path: &Path, ongoing: bool) -> Result<()> {
+        let raw = fs::read_to_string(file_path)
+            .with_context(|| format!("failed to read {}", file_path.display()))?;
+        let mut updated =
+            set_frontmatter_field(&raw, "ongoing", if ongoing { "true" } else { "false" });
+        if ongoing {
+            let (fields, _) = parse_frontmatter(&updated);
+            if field_bool(&fields, "done") {
+                updated = set_frontmatter_field(&updated, "done", "false");
+            }
+        }
         self.save_markdown(file_path, &updated)
     }
 
@@ -469,6 +492,7 @@ fn load_task_file(slug: &str, md_path: &Path, subtasks: Vec<TaskItem>) -> Result
         remaining: field_or(&fields, "remaining", ""),
         estimated: field_or(&fields, "estimated", ""),
         done: field_bool(&fields, "done"),
+        ongoing: field_bool(&fields, "ongoing"),
         file_path: md_path.to_path_buf(),
         raw_markdown,
         subtasks,
@@ -746,6 +770,11 @@ pub fn cmp_overdue_items(
     .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
 }
 
+/// Returns true when a Task is marked `ongoing: true` and not `done`.
+pub fn task_is_ongoing(task: &TaskItem) -> bool {
+    !task.done && task.ongoing
+}
+
 /// Returns true when a Task's `due` date matches `today`.
 pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
     parse_date_prefix(&task.due) == Some(today)
@@ -952,6 +981,7 @@ mod tests {
             remaining: "1h".into(),
             estimated: "2h".into(),
             done: false,
+            ongoing: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             subtasks: Vec::new(),
@@ -1287,6 +1317,7 @@ mod tests {
             remaining: String::new(),
             estimated: String::new(),
             done,
+            ongoing: false,
             file_path: PathBuf::new(),
             raw_markdown: String::new(),
             subtasks: Vec::new(),

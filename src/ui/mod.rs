@@ -380,7 +380,7 @@ mod tests {
             .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
         app.rebuild_rows(None);
         // Marking Design Sync done via /done styles it CROSSED_OUT in Hierarchy and hides Done: in /details
-        app.selected_index = 2; // Design Sync under Today (row 0: Overdue, row 1: Today)
+        app.selected_index = 3; // Design Sync under Today (row 0: Overdue, row 1: Ongoing, row 2: Today)
         app.execute_command_line("/details");
         app.execute_command_line("/done");
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -498,20 +498,20 @@ mod tests {
         assert!(!screen.contains('▸'));
 
         // Sections
-        assert!(screen.contains("\u{f0955} Overdue"));
-        assert!(screen.contains("\u{f00f6} Today"));
+        assert!(screen.contains("\u{f0955}  Overdue"));
+        assert!(screen.contains("\u{f00f6}  Today"));
         assert!(screen.contains("\u{f0d7} events"));
         assert!(screen.contains("\u{f0d7} projects"));
 
         // Event & Project states
         assert!(screen.contains("\u{f06d5} Standup"));
         assert!(screen.contains("\u{f0241} Summit"));
-        assert!(screen.contains("\u{f114} EmptyProj"));
-        assert!(screen.contains("\u{f115} ActiveProj"));
+        assert!(screen.contains("\u{f114}  EmptyProj"));
+        assert!(screen.contains("\u{f115}  ActiveProj"));
 
         // Task states
-        assert!(screen.contains("\u{f0130} Undone Task"));
-        assert!(screen.contains("\u{f1927} Done Task"));
+        assert!(screen.contains("\u{f0130}  Undone Task"));
+        assert!(screen.contains("\u{f1927}  Done Task"));
 
         // Collapsing sections and ActiveProj switches their icons to closed carets/folder
         app.expanded
@@ -524,7 +524,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let collapsed_screen = buffer_text(&terminal);
         assert!(collapsed_screen.contains("\u{f0da} events"));
-        assert!(collapsed_screen.contains("\u{f07b} ActiveProj"));
+        assert!(collapsed_screen.contains("\u{f07b}  ActiveProj"));
     }
 
     #[test]
@@ -584,8 +584,28 @@ mod tests {
         let mut app = AppState::load_with_date(storage, today).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("\u{f0955} Overdue (\u{f063b} : 1, \u{f0820} : 1)"));
-        assert!(screen.contains("\u{f00f6} Today (\u{f063b} : 2, \u{f0820} : 1)"));
+        assert!(screen.contains("\u{f0955}  Overdue (\u{f063b} : 1, \u{f0820} : 1)"));
+        assert!(screen.contains("\u{f00f6}  Today (\u{f063b} : 2, \u{f0820} : 1)"));
+
+        // Move selection off Today so its unselected icon and label colors are both Cyan + BOLD
+        app.selected_index = 0;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let today_y = (0..buf.area.height)
+            .find(|&y| {
+                let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("Today")
+            })
+            .unwrap();
+        let icon_x = (0..buf.area.width)
+            .find(|&x| buf[(x, today_y)].symbol() == "\u{f00f6}")
+            .unwrap();
+        let label_x = (0..buf.area.width)
+            .find(|&x| buf[(x, today_y)].symbol() == "T")
+            .unwrap();
+        assert_eq!(buf[(icon_x, today_y)].fg, Color::Cyan);
+        assert_eq!(buf[(label_x, today_y)].fg, Color::Cyan);
+        assert!(buf[(label_x, today_y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -718,19 +738,19 @@ mod tests {
 
         // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
         assert!(screen.contains("\u{f06d5} Undated Event \u{f128}"));
-        assert!(screen.contains("  \u{f0130} Event Todo \u{f128}"));
-        assert!(screen.contains("  \u{f0130} Project Todo \u{f128}"));
-        assert!(screen.contains("  \u{f0130} Project Sub \u{f128}"));
+        assert!(screen.contains("  \u{f0130}  Event Todo \u{f128}"));
+        assert!(screen.contains("  \u{f0130}  Project Todo \u{f128}"));
+        assert!(screen.contains("  \u{f0130}  Project Sub \u{f128}"));
         assert!(!screen.contains("Undated Event \u{f0692}"));
         assert!(!screen.contains("Project Todo \u{f0692}"));
 
         // Canonical nested copies inside their parent event/project do NOT show \u{f128}
-        assert!(screen.contains("    \u{f0130} Event Todo"));
-        assert!(!screen.contains("    \u{f0130} Event Todo \u{f128}"));
-        assert!(screen.contains("    \u{f0130} Project Todo"));
-        assert!(!screen.contains("    \u{f0130} Project Todo \u{f128}"));
-        assert!(screen.contains("      \u{f0130} Project Sub"));
-        assert!(!screen.contains("      \u{f0130} Project Sub \u{f128}"));
+        assert!(screen.contains("    \u{f0130}  Event Todo"));
+        assert!(!screen.contains("    \u{f0130}  Event Todo \u{f128}"));
+        assert!(screen.contains("    \u{f0130}  Project Todo"));
+        assert!(!screen.contains("    \u{f0130}  Project Todo \u{f128}"));
+        assert!(screen.contains("      \u{f0130}  Project Sub"));
+        assert!(!screen.contains("      \u{f0130}  Project Sub \u{f128}"));
 
         // Dated and done items (and children under done parents) do not show marker
         assert!(!screen.contains("Dated Event \u{f128}"));
@@ -762,13 +782,13 @@ mod tests {
         assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
 
-        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "\u{f0130}"), Color::Red);
-        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "P"), Color::Red);
-        assert_eq!(find_fg("  \u{f0130} Project Todo \u{f128}", "\u{f128}"), Color::Red);
+        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "\u{f0130}"), Color::Red);
+        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "P"), Color::Red);
+        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "\u{f128}"), Color::Red);
 
         // Canonical nested copy stays non-red
-        assert_ne!(find_fg("    \u{f0130} Project Todo", "\u{f0130}"), Color::Red);
-        assert_ne!(find_fg("    \u{f0130} Project Todo", "P"), Color::Red);
+        assert_ne!(find_fg("    \u{f0130}  Project Todo", "\u{f0130}"), Color::Red);
+        assert_ne!(find_fg("    \u{f0130}  Project Todo", "P"), Color::Red);
         assert_ne!(find_fg("Dated Event", "D"), Color::Red);
         assert_ne!(find_fg("Dated Task", "\u{f0130}"), Color::Red);
         assert_ne!(find_fg("Dated Task", "D"), Color::Red);
@@ -780,12 +800,13 @@ mod tests {
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut app = AppState::load_with_date(storage, today).unwrap();
-        // Collapsed startup has 4 rows: Overdue (0), Today (1, selected), events (2), projects (3)
+        // Collapsed startup has 5 rows: Overdue (0), Ongoing (1), Today (2, selected), events (3), projects (4)
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("  1 \u{f0955} Overdue"));
-        assert!(screen.contains("2   \u{f00f6} Today"));
+        assert!(screen.contains("  2 \u{f0955}  Overdue"));
+        assert!(screen.contains("  1 \u{f28c}  Ongoing"));
+        assert!(screen.contains("3   \u{f00f6}  Today"));
         assert!(screen.contains("  1 \u{f0da} events"));
         assert!(screen.contains("  2 \u{f0da} projects"));
 
@@ -800,11 +821,11 @@ mod tests {
                 .unwrap()
         };
         let overdue_y = find_y("Overdue");
-        assert_eq!(buf[(3, overdue_y)].symbol(), "1");
+        assert_eq!(buf[(3, overdue_y)].symbol(), "2");
         assert_eq!(buf[(3, overdue_y)].fg, Color::DarkGray);
 
         let today_y = find_y("Today");
-        assert_eq!(buf[(1, today_y)].symbol(), "2");
+        assert_eq!(buf[(1, today_y)].symbol(), "3");
         assert_eq!(buf[(1, today_y)].fg, Color::Yellow);
         assert!(buf[(1, today_y)].modifier.contains(Modifier::BOLD));
 
@@ -815,15 +836,33 @@ mod tests {
         assert_eq!(buf[(5, today_y)].bg, Color::DarkGray);
         assert_eq!(buf[(7, today_y)].bg, Color::DarkGray);
 
-        // Moving selection down with 2j selects projects (row 4, index 3)
+        // Moving selection down with 2j selects projects (row 5, index 4)
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let moved = buffer_text(&terminal);
-        assert!(moved.contains("  3 \u{f0955} Overdue"));
-        assert!(moved.contains("  2 \u{f00f6} Today"));
+        assert!(moved.contains("  4 \u{f0955}  Overdue"));
+        assert!(moved.contains("  3 \u{f28c}  Ongoing"));
+        assert!(moved.contains("  2 \u{f00f6}  Today"));
         assert!(moved.contains("  1 \u{f0da} events"));
-        assert!(moved.contains("4   \u{f0da} projects"));
+        assert!(moved.contains("5   \u{f0da} projects"));
+
+        // Empty unselected Today uses Color::White for both icon and label (matching Overdue/Ongoing)
+        let mbuf = terminal.backend().buffer();
+        let empty_today_y = (0..mbuf.area.height)
+            .find(|&y| {
+                let line: String = (0..mbuf.area.width).map(|x| mbuf[(x, y)].symbol()).collect();
+                line.contains("Today")
+            })
+            .unwrap();
+        let icon_x = (0..mbuf.area.width)
+            .find(|&x| mbuf[(x, empty_today_y)].symbol() == "\u{f00f6}")
+            .unwrap();
+        let label_x = (0..mbuf.area.width)
+            .find(|&x| mbuf[(x, empty_today_y)].symbol() == "T")
+            .unwrap();
+        assert_eq!(mbuf[(icon_x, empty_today_y)].fg, Color::White);
+        assert_eq!(mbuf[(label_x, empty_today_y)].fg, Color::White);
     }
 
     #[test]

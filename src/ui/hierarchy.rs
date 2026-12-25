@@ -11,6 +11,7 @@ use crate::model::{
 use crate::storage::{event_missing_start, task_missing_due};
 
 const ICON_OVERDUE: &str = "\u{f0955}";
+const ICON_ONGOING: &str = "\u{f28c}";
 const ICON_TODAY: &str = "\u{f00f6}";
 const ICON_EVENT_EMPTY: &str = "\u{f06d5}";
 const ICON_EVENT_WITH_TASKS: &str = "\u{f0241}";
@@ -63,7 +64,22 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             };
             (ICON_OVERDUE, Style::default().fg(color))
         }
-        TreeNodeId::Section(SectionKind::Todays) => (ICON_TODAY, Style::default().fg(Color::Cyan)),
+        TreeNodeId::Section(SectionKind::Ongoing) => {
+            let color = if row.has_children {
+                Color::Blue
+            } else {
+                Color::White
+            };
+            (ICON_ONGOING, Style::default().fg(color))
+        }
+        TreeNodeId::Section(SectionKind::Todays) => {
+            let color = if row.has_children {
+                Color::Cyan
+            } else {
+                Color::White
+            };
+            (ICON_TODAY, Style::default().fg(color))
+        }
         TreeNodeId::Section(SectionKind::Events | SectionKind::Projects) => {
             (section_caret_icon(row), Style::default().fg(Color::DarkGray))
         }
@@ -87,6 +103,8 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             Some(EntityRef::Task { .. }) => {
                 if row.done {
                     (ICON_TASK_DONE, Style::default().fg(Color::Green))
+                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
+                    (ICON_ONGOING, Style::default().fg(Color::Blue))
                 } else {
                     (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
                 }
@@ -190,8 +208,10 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let (overdue_tasks, overdue_events) = count_items(&app.collect_overdue_tasks());
+    let (ongoing_tasks, _) = count_items(&app.collect_ongoing_tasks());
     let (today_tasks, today_events) = count_items(&app.collect_todays_items());
     let overdue_summary = format_section_summary(overdue_tasks, overdue_events);
+    let ongoing_summary = format_section_summary(ongoing_tasks, 0);
     let today_summary = format_section_summary(today_tasks, today_events);
     let events_missing_summary =
         format_missing_date_summary(count_missing_event_dates(&app.data.events));
@@ -243,6 +263,16 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 TreeNodeId::Section(SectionKind::Overdue) if row.has_children => {
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
                 }
+                TreeNodeId::Section(SectionKind::Ongoing) if row.has_children => {
+                    Style::default()
+                        .fg(Color::Blue)
+                        .add_modifier(Modifier::BOLD)
+                }
+                TreeNodeId::Section(SectionKind::Todays) if row.has_children => {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                }
                 TreeNodeId::Section(_) => selected_text_style,
                 _ if row.done => Style::default()
                     .fg(Color::DarkGray)
@@ -251,14 +281,31 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 _ => Style::default().fg(Color::Gray),
             }
         };
+        let icon_text = match &row.id {
+            TreeNodeId::Section(SectionKind::Overdue | SectionKind::Ongoing | SectionKind::Todays) => {
+                format!("{icon}  ")
+            }
+            other
+                if matches!(
+                    other.entity_ref(),
+                    Some(EntityRef::Project { .. } | EntityRef::Task { .. })
+                ) =>
+            {
+                format!("{icon}  ")
+            }
+            _ => format!("{icon} "),
+        };
         let mut spans = vec![
             Span::raw(indent),
-            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(icon_text, icon_style),
             Span::styled(row.name.as_str(), name_style),
         ];
         let summary = match &row.id {
             TreeNodeId::Section(SectionKind::Overdue) => {
                 overdue_summary.as_deref().map(|s| (s, Color::DarkGray))
+            }
+            TreeNodeId::Section(SectionKind::Ongoing) => {
+                ongoing_summary.as_deref().map(|s| (s, Color::DarkGray))
             }
             TreeNodeId::Section(SectionKind::Todays) => {
                 today_summary.as_deref().map(|s| (s, Color::DarkGray))
@@ -343,6 +390,68 @@ mod tests {
         assert_eq!(
             format_missing_date_summary(4).as_deref(),
             Some(" (\u{f0692} : 4)")
+        );
+    }
+
+    #[test]
+    fn ongoing_section_children_use_default_task_icon() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "copitask_ongoing_icon_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let storage = crate::storage::Storage::new(tmp_dir.clone());
+        storage.create_project("Work").unwrap();
+        let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
+        storage.create_task(&owner, &[], "Build").unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let app = AppState::load_with_date(storage, today).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let entity = EntityRef::Task {
+            owner,
+            path: vec!["build".to_string()],
+        };
+        let header_row = TreeRow {
+            id: TreeNodeId::Section(SectionKind::Ongoing),
+            name: "Ongoing".to_string(),
+            depth: 0,
+            expanded: true,
+            has_children: true,
+            done: false,
+            ongoing: false,
+        };
+        let in_ongoing_row = TreeRow {
+            id: TreeNodeId::InOngoing(entity.clone()),
+            name: "Build".to_string(),
+            depth: 1,
+            expanded: false,
+            has_children: false,
+            done: false,
+            ongoing: true,
+        };
+        let canonical_row = TreeRow {
+            id: TreeNodeId::Entity(entity),
+            name: "Build".to_string(),
+            depth: 2,
+            expanded: false,
+            has_children: false,
+            done: false,
+            ongoing: true,
+        };
+
+        assert_eq!(
+            row_icon_and_style(&app, &header_row),
+            (ICON_ONGOING, Style::default().fg(Color::Blue))
+        );
+        assert_eq!(
+            row_icon_and_style(&app, &in_ongoing_row),
+            (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
+        );
+        assert_eq!(
+            row_icon_and_style(&app, &canonical_row),
+            (ICON_ONGOING, Style::default().fg(Color::Blue))
         );
     }
 }

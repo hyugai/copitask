@@ -142,7 +142,8 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 | `/task <names>` | Create task(s) under `Today` (`Inbox`, due today), selected event/project, or subtask(s) under selected task |
 | `/details` | Open read-only Markdown right panel (browse left, `Tab` to focus right) |
 | `/edit` | Open & focus right-pane Vim editor on selected entity |
-| `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `Today`) |
+| `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `Today`/`Ongoing`/`Overdue`) |
+| `/ongoing` | Toggle `ongoing: true` / `ongoing: false` on selected task (moves exclusively to `Ongoing`) |
 | `/del` | Delete selected entity (with confirmation) |
 | `/login` | Sign in to Google Drive for implicit auto-sync |
 | `/logout` | Sign out of Google Drive (keeps local storage) |

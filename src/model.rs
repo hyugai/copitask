@@ -4,6 +4,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SectionKind {
     Todays,
+    Ongoing,
     Overdue,
     Events,
     Projects,
@@ -13,6 +14,7 @@ impl SectionKind {
     pub fn label(self) -> &'static str {
         match self {
             SectionKind::Todays => "Today",
+            SectionKind::Ongoing => "Ongoing",
             SectionKind::Overdue => "Overdue",
             SectionKind::Events => "events",
             SectionKind::Projects => "projects",
@@ -37,14 +39,15 @@ pub enum EntityRef {
 
 /// Unique identifier for a row in the flattened hierarchy tree.
 ///
-/// Items under `Today`, `Overdue`, or root-level missing-date symlink rows mirror
-/// an underlying `Event` or `Task`, so `InTodays` / `InOverdue` / `InMissingDate`
+/// Items under `Today`, `Ongoing`, `Overdue`, or root-level missing-date symlink rows mirror
+/// an underlying `Event` or `Task`, so `InTodays` / `InOngoing` / `InOverdue` / `InMissingDate`
 /// keep their tree cursor state distinct from the canonical row while still
 /// resolving to the same underlying `EntityRef`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TreeNodeId {
     Section(SectionKind),
     InTodays(EntityRef),
+    InOngoing(EntityRef),
     InOverdue(EntityRef),
     InMissingDate(EntityRef),
     Entity(EntityRef),
@@ -56,6 +59,7 @@ impl TreeNodeId {
         match self {
             TreeNodeId::Section(_) => None,
             TreeNodeId::InTodays(entity)
+            | TreeNodeId::InOngoing(entity)
             | TreeNodeId::InOverdue(entity)
             | TreeNodeId::InMissingDate(entity)
             | TreeNodeId::Entity(entity) => Some(entity),
@@ -72,6 +76,7 @@ pub struct TreeRow {
     pub has_children: bool,
     pub expanded: bool,
     pub done: bool,
+    pub ongoing: bool,
 }
 
 /// Parsed metadata, raw Markdown content, and recursive tasks for an Event.
@@ -97,6 +102,7 @@ pub struct TaskItem {
     pub remaining: String,
     pub estimated: String,
     pub done: bool,
+    pub ongoing: bool,
     pub file_path: PathBuf,
     pub raw_markdown: String,
     pub subtasks: Vec<TaskItem>,

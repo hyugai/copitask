@@ -274,6 +274,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
             section_summary_text(*kind, app),
         ),
         TreeNodeId::InTodays(entity)
+        | TreeNodeId::InOngoing(entity)
         | TreeNodeId::InOverdue(entity)
         | TreeNodeId::InMissingDate(entity)
         | TreeNodeId::Entity(entity) => {
@@ -332,6 +333,25 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
             ));
             lines.push(Line::from(
                 "Move with j/k to inspect, or press / then run /done, /edit, or /del on any item.",
+            ));
+        }
+        SectionKind::Ongoing => {
+            lines.push(Line::from(Span::styled(
+                "# Ongoing",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "Total ongoing tasks: {}",
+                app.collect_ongoing_tasks().len()
+            )));
+            lines.push(Line::from(
+                "Lists undone tasks and subtasks marked ongoing: true.",
+            ));
+            lines.push(Line::from(
+                "Creating projects, events, or tasks is disabled in this section; use /ongoing, /done, /edit, or /del on any item.",
             ));
         }
         SectionKind::Overdue => {
