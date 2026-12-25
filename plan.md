@@ -9,6 +9,10 @@
         - not any entity is allowed to be created under `Overdue` section
         - sorted by date then alphabet
 
+    - Ongoing
+        - like `Overdue` but tasks marked as: 
+            - ongoing via `/ongoing` 
+
     - Today 
         - tasks/events due today
 
@@ -112,8 +116,9 @@
     - separate section where no projects, events or tasks can be created
 
 - icons for entities
-    - ovedue: 󰥕
-    - today: 󰃶
+    - Ovedue: 󰥕
+    - Ongoing: 
+    - Today: 󰃶
     - events section: 
     - project
         - open: 
