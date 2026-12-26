@@ -157,11 +157,14 @@
 
 - icons:
     - Ovedue: 󰥕
-    - Ongoing: 
+    - Ongoing: 
     - Today: 󰃶
     - event
-        - 
-        - ongoing: 
+        - without task: ⚡︎
+        - with task: 
+        - ongoing: 
+            - with task: 
+            - without task:  
     - project
         - open: 
         - close: 
@@ -169,8 +172,11 @@
     - task
         - undone: 󰄰
         - done: 󱤧
-        - ongoing: 
-        - overdue: 󰥕
+        - ongoing: 
+            - with task: 
+            - without task:  
+        - overdue: 󰥕 
+        - nesting task: 󰘼
     
     - `projects` and `events` section: /
 
