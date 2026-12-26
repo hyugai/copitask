@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod embedded_editor;
 mod model;
 mod storage;
 mod sync;
@@ -7,7 +8,7 @@ mod ui;
 mod update;
 
 use std::env;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::{AppMode, AppState, VimMode};
+use crate::app::{AppMode, AppState};
 use crate::storage::Storage;
 
 struct TerminalGuard {
@@ -68,19 +69,10 @@ impl CursorShape {
     }
 }
 
-fn desired_cursor_shape(mode: &AppMode) -> CursorShape {
-    match mode {
-        AppMode::Edit {
-            vim_mode: VimMode::Insert | VimMode::Command | VimMode::Search,
-        }
-        | AppMode::Command
-        | AppMode::FuzzySearch => CursorShape::Bar,
-        AppMode::Edit {
-            vim_mode: VimMode::Normal
-                | VimMode::Visual
-                | VimMode::VisualLine
-                | VimMode::VisualBlock,
-        } => CursorShape::Block,
+fn desired_cursor_shape(app: &AppState) -> CursorShape {
+    match app.mode {
+        AppMode::Command | AppMode::FuzzySearch => CursorShape::Bar,
+        AppMode::Edit => CursorShape::Block,
         _ => CursorShape::Default,
     }
 }
@@ -205,18 +197,31 @@ fn main() -> Result<()> {
         app.refresh_clock();
         app.poll_sync_events();
         app.poll_update_check();
-        let shape = desired_cursor_shape(&app.mode);
+        app.poll_embedded_editor();
+        // Synchronized update (DEC 2026) commits new cells, cursor position, and cursor shape atomically.
+        let _ = write!(guard.terminal.backend_mut(), "\x1b[?2026h");
+        guard.terminal.draw(|frame| ui::render(frame, &mut app))?;
+        let shape = desired_cursor_shape(&app);
         if last_cursor_shape != Some(shape) {
             execute!(guard.terminal.backend_mut(), shape.to_crossterm())?;
             last_cursor_shape = Some(shape);
         }
-        guard.terminal.draw(|frame| ui::render(frame, &mut app))?;
+        let _ = write!(guard.terminal.backend_mut(), "\x1b[?2026l");
+        let _ = guard.terminal.backend_mut().flush();
 
-        if event::poll(Duration::from_millis(100))?
+        let poll_ms = if app.embedded_editor.is_some() { 16 } else { 100 };
+        if event::poll(Duration::from_millis(poll_ms))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
             app.handle_key(key);
+        }
+
+        if let Some((entity, path)) = app.pending_edit.take() {
+            let term_size = guard.terminal.size()?;
+            let rows = term_size.height.saturating_sub(6).max(1);
+            let cols = ((term_size.width as u32 * 60) / 100).saturating_sub(2).max(1) as u16;
+            app.start_embedded_editor(entity, path, rows, cols);
         }
     }
 
@@ -243,23 +248,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_style_switches_between_block_in_normal_and_bar_in_insert() {
-        assert_eq!(
-            desired_cursor_shape(&AppMode::Edit {
-                vim_mode: VimMode::Normal
-            }),
-            CursorShape::Block
-        );
-        assert_eq!(
-            desired_cursor_shape(&AppMode::Edit {
-                vim_mode: VimMode::Insert
-            }),
-            CursorShape::Bar
-        );
-        assert_eq!(
-            desired_cursor_shape(&AppMode::Normal),
-            CursorShape::Default
-        );
+    fn cursor_style_selection() {
+        let tmp = std::env::temp_dir().join(format!("copitask_cursor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut app = AppState::load(Storage::new(tmp.clone())).unwrap();
+        assert_eq!(desired_cursor_shape(&app), CursorShape::Default);
+        app.mode = AppMode::Command;
+        assert_eq!(desired_cursor_shape(&app), CursorShape::Bar);
+        app.mode = AppMode::FuzzySearch;
+        assert_eq!(desired_cursor_shape(&app), CursorShape::Bar);
+        app.mode = AppMode::Edit;
+        assert_eq!(desired_cursor_shape(&app), CursorShape::Block);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

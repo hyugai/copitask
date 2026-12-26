@@ -1,7 +1,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 
 use crate::app::{AppMode, AppState};
@@ -13,8 +13,7 @@ use crate::storage::{event_missing_start, task_missing_due};
 const ICON_OVERDUE: &str = "\u{f0955}";
 const ICON_ONGOING: &str = "\u{f28c}";
 const ICON_TODAY: &str = "\u{f00f6}";
-const ICON_EVENT_EMPTY: &str = "\u{f06d5}";
-const ICON_EVENT_WITH_TASKS: &str = "\u{f0241}";
+const ICON_EVENT: &str = "\u{f0e7}";
 const ICON_SUMMARY_EVENT: &str = "\u{f0820}";
 const ICON_CARET_RIGHT: &str = "\u{f0da}";
 const ICON_CARET_DOWN: &str = "\u{f0d7}";
@@ -46,15 +45,7 @@ fn folder_icon(row: &TreeRow) -> &'static str {
     }
 }
 
-fn event_icon(app: &AppState, slug: &str) -> &'static str {
-    if app.find_event(slug).is_some_and(|e| !e.tasks.is_empty()) {
-        ICON_EVENT_WITH_TASKS
-    } else {
-        ICON_EVENT_EMPTY
-    }
-}
-
-fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
+fn row_icon_and_style(_app: &AppState, row: &TreeRow) -> (&'static str, Style) {
     match &row.id {
         TreeNodeId::Section(SectionKind::Overdue) => {
             let color = if row.has_children {
@@ -84,13 +75,14 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             (section_caret_icon(row), Style::default().fg(Color::DarkGray))
         }
         other => match other.entity_ref() {
-            Some(EntityRef::Event { slug }) => {
-                let color = if row.done {
-                    Color::DarkGray
+            Some(EntityRef::Event { .. }) => {
+                if row.done {
+                    (ICON_EVENT, Style::default().fg(Color::DarkGray))
+                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
+                    (ICON_ONGOING, Style::default().fg(Color::Blue))
                 } else {
-                    Color::Yellow
-                };
-                (event_icon(app, slug), Style::default().fg(color))
+                    (ICON_EVENT, Style::default().fg(Color::Yellow))
+                }
             }
             Some(EntityRef::Project { .. }) => {
                 let color = if row.done {
@@ -103,6 +95,8 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             Some(EntityRef::Task { .. }) => {
                 if row.done {
                     (ICON_TASK_DONE, Style::default().fg(Color::Green))
+                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
+                    (ICON_ONGOING, Style::default().fg(Color::Blue))
                 } else {
                     (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
                 }
@@ -174,7 +168,11 @@ fn count_missing_project_dates(projects: &[ProjectItem]) -> usize {
     projects
         .iter()
         .filter(|p| !p.done)
-        .map(|p| count_missing_project_dates(&p.projects) + count_missing_dates_in_tasks(&p.tasks))
+        .map(|p| {
+            count_missing_project_dates(&p.projects)
+                + count_missing_event_dates(&p.events)
+                + count_missing_dates_in_tasks(&p.tasks)
+        })
         .sum()
 }
 
@@ -184,11 +182,111 @@ fn row_is_missing_date(app: &AppState, row: &TreeRow) -> bool {
     }
     match &row.id {
         TreeNodeId::InMissingDate(_) => true,
-        TreeNodeId::Entity(EntityRef::Event { slug }) => {
-            app.find_event(slug).is_some_and(event_missing_start)
-        }
+        TreeNodeId::Entity(EntityRef::Event { project_path, slug }) => app
+            .find_event(project_path, slug)
+            .is_some_and(event_missing_start),
         _ => false,
     }
+}
+
+/// Splits `text` into display-width-aware wrapped chunks (word-wrapped with character fallback
+/// for unbroken tokens wider than the available line width).
+fn wrap_text_lines(text: &str, first_avail: usize, cont_avail: usize) -> Vec<String> {
+    if first_avail == 0 || cont_avail == 0 || Span::raw(text).width() <= first_avail {
+        return vec![text.to_string()];
+    }
+
+    let char_w = |ch: char| -> usize {
+        let mut buf = [0u8; 4];
+        let s: &str = ch.encode_utf8(&mut buf);
+        Span::raw(s).width().max(1)
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut limit = first_avail;
+
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        // Collect leading whitespace run
+        let mut ws = String::new();
+        let mut ws_w = 0usize;
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                ws.push(ch);
+                ws_w += char_w(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        // Collect next non-whitespace word
+        let mut word = String::new();
+        let mut word_w = 0usize;
+        while let Some(&ch) = chars.peek() {
+            if !ch.is_whitespace() {
+                word.push(ch);
+                word_w += char_w(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+
+        if word.is_empty() {
+            if !ws.is_empty() && cur_w + ws_w <= limit {
+                cur.push_str(&ws);
+            }
+            break;
+        }
+
+        if cur_w == 0 {
+            // Start of line: keep word together if it fits, else break by character
+            if word_w <= limit {
+                cur.push_str(&word);
+                cur_w = word_w;
+            } else {
+                for ch in word.chars() {
+                    let cw = char_w(ch);
+                    if cur_w > 0 && cur_w + cw > limit {
+                        out.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                        limit = cont_avail;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+            }
+        } else if cur_w + ws_w + word_w <= limit {
+            cur.push_str(&ws);
+            cur.push_str(&word);
+            cur_w += ws_w + word_w;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            limit = cont_avail;
+            if word_w <= limit {
+                cur.push_str(&word);
+                cur_w = word_w;
+            } else {
+                for ch in word.chars() {
+                    let cw = char_w(ch);
+                    if cur_w > 0 && cur_w + cw > limit {
+                        out.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+            }
+        }
+    }
+
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Renders the left-hand names-only Hierarchy tree pane with entity icons.
@@ -217,6 +315,21 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         format_missing_date_summary(count_missing_project_dates(&app.data.projects));
 
     let num_width = app.rows.len().max(1).to_string().len().max(2);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let gutter_width = (num_width + 2).min(inner.width as usize) as u16;
+    let [gutter_area, tree_area] = Layout::horizontal([
+        Constraint::Length(gutter_width),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    let tree_width = tree_area.width as usize;
+
     let mut gutter_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
     let mut tree_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
 
@@ -235,7 +348,6 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 Style::default().fg(Color::DarkGray),
             )
         };
-        gutter_items.push(ListItem::new(Line::from(num_span)));
 
         let indent = "  ".repeat(row.depth);
         let missing_date = row_is_missing_date(app, row);
@@ -243,8 +355,12 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         let selected_text_style = Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
+        let is_ongoing_outside =
+            row.ongoing && !row.done && !matches!(row.id, TreeNodeId::InOngoing(_));
         let icon_style = if is_selected {
             selected_text_style
+        } else if is_ongoing_outside {
+            Style::default().fg(Color::Blue)
         } else if missing_date {
             Style::default().fg(MISSING_DATE_COLOR)
         } else {
@@ -286,24 +402,29 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             other
                 if matches!(
                     other.entity_ref(),
-                    Some(EntityRef::Project { .. } | EntityRef::Task { .. })
+                    Some(
+                        EntityRef::Project { .. }
+                            | EntityRef::Event { .. }
+                            | EntityRef::Task { .. }
+                    )
                 ) =>
             {
                 format!("{icon}  ")
             }
             _ => format!("{icon} "),
         };
-        let mut spans = vec![Span::raw(indent)];
-        if row.ongoing && !row.done && !matches!(row.id, TreeNodeId::InOngoing(_)) {
+        let mut prefix_spans = vec![Span::raw(indent.clone())];
+        if row.overdue && !row.done && !matches!(row.id, TreeNodeId::InOverdue(_)) {
             let prefix_style = if is_selected {
                 selected_text_style
             } else {
-                Style::default().fg(Color::Blue)
+                Style::default().fg(Color::Red)
             };
-            spans.push(Span::styled(format!("{ICON_ONGOING}  "), prefix_style));
+            prefix_spans.push(Span::styled(format!("{ICON_OVERDUE}  "), prefix_style));
         }
-        spans.push(Span::styled(icon_text, icon_style));
-        spans.push(Span::styled(row.name.as_str(), name_style));
+        prefix_spans.push(Span::styled(icon_text, icon_style));
+        let prefix_width: usize = prefix_spans.iter().map(Span::width).sum();
+
         let summary = match &row.id {
             TreeNodeId::Section(SectionKind::Overdue) => {
                 overdue_summary.as_deref().map(|s| (s, Color::DarkGray))
@@ -322,37 +443,69 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
                 .map(|s| (s, MISSING_DATE_COLOR)),
             _ => None,
         };
-        if let Some((summary, color)) = summary {
+        let suffix: Option<(String, Style)> = if let Some((s, color)) = summary {
             let style = if is_selected {
                 selected_text_style
             } else {
                 Style::default().fg(color)
             };
-            spans.push(Span::styled(summary, style));
+            Some((s.to_string(), style))
         } else if missing_date {
             let style = if is_selected {
                 selected_text_style
             } else {
                 Style::default().fg(MISSING_DATE_COLOR)
             };
-            spans.push(Span::styled(format!(" {ICON_MISSING_DATE_ITEM}"), style));
+            Some((format!(" {ICON_MISSING_DATE_ITEM}"), style))
+        } else {
+            None
+        };
+
+        let first_avail = tree_width.saturating_sub(prefix_width);
+        let cont_indent_width = if tree_width > prefix_width + 4 {
+            prefix_width
+        } else {
+            indent.len().min(tree_width.saturating_sub(1))
+        };
+        let cont_avail = tree_width.saturating_sub(cont_indent_width);
+        let wrapped_name = wrap_text_lines(&row.name, first_avail, cont_avail);
+
+        let mut row_lines: Vec<Line> = Vec::with_capacity(wrapped_name.len());
+        let cont_indent = " ".repeat(cont_indent_width);
+        for (line_idx, chunk) in wrapped_name.into_iter().enumerate() {
+            let mut spans = if line_idx == 0 {
+                prefix_spans.clone()
+            } else {
+                vec![Span::raw(cont_indent.clone())]
+            };
+            spans.push(Span::styled(chunk, name_style));
+            row_lines.push(Line::from(spans));
         }
-        tree_items.push(ListItem::new(Line::from(spans)));
+
+        if let Some((suffix_text, suffix_style)) = suffix {
+            let suffix_w = Span::raw(suffix_text.as_str()).width();
+            let last_w = row_lines.last().map(Line::width).unwrap_or(0);
+            if tree_width == 0 || last_w + suffix_w <= tree_width {
+                if let Some(last_line) = row_lines.last_mut() {
+                    last_line.spans.push(Span::styled(suffix_text, suffix_style));
+                }
+            } else {
+                let trimmed = suffix_text.trim_start().to_string();
+                row_lines.push(Line::from(vec![
+                    Span::raw(cont_indent),
+                    Span::styled(trimmed, suffix_style),
+                ]));
+            }
+        }
+
+        let mut gutter_lines = Vec::with_capacity(row_lines.len());
+        gutter_lines.push(Line::from(num_span));
+        for _ in 1..row_lines.len() {
+            gutter_lines.push(Line::from(Span::raw(" ".repeat(gutter_width as usize))));
+        }
+        gutter_items.push(ListItem::new(Text::from(gutter_lines)));
+        tree_items.push(ListItem::new(Text::from(row_lines)));
     }
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let gutter_width = (num_width + 2).min(inner.width as usize) as u16;
-    let [gutter_area, tree_area] = Layout::horizontal([
-        Constraint::Length(gutter_width),
-        Constraint::Min(0),
-    ])
-    .areas(inner);
 
     let mut list_state = ListState::default();
     if !app.rows.is_empty() {
@@ -425,6 +578,7 @@ mod tests {
             has_children: true,
             done: false,
             ongoing: false,
+            overdue: false,
         };
         let in_ongoing_row = TreeRow {
             id: TreeNodeId::InOngoing(entity.clone()),
@@ -434,6 +588,7 @@ mod tests {
             has_children: false,
             done: false,
             ongoing: true,
+            overdue: false,
         };
         let canonical_row = TreeRow {
             id: TreeNodeId::Entity(entity),
@@ -443,6 +598,7 @@ mod tests {
             has_children: false,
             done: false,
             ongoing: true,
+            overdue: false,
         };
 
         assert_eq!(
@@ -453,10 +609,10 @@ mod tests {
             row_icon_and_style(&app, &in_ongoing_row),
             (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
         );
-        // Canonical ongoing tasks keep their default leading icon; ICON_ONGOING is prepended in render_hierarchy
+        // Canonical ongoing tasks outside Ongoing use ICON_ONGOING (Color::Blue) directly
         assert_eq!(
             row_icon_and_style(&app, &canonical_row),
-            (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
+            (ICON_ONGOING, Style::default().fg(Color::Blue))
         );
     }
 }

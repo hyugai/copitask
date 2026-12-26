@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{AppMode, AppState, PanelMode, VimMode};
+use crate::app::{AppMode, AppState, PanelMode};
 use crate::sync::SyncStatus;
 use command::{dim_background, render_command_box, render_command_popup, render_fuzzy_popup};
 use hierarchy::render_hierarchy;
@@ -29,7 +29,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         PanelMode::Hidden => {
             render_hierarchy(frame, root_chunks[0], app);
         }
-        PanelMode::Details | PanelMode::Edit => {
+        PanelMode::Details | PanelMode::EmbeddedEditor => {
             let main_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
@@ -55,27 +55,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Details => (" DETAILS ", Color::Cyan),
         AppMode::Command => (" COMMAND ", Color::Yellow),
         AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
-        AppMode::Edit {
-            vim_mode: VimMode::Normal,
-        } => (" VIM NORMAL ", Color::Magenta),
-        AppMode::Edit {
-            vim_mode: VimMode::Insert,
-        } => (" VIM INSERT ", Color::Green),
-        AppMode::Edit {
-            vim_mode: VimMode::Command,
-        } => (" VIM CMD ", Color::Yellow),
-        AppMode::Edit {
-            vim_mode: VimMode::Search,
-        } => (" VIM SEARCH ", Color::Cyan),
-        AppMode::Edit {
-            vim_mode: VimMode::Visual,
-        } => (" VIM VISUAL ", Color::LightMagenta),
-        AppMode::Edit {
-            vim_mode: VimMode::VisualLine,
-        } => (" VIM V-LINE ", Color::LightMagenta),
-        AppMode::Edit {
-            vim_mode: VimMode::VisualBlock,
-        } => (" VIM V-BLOCK ", Color::LightMagenta),
+        AppMode::Edit => (" EDIT ", Color::Magenta),
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
     };
 
@@ -114,24 +94,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
                 "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
-            AppMode::Edit {
-                vim_mode: VimMode::Normal,
-            } => "  |  h/j/k/l w/b f/F/t/T ;/, /: search n/N  v/V/Ctrl+q  x/X s/S D d* yy/p u  i: ins  :: ex",
-            AppMode::Edit {
-                vim_mode: VimMode::Insert,
-            } => "  |  Esc: Vim normal  Ctrl+S: save",
-            AppMode::Edit {
-                vim_mode: VimMode::Command,
-            } => "  |  :w save  :q quit  :q! discard  :wq save & quit",
-            AppMode::Edit {
-                vim_mode: VimMode::Search,
-            } => "  |  type pattern (live jump)  Enter: lock  Esc: cancel",
-            AppMode::Edit {
-                vim_mode: VimMode::Visual | VimMode::VisualLine,
-            } => "  |  h/j/k/l w/b 0/$ gg/G  y: yank  d/x: del  c/s: change  o: swap  Esc: normal",
-            AppMode::Edit {
-                vim_mode: VimMode::VisualBlock,
-            } => "  |  h/j/k/l w/b 0/$  y: yank  d/x: del  c/s: chg  I/A: ins  o: swap  Esc: normal",
+            AppMode::Edit => "  |  Embedded $EDITOR active (exit editor e.g. :wq / :q to return)",
             AppMode::ConfirmDelete { .. } => "  |  y: confirm  n/Esc: cancel",
         };
         spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
@@ -279,8 +242,10 @@ mod tests {
         let tmp = TempDir::new("render");
         let storage = Storage::new(tmp.path.clone());
         let event = storage.create_event("Design Sync").unwrap();
-        if let crate::model::EntityRef::Event { slug } = &event {
-            let md_path = tmp.path.join("events").join(format!("{slug}.md"));
+        if let crate::model::EntityRef::Event { project_path, slug } = &event {
+            let md_path = storage
+                .events_dir_for(project_path)
+                .join(format!("{slug}.md"));
             storage
                 .save_markdown(
                     &md_path,
@@ -337,28 +302,7 @@ mod tests {
         let hierarchy_box_only: String = left_only.lines().take(20).collect::<Vec<_>>().join("\n");
         assert!(!hierarchy_box_only.contains("> "));
 
-        // Enter /edit and verify Vim Normal & Vim Command UI rendering in right pane
-        app.execute_command_line("/edit");
-        terminal.draw(|f| render(f, &mut app)).unwrap();
-        let vim_normal_screen = buffer_text(&terminal);
-        assert!(vim_normal_screen.contains("Design Sync [VIM NORMAL]"));
-
-        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
-        terminal.draw(|f| render(f, &mut app)).unwrap();
-        let vim_cmd_screen = buffer_text(&terminal);
-        assert!(vim_cmd_screen.contains("Design Sync [VIM CMD]"));
-        assert!(vim_cmd_screen.contains(":w"));
-
-        // Esc -> VimNormal, :q -> Normal (PanelMode::Details), Tab -> Details, q -> Hidden
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.mode, AppMode::Normal);
-        assert_eq!(app.panel_mode, PanelMode::Details);
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.mode, AppMode::Details);
+        // q closes focused Details panel back to full-width Hierarchy (Normal)
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let closed_screen = buffer_text(&terminal);
@@ -399,44 +343,12 @@ mod tests {
             .unwrap();
         assert!(buf[(cell_x, row_y)].modifier.contains(Modifier::CROSSED_OUT));
 
-        // Visual selection in /edit highlights selected characters with Blue background and shows VIM VISUAL
-        app.execute_command_line("/edit");
-        app.editor.lines = vec!["hello world".to_string()];
-        app.editor.cursor_row = 0;
-        app.editor.cursor_col = 0;
-        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-        terminal.draw(|f| render(f, &mut app)).unwrap();
-        let vis_screen = buffer_text(&terminal);
-        assert!(vis_screen.contains("Design Sync* [VIM VISUAL]") || vis_screen.contains("Design Sync [VIM VISUAL]"));
-        assert!(vis_screen.contains("VIM VISUAL"));
-        let vbuf = terminal.backend().buffer();
-        let ed_y = (0..vbuf.area.height)
-            .find(|&y| {
-                let line: String = (40..vbuf.area.width).map(|x| vbuf[(x, y)].symbol()).collect();
-                line.contains("hello world")
-            })
-            .unwrap();
-        let h_x = (40..vbuf.area.width)
-            .find(|&x| vbuf[(x, ed_y)].symbol() == "h")
-            .unwrap();
-        assert_eq!(vbuf[(h_x, ed_y)].bg, Color::Blue);
-        assert_eq!(vbuf[(h_x + 2, ed_y)].bg, Color::Blue);
-        assert_ne!(vbuf[(h_x + 3, ed_y)].bg, Color::Blue);
-
         // Update pop-up notification renders when available
         app.set_available_update(crate::update::UpdateInfo {
             remote_sha: "abcdef1234567890".to_string(),
             short_sha: "abcdef1".to_string(),
             summary: "Fix sync bug".to_string(),
         });
-        // Exit Visual -> VimNormal -> Details so popup is shown
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let update_screen = buffer_text(&terminal);
         assert!(update_screen.contains("Update Available"));
@@ -452,7 +364,10 @@ mod tests {
 
         storage.create_event("Standup").unwrap();
         storage.create_event("Summit").unwrap();
-        let ev_owner = crate::model::TaskOwner::Event("summit".to_string());
+        let ev_owner = crate::model::TaskOwner::Event {
+            project_path: Vec::new(),
+            slug: "summit".to_string(),
+        };
         storage.create_task(&ev_owner, &[], "Book Venue").unwrap();
         storage.create_project("EmptyProj").unwrap();
         storage.create_project("ActiveProj").unwrap();
@@ -504,8 +419,8 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects"));
 
         // Event & Project states
-        assert!(screen.contains("\u{f06d5} Standup"));
-        assert!(screen.contains("\u{f0241} Summit"));
+        assert!(screen.contains("\u{f0e7}  Standup"));
+        assert!(screen.contains("\u{f0e7}  Summit"));
         assert!(screen.contains("\u{f114}  EmptyProj"));
         assert!(screen.contains("\u{f115}  ActiveProj"));
 
@@ -662,7 +577,10 @@ mod tests {
         // - events: Undated Event (no start), Event Todo (under Dated Event, no due) => 2
         // - projects: Project Todo (no due), Project Sub (no due) => 2
         storage.create_event("Undated Event").unwrap();
-        let dated_event_owner = crate::model::TaskOwner::Event("dated-event".to_string());
+        let dated_event_owner = crate::model::TaskOwner::Event {
+            project_path: Vec::new(),
+            slug: "dated-event".to_string(),
+        };
         storage
             .create_task(&dated_event_owner, &[], "Event Todo")
             .unwrap();
@@ -680,7 +598,10 @@ mod tests {
         storage
             .set_markdown_done(&tmp.path.join("events").join("done-event.md"), true)
             .unwrap();
-        let done_event_owner = crate::model::TaskOwner::Event("done-event".to_string());
+        let done_event_owner = crate::model::TaskOwner::Event {
+            project_path: Vec::new(),
+            slug: "done-event".to_string(),
+        };
         storage
             .create_task(&done_event_owner, &[], "Child Of Done Event")
             .unwrap();
@@ -709,9 +630,11 @@ mod tests {
             crate::model::TreeNodeId::Section(crate::model::SectionKind::Events),
             crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects),
             crate::model::TreeNodeId::Entity(crate::model::EntityRef::Event {
+                project_path: Vec::new(),
                 slug: "dated-event".to_string(),
             }),
             crate::model::TreeNodeId::Entity(crate::model::EntityRef::Event {
+                project_path: Vec::new(),
                 slug: "done-event".to_string(),
             }),
             crate::model::TreeNodeId::Entity(crate::model::EntityRef::Project {
@@ -737,7 +660,7 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects (\u{f0692} : 2)"));
 
         // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
-        assert!(screen.contains("\u{f06d5} Undated Event \u{f128}"));
+        assert!(screen.contains("\u{f0e7}  Undated Event \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Event Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Project Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Project Sub \u{f128}"));
@@ -778,7 +701,7 @@ mod tests {
         assert_eq!(find_fg("events (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
         assert_eq!(find_fg("projects (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
 
-        assert_eq!(find_fg("Undated Event \u{f128}", "\u{f06d5}"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{f0e7}"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
 
@@ -908,70 +831,10 @@ mod tests {
         assert_eq!(popup_bottom_y, 16);
         assert!(!buf[(0, popup_bottom_y)].modifier.contains(Modifier::DIM));
 
-        // Enter jumps to Chap 01, then /edit + /ch highlights matches in yellow
+        // Enter jumps to Chap 01 and keeps Normal mode
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app.execute_command_line("/edit");
-        app.editor.lines = vec!["hello world hello".to_string()];
-        app.editor.cursor_row = 0;
-        app.editor.cursor_col = 0;
-        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        for ch in ['w', 'o', 'r', 'l', 'd'] {
-            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        terminal.draw(|f| render(f, &mut app)).unwrap();
-        let search_screen = buffer_text(&terminal);
-        assert!(search_screen.contains("VIM SEARCH"));
-        assert!(search_screen.contains("/world"));
-        let buf = terminal.backend().buffer();
-        let ed_y = (0..buf.area.height)
-            .find(|&y| {
-                let line: String = (36..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-                line.contains("hello world hello")
-            })
-            .unwrap();
-        let w_x = (36..buf.area.width)
-            .find(|&x| buf[(x, ed_y)].symbol() == "w")
-            .unwrap();
-        assert_eq!(buf[(w_x, ed_y)].bg, Color::Yellow);
-        assert_eq!(buf[(w_x, ed_y)].fg, Color::Black);
-
-        // Visual Block (`Ctrl+q`) highlights only rectangular column range
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.editor.lines = vec![
-            "abcdef".to_string(),
-            "12".to_string(),
-            "ABCDEF".to_string(),
-        ];
-        app.editor.cursor_row = 0;
-        app.editor.cursor_col = 2; // 'c'
-        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
-        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)); // cols 2..=3
-        terminal.draw(|f| render(f, &mut app)).unwrap();
-        let vb_screen = buffer_text(&terminal);
-        assert!(vb_screen.contains("VIM V-BLOCK"));
-        let vbuf = terminal.backend().buffer();
-        let r0 = (0..vbuf.area.height)
-            .find(|&y| {
-                let line: String = (36..vbuf.area.width).map(|x| vbuf[(x, y)].symbol()).collect();
-                line.contains("abcdef")
-            })
-            .unwrap();
-        let a_x = (36..vbuf.area.width)
-            .find(|&x| vbuf[(x, r0)].symbol() == "a")
-            .unwrap();
-        // Row 0 (`abcdef`): cols 2..=3 (`c`, `d`) highlighted; `b` and `e` not highlighted
-        assert_ne!(vbuf[(a_x + 1, r0)].bg, Color::Blue);
-        assert_eq!(vbuf[(a_x + 2, r0)].bg, Color::Blue);
-        assert_eq!(vbuf[(a_x + 3, r0)].bg, Color::Blue);
-        assert_ne!(vbuf[(a_x + 4, r0)].bg, Color::Blue);
-        // Row 1 (`12`): shorter than col 2 -> unhighlighted
-        assert_ne!(vbuf[(a_x, r0 + 1)].bg, Color::Blue);
-        assert_ne!(vbuf[(a_x + 1, r0 + 1)].bg, Color::Blue);
-        // Row 2 (`ABCDEF`): cols 2..=3 (`C`, `D`) highlighted
-        assert_eq!(vbuf[(a_x + 2, r0 + 2)].bg, Color::Blue);
-        assert_eq!(vbuf[(a_x + 3, r0 + 2)].bg, Color::Blue);
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.selected_row().unwrap().name, "Chap 01");
     }
 
     #[test]
@@ -1114,7 +977,17 @@ mod tests {
 
         storage.create_event("Live Conf").unwrap();
         storage
-            .set_markdown_ongoing(&tmp.path.join("events").join("live-conf.md"), true)
+            .save_markdown(
+                &tmp.path.join("events").join("live-conf.md"),
+                "---\nname: Live Conf\nstart: 2026-12-17 09:00\nend: 2026-12-17 18:00\n---\n",
+            )
+            .unwrap();
+        storage.create_event("Past Event").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events").join("past-event.md"),
+                "---\nname: Past Event\nstart: 2026-12-15 09:00\nend: 2026-12-15 10:00\n---\n",
+            )
             .unwrap();
         storage.create_project("Work").unwrap();
         let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
@@ -1129,8 +1002,27 @@ mod tests {
                 true,
             )
             .unwrap();
+        storage
+            .create_task_with_due(&owner, &[], "Late Task", Some("2026-12-15"))
+            .unwrap();
+        storage
+            .create_task_with_due(&owner, &[], "Late WIP", Some("2026-12-15"))
+            .unwrap();
+        storage
+            .set_markdown_ongoing(
+                &tmp.path
+                    .join("projects")
+                    .join("work")
+                    .join("tasks")
+                    .join("late-wip.md"),
+                true,
+            )
+            .unwrap();
 
         let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.set_now(today.and_hms_opt(12, 0, 0).unwrap());
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Overdue));
         app.expanded
             .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Ongoing));
         app.expanded
@@ -1143,24 +1035,37 @@ mod tests {
             }));
         app.rebuild_rows(None);
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
 
-        // Header counts both task (1) and event (1)
-        assert!(screen.contains("\u{f28c}  Ongoing (\u{f063b} : 1, \u{f0820} : 1)"));
+        // Header counts both tasks (2: Build API + Late WIP) and event (1: Live Conf)
+        assert!(screen.contains("\u{f28c}  Ongoing (\u{f063b} : 2, \u{f0820} : 1)"));
 
-        // Inside Ongoing: default icons only (no prepended \u{f28c})
+        // Inside Ongoing: default icons only (no \u{f28c})
         assert!(screen.contains("  \u{f0130}  Build API"));
-        assert!(!screen.contains("  \u{f28c}  \u{f0130}  Build API\n  \u{f28c}"));
-        assert!(screen.contains("  \u{f06d5} Live Conf"));
+        assert!(!screen.contains("  \u{f28c}  \u{f0130}  Build API"));
+        assert!(screen.contains("  \u{f0e7}  Live Conf"));
 
-        // Outside Ongoing (canonical & missing-date symlink): prepend blue \u{f28c}  before default icon
-        assert!(screen.contains("  \u{f28c}  \u{f06d5} Live Conf"));
-        assert!(screen.contains("    \u{f28c}  \u{f0130}  Build API"));
-        assert!(screen.contains("  \u{f28c}  \u{f0130}  Build API \u{f128}"));
+        // Inside Overdue: default icon only for Late Task (no prepended \u{f0955})
+        assert!(screen.contains("  \u{f0130}  Late Task"));
 
-        // Prepended ongoing icon is Color::Blue on unselected canonical rows
+        // Outside Ongoing (canonical & missing-date symlink): replace icon with single blue \u{f28c}
+        assert!(screen.contains("  \u{f28c}  Live Conf"));
+        assert!(!screen.contains("  \u{f28c}  \u{f06d5}  Live Conf"));
+        assert!(screen.contains("    \u{f28c}  Build API"));
+        assert!(screen.contains("  \u{f28c}  Build API \u{f128}"));
+
+        // Outside Overdue: canonical overdue task prepends red \u{f0955}  before default icon
+        assert!(screen.contains("    \u{f0955}  \u{f0130}  Late Task"));
+        // Overdue event stays unchanged (no prepended \u{f0955})
+        assert!(screen.contains("  \u{f0e7}  Past Event"));
+        assert!(!screen.contains("\u{f0955}  \u{f0e7}  Past Event"));
+        // Overdue task that is also ongoing shows ongoing icon only (not overdue icon)
+        assert!(screen.contains("    \u{f28c}  Late WIP"));
+        assert!(!screen.contains("\u{f0955}  \u{f0130}  Late WIP"));
+
+        // Verify colors on unselected canonical rows
         let buf = terminal.backend().buffer();
         let find_fg = |row_needle: &str, sym: &str| -> Color {
             let y = (0..buf.area.height)
@@ -1174,9 +1079,74 @@ mod tests {
                 .unwrap();
             buf[(x, y)].fg
         };
-        assert_eq!(find_fg("    \u{f28c}  \u{f0130}  Build API", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  \u{f06d5} Live Conf", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  \u{f0130}  Build API \u{f128}", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  \u{f0130}  Build API \u{f128}", "\u{f0130}"), Color::Red);
+        assert_eq!(find_fg("    \u{f28c}  Build API", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  Live Conf", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  Build API \u{f128}", "\u{f28c}"), Color::Blue);
+        assert_eq!(find_fg("  \u{f28c}  Build API \u{f128}", "B"), Color::Red);
+        assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0955}"), Color::Red);
+        assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0130}"), Color::Gray);
+    }
+
+    #[test]
+    fn renders_vt_screen_cells_colors_and_inverse() {
+        let mut parser = vt100::Parser::new(3, 12, 0);
+        parser.process(b"\x1b[32;1mHi\x1b[0m \x1b[7mVim\x1b[0m");
+        let area = ratatui::layout::Rect::new(0, 0, 12, 3);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        markdown::render_vt_screen(&mut buf, area, parser.screen());
+
+        assert_eq!(buf[(0, 0)].symbol(), "H");
+        assert_eq!(buf[(0, 0)].fg, Color::Indexed(2));
+        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(3, 0)].symbol(), "V");
+        assert_eq!(buf[(3, 0)].fg, Color::Black);
+        assert_eq!(buf[(3, 0)].bg, Color::White);
+    }
+
+    #[test]
+    fn wraps_long_entity_names_in_narrow_hierarchy_with_synced_gutter() {
+        let tmp = TempDir::new("wrap_hierarchy");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        storage.create_project("Work").unwrap();
+        let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
+        let long_name = "Implement Distributed Telemetry Pipeline End To End";
+        storage.create_task(&owner, &[], long_name).unwrap();
+
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Projects));
+        app.rebuild_rows(Some(crate::model::TreeNodeId::InMissingDate(
+            crate::model::EntityRef::Task {
+                owner,
+                path: vec!["implement-distributed-telemetry-pipeline-end-to-end".to_string()],
+            },
+        )));
+        app.panel_mode = PanelMode::Details;
+
+        // 80 cols total -> 40% left pane = 32 cols (~26 cols for tree text)
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+
+        // Full text and trailing missing-date marker remain visible across wrapped lines
+        assert!(screen.contains("Implement"));
+        assert!(screen.contains("Distributed"));
+        assert!(screen.contains("Telemetry"));
+        assert!(screen.contains("Pipeline"));
+        assert!(screen.contains("End To End"));
+        assert!(screen.contains("\u{f128}"));
+
+        // Next row ("Work") still has its aligned relative line number ("1") in the gutter
+        let buf = terminal.backend().buffer();
+        let work_y = (0..buf.area.height)
+            .find(|&y| {
+                let line: String = (0..32).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("Work")
+            })
+            .unwrap();
+        let gutter_slice: String = (1..5).map(|x| buf[(x, work_y)].symbol()).collect();
+        assert_eq!(gutter_slice.trim(), "1");
     }
 }

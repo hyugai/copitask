@@ -1,42 +1,41 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-use crate::app::{AppMode, AppState, PanelMode, VimMode};
+use crate::app::{AppMode, AppState, PanelMode};
 use crate::model::{SectionKind, TreeNodeId};
 use crate::storage::parse_frontmatter;
 
-/// Renders the right-hand Markdown metadata panel (`/details` read-only or `/edit` Vim editor).
+/// Renders the right-hand Markdown metadata panel (`/details` read-only or embedded `$EDITOR`).
 pub fn render_markdown_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let border_style = match app.mode {
-        AppMode::Edit { .. } => Style::default().fg(Color::Magenta),
+        AppMode::Edit => Style::default().fg(Color::Magenta),
         AppMode::Details => Style::default().fg(Color::Cyan),
         _ => Style::default().fg(Color::DarkGray),
     };
 
     match app.panel_mode {
         PanelMode::Hidden => {}
-        PanelMode::Edit => render_editor(frame, area, app, border_style),
         PanelMode::Details => render_details(frame, area, app, border_style),
+        PanelMode::EmbeddedEditor => render_embedded_editor(frame, area, app, border_style),
     }
 }
 
-fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
-    let dirty_mark = if app.editor.dirty { "*" } else { "" };
-    let entity_name = app
-        .editor
-        .entity
+fn render_embedded_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
+    let (entity_name, program) = app
+        .embedded_editor
         .as_ref()
-        .and_then(|e| app.entity_details(e))
-        .map(|(n, _, _)| n)
-        .unwrap_or("Markdown");
-    let vim_mode = match app.mode {
-        AppMode::Edit { vim_mode } => vim_mode,
-        _ => VimMode::Normal,
-    };
-    let title = format!(" {entity_name}{dirty_mark} [{}] ", vim_mode.badge());
+        .map(|ed| {
+            let name = app
+                .entity_details(&ed.entity)
+                .map(|(n, _)| n.to_string())
+                .unwrap_or_else(|| "Markdown".to_string());
+            (name, ed.program.clone())
+        })
+        .unwrap_or_else(|| ("Markdown".to_string(), "vim".to_string()));
+    let title = format!(" {entity_name} [{program}] ");
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -49,209 +48,81 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &mut AppState, border_style
         return;
     }
 
-    let (text_area, prompt_area) =
-        if matches!(vim_mode, VimMode::Command | VimMode::Search) && inner.height >= 2 {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(inner);
-            (chunks[0], Some(chunks[1]))
-        } else {
-            (inner, None)
-        };
-
-    app.editor.ensure_visible(text_area.height as usize);
-    let start = app.editor.scroll_row;
-    let end = (start + text_area.height as usize).min(app.editor.lines.len());
-
-    let visual_bounds = match vim_mode {
-        VimMode::Visual => app
-            .editor
-            .visual_char_bounds()
-            .map(|(s, e)| VisualBounds::Char {
-                sr: s.0,
-                sc: s.1,
-                er: e.0,
-                ec: e.1,
-            }),
-        VimMode::VisualLine => app
-            .editor
-            .visual_line_range()
-            .map(|(sr, er)| VisualBounds::Line { sr, er }),
-        VimMode::VisualBlock => app
-            .editor
-            .visual_block_bounds()
-            .map(|(sr, sc, er, ec)| VisualBounds::Block { sr, sc, er, ec }),
-        _ => None,
+    let Some(editor) = app.embedded_editor.as_mut() else {
+        return;
     };
+    editor.resize(inner.height, inner.width);
 
-    let active_search = app.editor.active_search.as_deref();
-    let visible_lines: Vec<Line> = (start..end)
-        .map(|row_idx| {
-            let line = app.editor.lines[row_idx].as_str();
-            render_editor_line(line, row_idx, visual_bounds, active_search)
-        })
-        .collect();
-
-    let paragraph = Paragraph::new(Text::from(visible_lines));
-    frame.render_widget(paragraph, text_area);
-
-    if let Some(prompt_rect) = prompt_area {
-        let (prefix, color, input) = if vim_mode == VimMode::Search {
-            ("/", Color::Cyan, app.editor.search_input.as_str())
-        } else {
-            (":", Color::Yellow, app.editor.ex_input.as_str())
-        };
-        let prompt_line = Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(input),
-        ]);
-        frame.render_widget(Paragraph::new(prompt_line), prompt_rect);
-        let cursor_offset = (1 + input.chars().count()) as u16;
-        let x = prompt_rect
+    if let Some((cursor_row, cursor_col, hide_cursor)) = editor.with_screen(|screen| {
+        render_vt_screen(frame.buffer_mut(), inner, screen);
+        let (r, c) = screen.cursor_position();
+        (r, c, screen.hide_cursor())
+    }) && !hide_cursor
+        && matches!(app.mode, AppMode::Edit)
+    {
+        let x = inner
             .x
-            .saturating_add(cursor_offset.min(prompt_rect.width.saturating_sub(1)));
-        frame.set_cursor_position(Position::new(x, prompt_rect.y));
-    } else if matches!(app.mode, AppMode::Edit { .. }) {
-        let rel_row = app.editor.cursor_row.saturating_sub(app.editor.scroll_row);
-        let x = text_area
-            .x
-            .saturating_add((app.editor.cursor_col as u16).min(text_area.width.saturating_sub(1)));
-        let y = text_area
+            .saturating_add(cursor_col.min(inner.width.saturating_sub(1)));
+        let y = inner
             .y
-            .saturating_add((rel_row as u16).min(text_area.height.saturating_sub(1)));
+            .saturating_add(cursor_row.min(inner.height.saturating_sub(1)));
         frame.set_cursor_position(Position::new(x, y));
     }
 }
 
-#[derive(Clone, Copy)]
-enum VisualBounds {
-    Char {
-        sr: usize,
-        sc: usize,
-        er: usize,
-        ec: usize,
-    },
-    Line {
-        sr: usize,
-        er: usize,
-    },
-    Block {
-        sr: usize,
-        sc: usize,
-        er: usize,
-        ec: usize,
-    },
+fn vt_color_to_ratatui(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
 }
 
-fn render_editor_line(
-    line: &str,
-    row_idx: usize,
-    visual_bounds: Option<VisualBounds>,
-    active_search: Option<&str>,
-) -> Line<'static> {
-    let Some(bounds) = visual_bounds else {
-        if let Some(pat) = active_search.filter(|p| !p.is_empty()) {
-            return highlight_search_matches(line, pat);
-        }
-        return Line::from(Span::raw(line.to_string()));
-    };
+pub fn render_vt_screen(buf: &mut ratatui::buffer::Buffer, area: Rect, screen: &vt100::Screen) {
+    let (s_rows, s_cols) = screen.size();
+    let max_rows = area.height.min(s_rows);
+    let max_cols = area.width.min(s_cols);
 
-    let (sr, er) = match bounds {
-        VisualBounds::Char { sr, er, .. }
-        | VisualBounds::Line { sr, er }
-        | VisualBounds::Block { sr, er, .. } => (sr, er),
-    };
-    if row_idx < sr || row_idx > er {
-        return Line::from(Span::raw(line.to_string()));
-    }
-
-    let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
-    let char_count = line.chars().count();
-    let (c_start, c_end_excl) = match bounds {
-        VisualBounds::Line { .. } => {
-            if char_count == 0 {
-                return Line::from(Span::styled(" ", sel_style));
-            }
-            (0, char_count)
-        }
-        VisualBounds::Char { sr, sc, er, ec } => {
-            if char_count == 0 {
-                return Line::from(Span::styled(" ", sel_style));
-            }
-            let s = if row_idx == sr { sc.min(char_count) } else { 0 };
-            let e = if row_idx == er {
-                ec.saturating_add(1).min(char_count)
-            } else {
-                char_count
+    for row in 0..max_rows {
+        for col in 0..max_cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
             };
-            (s, e.max(s))
-        }
-        VisualBounds::Block { sc, ec, .. } => {
-            if char_count <= sc {
-                return Line::from(Span::raw(line.to_string()));
+            if cell.is_wide_continuation() {
+                continue;
             }
-            (sc, ec.saturating_add(1).min(char_count))
-        }
-    };
-
-    let byte_at = |col: usize| -> usize {
-        line.char_indices()
-            .nth(col)
-            .map(|(i, _)| i)
-            .unwrap_or(line.len())
-    };
-    let sb = byte_at(c_start);
-    let eb = byte_at(c_end_excl);
-
-    let mut spans = Vec::new();
-    if sb > 0 {
-        spans.push(Span::raw(line[..sb].to_string()));
-    }
-    if eb > sb {
-        spans.push(Span::styled(line[sb..eb].to_string(), sel_style));
-    }
-    if eb < line.len() {
-        spans.push(Span::raw(line[eb..].to_string()));
-    }
-    Line::from(spans)
-}
-
-fn highlight_search_matches(line: &str, pattern: &str) -> Line<'static> {
-    let needle: Vec<char> = pattern.to_lowercase().chars().collect();
-    if needle.is_empty() {
-        return Line::from(Span::raw(line.to_string()));
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
-    if lower.len() != chars.len() || chars.len() < needle.len() {
-        return Line::from(Span::raw(line.to_string()));
-    }
-
-    let hl = Style::default().bg(Color::Yellow).fg(Color::Black);
-    let mut spans = Vec::new();
-    let mut buf = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if i + needle.len() <= chars.len() && lower[i..i + needle.len()] == needle[..] {
-            if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
+            let buf_cell = &mut buf[(area.x + col, area.y + row)];
+            let contents = cell.contents();
+            if contents.is_empty() {
+                buf_cell.set_symbol(" ");
+            } else {
+                buf_cell.set_symbol(&contents);
             }
-            let matched: String = chars[i..i + needle.len()].iter().collect();
-            spans.push(Span::styled(matched, hl));
-            i += needle.len();
-        } else {
-            buf.push(chars[i]);
-            i += 1;
+
+            let mut fg = vt_color_to_ratatui(cell.fgcolor());
+            let mut bg = vt_color_to_ratatui(cell.bgcolor());
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+                if fg == Color::Reset {
+                    fg = Color::Black;
+                }
+                if bg == Color::Reset {
+                    bg = Color::White;
+                }
+            }
+            let mut style = Style::default().fg(fg).bg(bg);
+            if cell.bold() {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if cell.italic() {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if cell.underline() {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            buf_cell.set_style(style);
         }
     }
-    if !buf.is_empty() {
-        spans.push(Span::raw(buf));
-    }
-    Line::from(spans)
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_style: Style) {
@@ -278,10 +149,12 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
         | TreeNodeId::InOverdue(entity)
         | TreeNodeId::InMissingDate(entity)
         | TreeNodeId::Entity(entity) => {
-            if let Some((name, _, raw)) = app.entity_details(entity) {
+            if let Some((name, _)) = app.entity_details(entity)
+                && let Some(raw) = app.entity_markdown(entity)
+            {
                 (
                     format!(" {name} [READ-ONLY] "),
-                    render_markdown_document(name, raw),
+                    render_markdown_document(name, &raw),
                 )
             } else {
                 (
@@ -348,7 +221,7 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
                 app.collect_ongoing_tasks().len()
             )));
             lines.push(Line::from(
-                "Lists undone events, tasks, and subtasks marked ongoing: true.",
+                "Lists undone tasks marked ongoing: true and events currently in progress (start <= now <= end).",
             ));
             lines.push(Line::from(
                 "Creating projects, events, or tasks is disabled in this section; use /ongoing, /done, /edit, or /del on any item.",

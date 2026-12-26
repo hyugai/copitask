@@ -25,16 +25,27 @@ impl SectionKind {
 /// Parent container that owns top-level tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TaskOwner {
-    Event(String),
+    Event {
+        project_path: Vec<String>,
+        slug: String,
+    },
     Project(Vec<String>),
 }
 
 /// Canonical identifier of a persisted entity on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntityRef {
-    Event { slug: String },
-    Project { path: Vec<String> },
-    Task { owner: TaskOwner, path: Vec<String> },
+    Event {
+        project_path: Vec<String>,
+        slug: String,
+    },
+    Project {
+        path: Vec<String>,
+    },
+    Task {
+        owner: TaskOwner,
+        path: Vec<String>,
+    },
 }
 
 /// Unique identifier for a row in the flattened hierarchy tree.
@@ -77,6 +88,7 @@ pub struct TreeRow {
     pub expanded: bool,
     pub done: bool,
     pub ongoing: bool,
+    pub overdue: bool,
 }
 
 /// Parsed metadata, raw Markdown content, and recursive tasks for an Event.
@@ -88,9 +100,7 @@ pub struct EventItem {
     pub end: String,
     pub estimated: String,
     pub done: bool,
-    pub ongoing: bool,
     pub file_path: PathBuf,
-    pub raw_markdown: String,
     pub tasks: Vec<TaskItem>,
 }
 
@@ -105,19 +115,18 @@ pub struct TaskItem {
     pub done: bool,
     pub ongoing: bool,
     pub file_path: PathBuf,
-    pub raw_markdown: String,
     pub subtasks: Vec<TaskItem>,
 }
 
-/// Parsed metadata, nested sub-projects, and top-level tasks for a Project.
+/// Parsed metadata, nested sub-projects, nested events, and top-level tasks for a Project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectItem {
     pub slug: String,
     pub name: String,
     pub done: bool,
     pub file_path: PathBuf,
-    pub raw_markdown: String,
     pub projects: Vec<ProjectItem>,
+    pub events: Vec<EventItem>,
     pub tasks: Vec<TaskItem>,
 }
 

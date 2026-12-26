@@ -234,12 +234,6 @@ fn run_sync_worker(
         let _ = event_tx.send(SyncEvent::Status(SyncStatus::LocalOnly));
         return;
     };
-    let Ok(client) = build_http_client() else {
-        let _ = event_tx.send(SyncEvent::Status(SyncStatus::Offline(
-            "HTTP init failed".to_string(),
-        )));
-        return;
-    };
 
     if !auth.is_signed_in() {
         let _ = event_tx.send(SyncEvent::Status(SyncStatus::LocalOnly));
@@ -272,6 +266,16 @@ fn run_sync_worker(
                     message: "Opening browser for Google Drive sign-in...".to_string(),
                     is_error: false,
                 });
+                let Ok(client) = build_http_client() else {
+                    let _ = event_tx.send(SyncEvent::Status(SyncStatus::Offline(
+                        "HTTP init failed".to_string(),
+                    )));
+                    let _ = event_tx.send(SyncEvent::AuthMessage {
+                        message: "Google Drive sign-in failed: HTTP init failed".to_string(),
+                        is_error: true,
+                    });
+                    continue;
+                };
                 match auth.interactive_login(&client, false, false) {
                     Ok(()) => {
                         let _ = event_tx.send(SyncEvent::AuthMessage {
@@ -341,7 +345,14 @@ fn run_sync_worker(
             };
             let gen_at_start = dirty_gen.load(Ordering::Acquire);
             let _ = event_tx.send(SyncEvent::Status(SyncStatus::Syncing));
-            let mut drive = GoogleDriveClient::new(client.clone(), auth.clone());
+            let Ok(client) = build_http_client() else {
+                let _ = event_tx.send(SyncEvent::Status(SyncStatus::Offline(
+                    "HTTP init failed".to_string(),
+                )));
+                last_sync = Instant::now();
+                continue;
+            };
+            let mut drive = GoogleDriveClient::new(client, auth.clone());
             match sync_once_cancellable(&data_dir, &mut drive, &cancel) {
                 Ok(stats) => {
                     if cancel.load(Ordering::Acquire) {
@@ -460,21 +471,21 @@ pub fn sync_once_cancellable(
         let prev = manifest.entries.get(&rel).cloned();
 
         match (local, remote, prev) {
-            (Some(bytes), Some(rf), Some(entry)) => {
-                let local_hash = sha256_hex(bytes);
-                let local_changed = local_hash != entry.local_hash;
+            (Some(local_hash), Some(rf), Some(entry)) => {
+                let local_changed = local_hash != &entry.local_hash;
                 let remote_changed = rf.md5_checksum != entry.remote_md5
                     || rf.modified_time != entry.remote_modified_time;
 
                 match (local_changed, remote_changed) {
                     (false, false) => {}
                     (true, false) => {
-                        let updated = backend.upload_file(&rel, Some(&rf.id), bytes)?;
+                        let bytes = read_local_file(data_dir, &rel)?;
+                        let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
                         manifest.entries.insert(
                             rel,
                             ManifestEntry {
                                 drive_file_id: updated.id,
-                                local_hash,
+                                local_hash: local_hash.clone(),
                                 remote_md5: updated.md5_checksum,
                                 remote_modified_time: updated.modified_time,
                             },
@@ -496,25 +507,26 @@ pub fn sync_once_cancellable(
                         stats.pulled += 1;
                     }
                     (true, true) => {
+                        let bytes = read_local_file(data_dir, &rel)?;
                         let remote_bytes = backend.download_file(&rf.id)?;
-                        if remote_bytes == *bytes {
+                        if remote_bytes == bytes {
                             manifest.entries.insert(
                                 rel,
                                 ManifestEntry {
                                     drive_file_id: rf.id.clone(),
-                                    local_hash,
+                                    local_hash: local_hash.clone(),
                                     remote_md5: rf.md5_checksum.clone(),
                                     remote_modified_time: rf.modified_time.clone(),
                                 },
                             );
                         } else {
                             write_conflict_copy(data_dir, &rel, &remote_bytes)?;
-                            let updated = backend.upload_file(&rel, Some(&rf.id), bytes)?;
+                            let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
                             manifest.entries.insert(
                                 rel,
                                 ManifestEntry {
                                     drive_file_id: updated.id,
-                                    local_hash,
+                                    local_hash: local_hash.clone(),
                                     remote_md5: updated.md5_checksum,
                                     remote_modified_time: updated.modified_time,
                                 },
@@ -525,27 +537,27 @@ pub fn sync_once_cancellable(
                     }
                 }
             }
-            (Some(bytes), Some(rf), None) => {
-                let local_hash = sha256_hex(bytes);
+            (Some(local_hash), Some(rf), None) => {
+                let bytes = read_local_file(data_dir, &rel)?;
                 let remote_bytes = backend.download_file(&rf.id)?;
-                if remote_bytes == *bytes {
+                if remote_bytes == bytes {
                     manifest.entries.insert(
                         rel,
                         ManifestEntry {
                             drive_file_id: rf.id.clone(),
-                            local_hash,
+                            local_hash: local_hash.clone(),
                             remote_md5: rf.md5_checksum.clone(),
                             remote_modified_time: rf.modified_time.clone(),
                         },
                     );
                 } else {
                     write_conflict_copy(data_dir, &rel, &remote_bytes)?;
-                    let updated = backend.upload_file(&rel, Some(&rf.id), bytes)?;
+                    let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
                     manifest.entries.insert(
                         rel,
                         ManifestEntry {
                             drive_file_id: updated.id,
-                            local_hash,
+                            local_hash: local_hash.clone(),
                             remote_md5: updated.md5_checksum,
                             remote_modified_time: updated.modified_time,
                         },
@@ -554,15 +566,15 @@ pub fn sync_once_cancellable(
                     stats.conflicts += 1;
                 }
             }
-            (Some(bytes), None, Some(entry)) => {
-                let local_hash = sha256_hex(bytes);
-                if local_hash != entry.local_hash {
-                    let created = backend.upload_file(&rel, None, bytes)?;
+            (Some(local_hash), None, Some(entry)) => {
+                if local_hash != &entry.local_hash {
+                    let bytes = read_local_file(data_dir, &rel)?;
+                    let created = backend.upload_file(&rel, None, &bytes)?;
                     manifest.entries.insert(
                         rel,
                         ManifestEntry {
                             drive_file_id: created.id,
-                            local_hash,
+                            local_hash: local_hash.clone(),
                             remote_md5: created.md5_checksum,
                             remote_modified_time: created.modified_time,
                         },
@@ -574,13 +586,14 @@ pub fn sync_once_cancellable(
                     stats.pulled += 1;
                 }
             }
-            (Some(bytes), None, None) => {
-                let created = backend.upload_file(&rel, None, bytes)?;
+            (Some(local_hash), None, None) => {
+                let bytes = read_local_file(data_dir, &rel)?;
+                let created = backend.upload_file(&rel, None, &bytes)?;
                 manifest.entries.insert(
                     rel,
                     ManifestEntry {
                         drive_file_id: created.id,
-                        local_hash: sha256_hex(bytes),
+                        local_hash: local_hash.clone(),
                         remote_md5: created.md5_checksum,
                         remote_modified_time: created.modified_time,
                     },
@@ -655,7 +668,7 @@ fn save_manifest(data_dir: &Path, manifest: &SyncManifest) -> Result<()> {
     Ok(())
 }
 
-fn scan_local_markdown(data_dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+fn scan_local_markdown(data_dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for section in ["events", "projects"] {
         let dir = data_dir.join(section);
@@ -669,7 +682,7 @@ fn scan_local_markdown(data_dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 fn collect_md_recursive(
     root: &Path,
     dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
+    out: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -682,13 +695,40 @@ fn collect_md_recursive(
         {
             let rel = rel_path.to_string_lossy().replace('\\', "/");
             if !rel.contains(".conflict-") {
-                let bytes = fs::read(&path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                out.insert(rel, bytes);
+                let hash = sha256_file(&path)?;
+                out.insert(rel, hash);
             }
         }
     }
     Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+fn read_local_file(data_dir: &Path, rel: &str) -> Result<Vec<u8>> {
+    let full = data_dir.join(rel);
+    fs::read(&full).with_context(|| format!("failed to read {}", full.display()))
 }
 
 fn write_local_file(data_dir: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
