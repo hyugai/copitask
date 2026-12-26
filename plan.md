@@ -1,35 +1,60 @@
 # AGENTS
 - do NOT modify this file
+- propse plan and wait for explicit approval
+- export changes to `implementation.md`
 
 # expected features
-- hierarchical style with following entities and their level
-    - Overdue
-        - due by date then time (if available)
-        - tasks and events only
-        - not any entity is allowed to be created under `Overdue` section
-        - sorted by date then alphabet
+- hierarchical entities
+    - Overdue: 
+        - desc:
+            - overdue 
+            - sorted 
+                - date
+                - time (if available)
+                - alphabet (same due)
+        - entities: 
+            - `task` 
+                - $EDITOR=vim
+                    - spawned inside `right panel`
+                - metadata
+                    - name
+                    - due
+                    - estimated time to complete
+                    - docs 
+                - notes
+            - `event` 
+                - $EDITOR=vim
+                    - spawned inside `right panel`
+                - metadata
+                    - name
+                    - start/end
+                    - estimated time to complete
+                    - docs 
+                    - notes
+        -  commands
+            - `/done`
+            - `/ongoing`   
+            - `/del`
 
-    - Ongoing
-        - like `Overdue` but tasks marked as: 
-            - ongoing via `/ongoing` 
+    - Ongoing: like `Overdue`
+        - commands
+            - `/ongoing` (toggle)
 
     - Today 
-        - tasks/events due today
+        - due `task`(s) and `event`(s) only
 
-    - events
-        - metadata
-            - name
-            - time from start to end
-            - estimated time to complete
-            - related docs/notes
+    - events: 
+        - des:
+            - independent events (not nested by any `project`)
+        - entities:
+            - `event`
+                - `task`
 
-    - projects, events
-        - tasks (can be nested to create subtasks)
-            - metadata as a markdown file in a right-sided panel
-                - name
-                - due date + estimated remaining time
-                - estimated time to complete
-                - docs
+    - projects: 
+        - entities:
+            - `project`
+                - `event`
+                - `task`
 
 - nesting behavior
     - effective
@@ -49,77 +74,94 @@
                 - popup will show matches while typing (not display all levels, only 1, like abcdel/)
                 - `Enter` means to use the selection
 
-- metadata as a editable markdown file in a right-sided panel
-    - Vim is the main editor
-    - the panel is hidden until the /details cmd is entered
-
 - /command follows the CRUD operations
-    - create
+    - Create
         - /project
         - /event
         - /task
-            - effective for projects, events, tasks and Today (currently selected or under)
-    - read
+            - effective for:
+                - `project`
+                - `event`
+                - `task`
+                    - create nested `task`
+    - Read
         - /details
             - read-only mode
-    - delete
-        - /done
-            - mark an entity as done
-        - /del
-            - effective for any currently selected entity
-    - update
+    - Update
+        - /ongoing
+            - effective for:
+                - `task` (manually)
+                - `event` (automatically)
         - /edit
-            - effective for any currently selected entity
+            - effective for: 
+                - `task`
+                - `event`
+            - open $EDITOR
+    - Delete
+        - /done
+            - effective for:
+                - `task`
+        - /del
+            - effective for:
+                - `task`
+                - `event`
+                - `project`
 
 - storage
     - local
         - detect $XDG_DATA_HOME/copitask/ folder
             - create one if not detected
-    - cloud
-        - sign-in to Google Drive via web browser when entering `copitask login` from terminal
-        - local storage as fallback
+        - fallback for `remote`
+        - state:
+            - Local
+    - remote
+        - Google Drive sign-in via web browser 
+        - commands: `copitask login`
+        - states: 
+            - GDrive
+            - Syncing
+        - auto-sync
+            - triggered by CRUD operations
+        - background-sync
+            - triggered when app is exited
 
 - app update
-    - via `copitask update`
-    - via `pop-up notification`
-    - triggered by the `main` branch in remote repo
-
-- fuzzy search
-    - triggered by `ff` in Normal mode
-    - input
-        - use existing command input component
-    - output
-        - live-updated results inside a separate component right above the input component
-        - use Tab/Shift-Tab for moving forward/backward
-    - the background is dimmed to focus on the floating component
+    - via:
+        - `copitask update` (manually)
+        - pop-up notification (auto)
+    - track the remote `main` branch
 
 # expected UI/UX
-- Vim style
+- layout
+    - left panel
+        - browser
+    - right panel
+        - editor
+        - display info
+    - bottom box
+        - user's input
+
+- modes: Vim style
     - Normal mode
-        - browsing with j/k movement
-        - relative line number with <number>j/k movement
-            - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
+        - effective for both panels
+        - <number>j/k movement
+            - relative line number
+                - highlighted current line with left-indented number
+        - fuzzy finding
+            - triggered by `ff`
+            - live-updated results while typing in `bottom box`
+            - dimmed background
     - Command mode
-        - bottom input box
-    - Search mode
-        - inline and global search
-            - right panel only
-    - Visual mode
-        - select
-            - triggered by v
-        - block
-            - triggered by Ctrl-Q
-        - effective when in editing mode
+        - triggered by only `/`
+        - bottom box
 
-- `Overdue` section for undone tasks
-    - placed above `Today`
-    - separate section where no projects, events or tasks can be created
-
-- icons for entities
+- icons:
     - Ovedue: 󰥕
     - Ongoing: 
     - Today: 󰃶
-    - events section: 
+    - event
+        - 
+        - ongoing: 
     - project
         - open: 
         - close: 
@@ -127,6 +169,8 @@
     - task
         - undone: 󰄰
         - done: 󱤧
+        - ongoing: 
+        - overdue: 󰥕
     
     - `projects` and `events` section: /
 
@@ -142,8 +186,6 @@
             - put them at root level of `projects` section, outside their parent project/event (like a symlink)
 
 - when opening copitask, do NOT drop down any sections
-
-# expected AI integration
 
 # expected techstack
 - TUI
