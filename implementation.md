@@ -90,8 +90,9 @@
 
 ### Ratatui Layout Constraints
 1. **Root (`Direction::Vertical`)**
+   - `Constraint::Length(1)` → Top breadcrumb bar (full-width selected target path; progressively shortens ancestors with `…`, dimming parent segments and highlighting the leaf)
    - `Constraint::Min(0)` → Main workspace (single-pane 100% `Hierarchy` when `PanelMode::Hidden`, 2-pane 40%/60% split when `PanelMode::Details` or `PanelMode::Edit`)
-   - `Constraint::Length(1)` → Status bar (mode badge, selected target breadcrumb, key hints / transient feedback)
+   - `Constraint::Length(1)` → Status bar (mode badge, sync badge, key hints / transient feedback)
    - `Constraint::Length(3)` → Bottom Command input box (`Block::bordered().title(" Command ")`)
 2. **Main Workspace (`Direction::Horizontal`)**
    - When `PanelMode::Hidden`:

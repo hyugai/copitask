@@ -14,39 +14,171 @@ use command::{dim_background, render_command_box, render_command_popup, render_f
 use hierarchy::render_hierarchy;
 use markdown::render_markdown_panel;
 
-/// Renders the entire Ratatui frame (2-pane split + status bar + command input + popup).
+/// Renders the entire Ratatui frame (top breadcrumb bar + 2-pane split + status bar + command input + popup).
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     let root_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(3),
         ])
         .split(frame.area());
 
+    render_breadcrumb_bar(frame, root_chunks[0], app);
+
     match app.panel_mode {
         PanelMode::Hidden => {
-            render_hierarchy(frame, root_chunks[0], app);
+            render_hierarchy(frame, root_chunks[1], app);
         }
         PanelMode::Details | PanelMode::EmbeddedEditor => {
             let main_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-                .split(root_chunks[0]);
+                .split(root_chunks[1]);
 
             render_hierarchy(frame, main_chunks[0], app);
             render_markdown_panel(frame, main_chunks[1], app);
         }
     }
-    render_status_bar(frame, root_chunks[1], app);
+    render_status_bar(frame, root_chunks[2], app);
     if matches!(app.mode, AppMode::FuzzySearch) {
         dim_background(frame, frame.area());
     }
-    render_command_box(frame, root_chunks[2], app);
-    render_command_popup(frame, root_chunks[2], app);
-    render_fuzzy_popup(frame, root_chunks[2], app);
+    render_command_box(frame, root_chunks[3], app);
+    render_command_popup(frame, root_chunks[3], app);
+    render_fuzzy_popup(frame, root_chunks[3], app);
     render_update_popup(frame, frame.area(), app);
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let w = display_width(s);
+        if used + w > max_width - 1 {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Shortens a `" > "`-separated breadcrumb path to fit within `max_width` display columns.
+/// Progressively abbreviates ancestor segments first (keeping the selected leaf intact),
+/// then collapses middle ancestors to `…`, then falls back to `… > <leaf>` and leaf truncation.
+fn shorten_breadcrumb_segments(full: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || full.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = full.split(" > ").collect();
+    let sep_w = 3; // " > "
+    let total_w: usize = parts.iter().map(|p| display_width(p)).sum::<usize>()
+        + sep_w * parts.len().saturating_sub(1);
+    if total_w <= max_width {
+        return parts.into_iter().map(str::to_string).collect();
+    }
+    if parts.len() == 1 {
+        return vec![truncate_to_width(parts[0], max_width)];
+    }
+
+    let ancestors = &parts[..parts.len() - 1];
+    let leaf = parts[parts.len() - 1];
+    let leaf_w = display_width(leaf);
+
+    // 1. Abbreviate ancestor segments with a shared max width cap, preserving short ones in full
+    let needed_fixed = leaf_w + sep_w * ancestors.len();
+    if max_width > needed_fixed {
+        let budget = max_width - needed_fixed;
+        let max_anc_w = ancestors
+            .iter()
+            .map(|a| display_width(a))
+            .max()
+            .unwrap_or(0);
+        for cap in (2..max_anc_w).rev() {
+            let sum: usize = ancestors
+                .iter()
+                .map(|a| display_width(a).min(cap))
+                .sum();
+            if sum <= budget {
+                let mut out: Vec<String> = ancestors
+                    .iter()
+                    .map(|a| truncate_to_width(a, cap))
+                    .collect();
+                out.push(leaf.to_string());
+                return out;
+            }
+        }
+    }
+
+    // 2. Collapse middle ancestors to `…`, keeping root + `…` + leaf (abbreviating root if needed)
+    if ancestors.len() >= 2 {
+        let fixed = display_width("…") + leaf_w + sep_w * 2;
+        if max_width >= fixed + 2 {
+            let root_cap = max_width - fixed;
+            return vec![
+                truncate_to_width(ancestors[0], root_cap),
+                "…".to_string(),
+                leaf.to_string(),
+            ];
+        }
+    }
+
+    // 3. Keep `… > <leaf>` if it fits
+    let ellipsis_leaf_w = display_width("…") + sep_w + leaf_w;
+    if ellipsis_leaf_w <= max_width {
+        return vec!["…".to_string(), leaf.to_string()];
+    }
+
+    // 4. Truncate leaf itself to fit
+    vec![truncate_to_width(leaf, max_width)]
+}
+
+fn render_breadcrumb_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let breadcrumb = app.target_breadcrumb();
+    let pad_left = usize::from(area.width > 2);
+    let pad_right = usize::from(area.width > 2);
+    let max_width = (area.width as usize).saturating_sub(pad_left + pad_right);
+    let segments = shorten_breadcrumb_segments(&breadcrumb, max_width);
+
+    let mut spans = Vec::with_capacity(segments.len() * 2 + 1);
+    if pad_left > 0 {
+        spans.push(Span::raw(" "));
+    }
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_leaf = idx + 1 == segments.len();
+        if is_leaf {
+            spans.push(Span::styled(seg.clone(), Style::default().fg(Color::White)));
+        } else {
+            spans.push(Span::styled(
+                seg.clone(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            spans.push(Span::styled(" > ", Style::default().fg(Color::DarkGray)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -59,8 +191,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
     };
 
-    let breadcrumb = app.target_breadcrumb();
-
     let mut spans = vec![
         Span::styled(
             mode_label,
@@ -71,8 +201,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::raw(" "),
         sync_badge_span(&app.sync_status),
-        Span::raw(" "),
-        Span::styled(breadcrumb, Style::default().fg(Color::White)),
     ];
 
     if let Some((msg, is_error)) = &app.status_message {
@@ -270,8 +398,8 @@ mod tests {
         assert!(hidden_screen.contains("Design Sync"));
         assert!(!hidden_screen.contains("Design Sync [READ-ONLY]"));
         assert!(!hidden_screen.contains("14:00"));
-        let first_line: String = hidden_screen.lines().next().unwrap().chars().collect();
-        assert_eq!(first_line.chars().nth(99), Some('┐'));
+        let border_line: String = hidden_screen.lines().nth(1).unwrap().chars().collect();
+        assert_eq!(border_line.chars().nth(99), Some('┐'));
 
         // Running /details opens the right-sided panel in 40/60 split with Left Hierarchy focused
         app.execute_command_line("/details");
@@ -299,7 +427,12 @@ mod tests {
         assert!(left_only.contains("Design Sync"));
         assert!(!left_only.contains("14:00"));
         assert!(!left_only.contains("1.5h"));
-        let hierarchy_box_only: String = left_only.lines().take(20).collect::<Vec<_>>().join("\n");
+        let hierarchy_box_only: String = left_only
+            .lines()
+            .skip(1)
+            .take(19)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!hierarchy_box_only.contains("> "));
 
         // q closes focused Details panel back to full-width Hierarchy (Normal)
@@ -332,7 +465,7 @@ mod tests {
         assert!(done_screen.contains("Design Sync [READ-ONLY]"));
         assert!(!done_screen.contains("Done:"));
         let buf = terminal.backend().buffer();
-        let row_y = (0..buf.area.height)
+        let row_y = (1..buf.area.height)
             .find(|&y| {
                 let line: String = (0..38).map(|x| buf[(x, y)].symbol()).collect();
                 line.contains("Design Sync")
@@ -736,7 +869,7 @@ mod tests {
         // Unselected gutter number is right-aligned in DarkGray; selected is left-aligned in Yellow + BOLD
         let buf = terminal.backend().buffer();
         let find_y = |needle: &str| {
-            (0..buf.area.height)
+            (1..buf.area.height)
                 .find(|&y| {
                     let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
                     line.contains(needle)
@@ -1140,7 +1273,7 @@ mod tests {
 
         // Next row ("Work") still has its aligned relative line number ("1") in the gutter
         let buf = terminal.backend().buffer();
-        let work_y = (0..buf.area.height)
+        let work_y = (1..buf.area.height)
             .find(|&y| {
                 let line: String = (0..32).map(|x| buf[(x, y)].symbol()).collect();
                 line.contains("Work")
@@ -1148,5 +1281,67 @@ mod tests {
             .unwrap();
         let gutter_slice: String = (1..5).map(|x| buf[(x, work_y)].symbol()).collect();
         assert_eq!(gutter_slice.trim(), "1");
+    }
+
+    #[test]
+    fn shortens_and_renders_top_breadcrumb_bar() {
+        let full = "events > reports-submission > draft-v2";
+        // Fits in full
+        assert_eq!(
+            shorten_breadcrumb_segments(full, 50).join(" > "),
+            "events > reports-submission > draft-v2"
+        );
+        // Abbreviates long ancestor while preserving shorter ancestor and full leaf
+        assert_eq!(
+            shorten_breadcrumb_segments(full, 30).join(" > "),
+            "events > reports-s… > draft-v2"
+        );
+        // Abbreviates both ancestors progressively when tighter
+        assert_eq!(
+            shorten_breadcrumb_segments(full, 25).join(" > "),
+            "even… > repo… > draft-v2"
+        );
+        // Collapses middle ancestors when ancestors can't fit with ellipsis
+        let deep = "Ongoing > projects > Backend Services > API Gateway > Auth Token";
+        let collapsed = shorten_breadcrumb_segments(deep, 26).join(" > ");
+        assert!(collapsed.starts_with("Ongoing > … > Auth Token"));
+        assert!(display_width(&collapsed) <= 26);
+        // Falls back to `… > <leaf>` and then leaf truncation on very narrow widths
+        assert_eq!(
+            shorten_breadcrumb_segments(full, 12).join(" > "),
+            "… > draft-v2"
+        );
+        assert_eq!(
+            shorten_breadcrumb_segments(full, 5).join(" > "),
+            "draf…"
+        );
+
+        // Renders on top row (y=0) with dimmed ancestors and white leaf; removed from status bar
+        let tmp = TempDir::new("top_breadcrumb_bar");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        storage.create_event("reports-submission").unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded
+            .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
+        app.rebuild_rows(Some(crate::model::TreeNodeId::Entity(
+            crate::model::EntityRef::Event {
+                project_path: Vec::new(),
+                slug: "reports-submission".to_string(),
+            },
+        )));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        let status_row: String = (0..60).map(|x| buf[(x, 8)].symbol()).collect();
+        assert!(top_row.contains("events > reports-submission"));
+        assert!(!status_row.contains("reports-submission"));
+
+        // Ancestor `events` is DarkGray; leaf `reports-submission` is White
+        assert_eq!(buf[(1, 0)].fg, Color::DarkGray);
+        let leaf_x = 1 + "events > ".len() as u16;
+        assert_eq!(buf[(leaf_x, 0)].fg, Color::White);
     }
 }
