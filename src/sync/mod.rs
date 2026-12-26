@@ -168,9 +168,7 @@ impl Drop for SyncHandle {
 /// Spawns a detached `copitask --data-dir <data_dir> sync` subprocess to complete syncing
 /// after the TUI has already restored the terminal and exited.
 pub fn spawn_detached_sync(data_dir: &Path) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
+    let exe = crate::update::current_exe_path();
     let mut cmd = Command::new(exe);
     cmd.arg("--data-dir")
         .arg(data_dir)

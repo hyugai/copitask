@@ -227,9 +227,50 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Strips Linux's trailing ` (deleted)` suffix from `/proc/self/exe` after an in-place upgrade,
+/// returning `copitask` (for `PATH` lookup) if the resolved path does not exist.
+fn clean_exe_path(exe: std::path::PathBuf) -> std::path::PathBuf {
+    let cleaned = strip_deleted_suffix(exe);
+    if cleaned.exists() {
+        cleaned
+    } else {
+        std::path::PathBuf::from("copitask")
+    }
+}
+
+fn strip_deleted_suffix(exe: std::path::PathBuf) -> std::path::PathBuf {
+    const SUFFIX: &[u8] = b" (deleted)";
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = exe.as_os_str().as_bytes();
+        if let Some(stripped) = bytes.strip_suffix(SUFFIX) {
+            return std::path::PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(s) = exe.to_str()
+            && let Some(stripped) = s.strip_suffix(" (deleted)")
+        {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    exe
+}
+
+/// Returns the current executable path with any trailing ` (deleted)` suffix cleaned up,
+/// falling back to `"copitask"` on `PATH` when the binary path does not exist.
+pub fn current_exe_path() -> std::path::PathBuf {
+    match std::env::current_exe() {
+        Ok(exe) => clean_exe_path(exe),
+        Err(_) => std::path::PathBuf::from("copitask"),
+    }
+}
+
 /// Replaces the current process with the freshly installed `copitask` binary.
 pub fn restart_after_update(original_args: &[String]) -> Result<()> {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "copitask".into());
+    let exe = current_exe_path();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -315,6 +356,31 @@ mod tests {
         assert!(!is_git_ancestor(&dir, &c2, &c1));
         // When binary is ahead at c2 and remote is at c1 -> c1 IS an ancestor of c2 (suppress popup).
         assert!(is_git_ancestor(&dir, &c1, &c2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleans_deleted_suffix_from_current_exe_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "copitask_deleted_exe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_bin = dir.join("copitask");
+        std::fs::write(&fake_bin, b"").unwrap();
+
+        let deleted_path = std::path::PathBuf::from(format!("{} (deleted)", fake_bin.display()));
+        assert_eq!(strip_deleted_suffix(deleted_path.clone()), fake_bin);
+        assert_eq!(clean_exe_path(deleted_path), fake_bin);
+        assert_eq!(clean_exe_path(fake_bin.clone()), fake_bin);
+
+        let missing = dir.join("missing (deleted)");
+        assert_eq!(
+            clean_exe_path(missing),
+            std::path::PathBuf::from("copitask")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
