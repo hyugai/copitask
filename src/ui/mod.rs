@@ -152,15 +152,25 @@ fn shorten_breadcrumb_segments(full: &str, max_width: usize) -> Vec<String> {
     vec![truncate_to_width(leaf, max_width)]
 }
 
+/// Returns the parent breadcrumb path for the top bar, excluding the selected entity itself.
+/// Top-level section headers (no `" > "` separator) keep their section label.
+fn parent_breadcrumb(full: &str) -> &str {
+    match full.rsplit_once(" > ") {
+        Some((parent, _)) => parent,
+        None => full,
+    }
+}
+
 fn render_breadcrumb_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let breadcrumb = app.target_breadcrumb();
+    let full = app.target_breadcrumb();
+    let breadcrumb = parent_breadcrumb(&full);
     let pad_left = usize::from(area.width > 2);
     let pad_right = usize::from(area.width > 2);
     let max_width = (area.width as usize).saturating_sub(pad_left + pad_right);
-    let segments = shorten_breadcrumb_segments(&breadcrumb, max_width);
+    let segments = shorten_breadcrumb_segments(breadcrumb, max_width);
 
     let mut spans = Vec::with_capacity(segments.len() * 2 + 1);
     if pad_left > 0 {
@@ -1316,12 +1326,29 @@ mod tests {
             "draf…"
         );
 
-        // Renders on top row (y=0) with dimmed ancestors and white leaf; removed from status bar
+        // Renders on top row (y=0) excluding the selected entity; keeps section name for root headers
         let tmp = TempDir::new("top_breadcrumb_bar");
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         storage.create_event("reports-submission").unwrap();
+        let ev_owner = crate::model::TaskOwner::Event {
+            project_path: Vec::new(),
+            slug: "reports-submission".to_string(),
+        };
+        storage.create_task(&ev_owner, &[], "draft-v2").unwrap();
         let mut app = AppState::load_with_date(storage, today).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+
+        // Root section header keeps its section name
+        app.rebuild_rows(Some(crate::model::TreeNodeId::Section(
+            crate::model::SectionKind::Todays,
+        )));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let section_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(section_row.contains("Today"));
+
+        // Selecting an event shows only `events` (excludes `reports-submission`)
         app.expanded
             .insert(crate::model::TreeNodeId::Section(crate::model::SectionKind::Events));
         app.rebuild_rows(Some(crate::model::TreeNodeId::Entity(
@@ -1330,18 +1357,35 @@ mod tests {
                 slug: "reports-submission".to_string(),
             },
         )));
-
-        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
         let top_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
         let status_row: String = (0..60).map(|x| buf[(x, 8)].symbol()).collect();
-        assert!(top_row.contains("events > reports-submission"));
+        assert!(top_row.contains("events"));
+        assert!(!top_row.contains("reports-submission"));
         assert!(!status_row.contains("reports-submission"));
 
-        // Ancestor `events` is DarkGray; leaf `reports-submission` is White
+        // Selecting a nested task shows `events > reports-submission` (excludes `draft-v2`)
+        // Ancestor `events` is DarkGray; immediate parent `reports-submission` is White
+        app.expanded.insert(crate::model::TreeNodeId::Entity(
+            crate::model::EntityRef::Event {
+                project_path: Vec::new(),
+                slug: "reports-submission".to_string(),
+            },
+        ));
+        app.rebuild_rows(Some(crate::model::TreeNodeId::Entity(
+            crate::model::EntityRef::Task {
+                owner: ev_owner,
+                path: vec!["draft-v2".to_string()],
+            },
+        )));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let nested_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(nested_row.contains("events > reports-submission"));
+        assert!(!nested_row.contains("draft-v2"));
         assert_eq!(buf[(1, 0)].fg, Color::DarkGray);
-        let leaf_x = 1 + "events > ".len() as u16;
-        assert_eq!(buf[(leaf_x, 0)].fg, Color::White);
+        let parent_x = 1 + "events > ".len() as u16;
+        assert_eq!(buf[(parent_x, 0)].fg, Color::White);
     }
 }
