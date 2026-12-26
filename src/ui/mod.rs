@@ -561,8 +561,9 @@ mod tests {
         assert!(screen.contains("\u{f0d7} events"));
         assert!(screen.contains("\u{f0d7} projects"));
 
-        // Event & Project states
-        assert!(screen.contains("\u{f0e7}  Standup"));
+        // Event & Project states (with task: \u{f0e7}, without task: \u{26a1}\u{fe0e})
+        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
+        assert!(screen.contains(&format!("\u{26a1}\u{fe0e}{empty_ev_pad}Standup")));
         assert!(screen.contains("\u{f0e7}  Summit"));
         assert!(screen.contains("\u{f114}  EmptyProj"));
         assert!(screen.contains("\u{f115}  ActiveProj"));
@@ -803,9 +804,10 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects (\u{f0692} : 2)"));
 
         // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
-        assert!(screen.contains("\u{f0e7}  Undated Event \u{f128}"));
+        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
+        assert!(screen.contains(&format!("\u{26a1}\u{fe0e}{empty_ev_pad}Undated Event \u{f128}")));
         assert!(screen.contains("  \u{f0130}  Event Todo \u{f128}"));
-        assert!(screen.contains("  \u{f0130}  Project Todo \u{f128}"));
+        assert!(screen.contains("  \u{f063c}  Project Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Project Sub \u{f128}"));
         assert!(!screen.contains("Undated Event \u{f0692}"));
         assert!(!screen.contains("Project Todo \u{f0692}"));
@@ -813,8 +815,8 @@ mod tests {
         // Canonical nested copies inside their parent event/project do NOT show \u{f128}
         assert!(screen.contains("    \u{f0130}  Event Todo"));
         assert!(!screen.contains("    \u{f0130}  Event Todo \u{f128}"));
-        assert!(screen.contains("    \u{f0130}  Project Todo"));
-        assert!(!screen.contains("    \u{f0130}  Project Todo \u{f128}"));
+        assert!(screen.contains("    \u{f063c}  Project Todo"));
+        assert!(!screen.contains("    \u{f063c}  Project Todo \u{f128}"));
         assert!(screen.contains("      \u{f0130}  Project Sub"));
         assert!(!screen.contains("      \u{f0130}  Project Sub \u{f128}"));
 
@@ -844,17 +846,17 @@ mod tests {
         assert_eq!(find_fg("events (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
         assert_eq!(find_fg("projects (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
 
-        assert_eq!(find_fg("Undated Event \u{f128}", "\u{f0e7}"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{26a1}\u{fe0e}"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
 
-        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "\u{f0130}"), Color::Red);
-        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "P"), Color::Red);
-        assert_eq!(find_fg("  \u{f0130}  Project Todo \u{f128}", "\u{f128}"), Color::Red);
+        assert_eq!(find_fg("  \u{f063c}  Project Todo \u{f128}", "\u{f063c}"), Color::Red);
+        assert_eq!(find_fg("  \u{f063c}  Project Todo \u{f128}", "P"), Color::Red);
+        assert_eq!(find_fg("  \u{f063c}  Project Todo \u{f128}", "\u{f128}"), Color::Red);
 
         // Canonical nested copy stays non-red
-        assert_ne!(find_fg("    \u{f0130}  Project Todo", "\u{f0130}"), Color::Red);
-        assert_ne!(find_fg("    \u{f0130}  Project Todo", "P"), Color::Red);
+        assert_ne!(find_fg("    \u{f063c}  Project Todo", "\u{f063c}"), Color::Red);
+        assert_ne!(find_fg("    \u{f063c}  Project Todo", "P"), Color::Red);
         assert_ne!(find_fg("Dated Event", "D"), Color::Red);
         assert_ne!(find_fg("Dated Task", "\u{f0130}"), Color::Red);
         assert_ne!(find_fg("Dated Task", "D"), Color::Red);
@@ -871,7 +873,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
         assert!(screen.contains("  2 \u{f0955}  Overdue"));
-        assert!(screen.contains("  1 \u{f28c}  Ongoing"));
+        assert!(screen.contains("  1 \u{f46a}  Ongoing"));
         assert!(screen.contains("3   \u{f00f6}  Today"));
         assert!(screen.contains("  1 \u{f0da} events"));
         assert!(screen.contains("  2 \u{f0da} projects"));
@@ -908,7 +910,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let moved = buffer_text(&terminal);
         assert!(moved.contains("  4 \u{f0955}  Overdue"));
-        assert!(moved.contains("  3 \u{f28c}  Ongoing"));
+        assert!(moved.contains("  3 \u{f46a}  Ongoing"));
         assert!(moved.contains("  2 \u{f00f6}  Today"));
         assert!(moved.contains("  1 \u{f0da} events"));
         assert!(moved.contains("5   \u{f0da} projects"));
@@ -1183,32 +1185,41 @@ mod tests {
         let screen = buffer_text(&terminal);
 
         // Header counts both tasks (2: Build API + Late WIP) and event (1: Live Conf)
-        assert!(screen.contains("\u{f28c}  Ongoing (\u{f063b} : 2, \u{f0820} : 1)"));
+        assert!(screen.contains("\u{f46a}  Ongoing (\u{f063b} : 2, \u{f0820} : 1)"));
 
-        // Inside Ongoing: default icons only (no \u{f28c})
+        // Inside Ongoing: default icons only (no trailing \u{eba5})
         assert!(screen.contains("  \u{f0130}  Build API"));
-        assert!(!screen.contains("  \u{f28c}  \u{f0130}  Build API"));
-        assert!(screen.contains("  \u{f0e7}  Live Conf"));
+        assert!(!screen.lines().any(|l| {
+            let trimmed = l.trim_end();
+            l.contains("  \u{f0130}  Build API \u{eba5}")
+                && !l.contains("    \u{f0130}  Build API \u{eba5}")
+                && !trimmed.contains('\u{f128}')
+        }));
+        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
+        assert!(screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf")));
+        assert!(screen.lines().any(|l| {
+            l.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf")) && !l.contains('\u{eba5}')
+        }));
 
         // Inside Overdue: default icon only for Late Task (no prepended \u{f0955})
         assert!(screen.contains("  \u{f0130}  Late Task"));
 
-        // Outside Ongoing (canonical & missing-date symlink): replace icon with single blue \u{f28c}
-        assert!(screen.contains("  \u{f28c}  Live Conf"));
-        assert!(!screen.contains("  \u{f28c}  \u{f06d5}  Live Conf"));
-        assert!(screen.contains("    \u{f28c}  Build API"));
-        assert!(screen.contains("  \u{f28c}  Build API \u{f128}"));
+        // Outside Ongoing (canonical & missing-date symlink): replace leading icon with blue \u{eba5}
+        assert!(screen.contains("  \u{eba5}  Live Conf"));
+        assert!(!screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf \u{eba5}")));
+        assert!(screen.contains("    \u{eba5}  Build API"));
+        assert!(screen.contains("  \u{eba5}  Build API \u{f128}"));
 
         // Outside Overdue: canonical overdue task prepends red \u{f0955}  before default icon
         assert!(screen.contains("    \u{f0955}  \u{f0130}  Late Task"));
         // Overdue event stays unchanged (no prepended \u{f0955})
-        assert!(screen.contains("  \u{f0e7}  Past Event"));
-        assert!(!screen.contains("\u{f0955}  \u{f0e7}  Past Event"));
+        assert!(screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Past Event")));
+        assert!(!screen.contains(&format!("\u{f0955}  \u{26a1}\u{fe0e}{empty_ev_pad}Past Event")));
         // Overdue task that is also ongoing shows ongoing icon only (not overdue icon)
-        assert!(screen.contains("    \u{f28c}  Late WIP"));
+        assert!(screen.contains("    \u{eba5}  Late WIP"));
         assert!(!screen.contains("\u{f0955}  \u{f0130}  Late WIP"));
 
-        // Verify colors on unselected canonical rows
+        // Verify colors on unselected canonical & symlink rows
         let buf = terminal.backend().buffer();
         let find_fg = |row_needle: &str, sym: &str| -> Color {
             let y = (0..buf.area.height)
@@ -1222,10 +1233,11 @@ mod tests {
                 .unwrap();
             buf[(x, y)].fg
         };
-        assert_eq!(find_fg("    \u{f28c}  Build API", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  Live Conf", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  Build API \u{f128}", "\u{f28c}"), Color::Blue);
-        assert_eq!(find_fg("  \u{f28c}  Build API \u{f128}", "B"), Color::Red);
+        assert_eq!(find_fg("    \u{eba5}  Build API", "\u{eba5}"), Color::Blue);
+        assert_eq!(find_fg("  \u{eba5}  Live Conf", "\u{eba5}"), Color::Blue);
+        assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "\u{eba5}"), Color::Blue);
+        assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "B"), Color::Red);
+        assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "\u{f128}"), Color::Red);
         assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0955}"), Color::Red);
         assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0130}"), Color::Gray);
     }
