@@ -37,6 +37,25 @@ cd copitask
 
 Make sure `~/.cargo/bin` is in your `PATH`.
 
+## Tmux Configuration
+
+If event names and pane borders shift one column left on rows with `⚡︎` when you open `/details` or `/edit`, tmux and your terminal may disagree about the icon's width. In our tests, tmux 3.8 counted two cells and `foot` 1.29 counted one.
+
+To keep the columns aligned in `foot`, add this line to your active tmux configuration file. No changes to `foot` are needed.
+
+```tmux
+set-option -sa codepoint-widths 'U+26A1=1'
+```
+
+The override applies to all clients on the tmux server and also affects plain `⚡` without the text-style selector.
+
+Reload the file you edited, then restart Copitask.
+
+| Configuration file | Reload command |
+| --- | --- |
+| `~/.tmux.conf` | `tmux source-file ~/.tmux.conf` |
+| `~/.config/tmux/tmux.conf` | `tmux source-file ~/.config/tmux/tmux.conf` |
+
 ## CLI Usage
 
 ```text
