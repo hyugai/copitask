@@ -20,13 +20,138 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Size};
 
-use crate::app::{AppMode, AppState};
+use crate::app::{AppMode, AppState, PanelMode};
 use crate::storage::Storage;
+use crate::ui::hierarchy::PADDED_EVENT_EMPTY_ICON;
+
+fn needs_cursor_resync_after(sym: &str) -> bool {
+    !sym.is_ascii()
+        && !sym
+            .chars()
+            .all(|c| matches!(c, '\u{2500}'..='\u{257F}'))
+}
+
+/// Wraps `CrosstermBackend` to force an explicit `MoveTo(x, y)` after any non-ASCII glyph
+/// (such as `⚡︎` or Nerd Font icons) and at the left/right panel split boundary, preventing
+/// terminal width disagreements (e.g. in `foot`) from drifting subsequent columns.
+struct SyncCursorBackend<W: Write> {
+    inner: CrosstermBackend<W>,
+    split_x: Option<u16>,
+}
+
+impl<W: Write> SyncCursorBackend<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: CrosstermBackend::new(writer),
+            split_x: None,
+        }
+    }
+}
+
+impl<W: Write> Write for SyncCursorBackend<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Write::flush(&mut self.inner)
+    }
+}
+
+impl<W: Write> Backend for SyncCursorBackend<W> {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut chunk: Vec<(u16, u16, &'a Cell)> = Vec::new();
+        let mut content = content.peekable();
+        while let Some((x, y, cell)) = content.next() {
+            if cell.symbol() == PADDED_EVENT_EMPTY_ICON {
+                if !chunk.is_empty() {
+                    self.inner.draw(chunk.drain(..))?;
+                }
+
+                // Draw the bolt and its trailing padding in a single pass to avoid overdraw
+                // artifacts outside tmux (e.g. directly in foot).
+                let has_gap = content
+                    .next_if(|&(next_x, next_y, next)| {
+                        next_x == x + 2 && next_y == y && next.symbol() == " "
+                    })
+                    .is_some();
+                let mut icon = cell.clone();
+                if has_gap {
+                    icon.set_symbol("\u{26a1}\u{fe0e}  ");
+                } else {
+                    icon.set_symbol(PADDED_EVENT_EMPTY_ICON);
+                }
+                self.inner.draw(std::iter::once((x, y, &icon)))?;
+                // The next draw begins with an absolute cursor move to the label.
+                continue;
+            }
+
+            let at_split = self.split_x.is_some_and(|sx| x == sx || x + 1 == sx);
+            if at_split && !chunk.is_empty() {
+                self.inner.draw(chunk.drain(..))?;
+            }
+            let resync_after = needs_cursor_resync_after(cell.symbol());
+            chunk.push((x, y, cell));
+            if resync_after {
+                self.inner.draw(chunk.drain(..))?;
+            }
+        }
+        if !chunk.is_empty() {
+            self.inner.draw(chunk.drain(..))?;
+        }
+        Ok(())
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Backend::flush(&mut self.inner)
+    }
+}
 
 struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<SyncCursorBackend<Stdout>>,
 }
 
 impl TerminalGuard {
@@ -34,7 +159,7 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout);
+        let backend = SyncCursorBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
     }
@@ -161,6 +286,14 @@ fn cli_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
+fn tree_layout_sig(app: &AppState) -> (PanelMode, usize, usize, u64) {
+    let hash = app.rows.iter().fold(0u64, |acc, r| {
+        acc.wrapping_mul(31)
+            .wrapping_add(1 + u64::from(r.expanded) + (r.depth as u64) * 2)
+    });
+    (app.panel_mode, app.rows.len(), app.expanded.len(), hash)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(data_dir) = resolve_data_dir(&args) else {
@@ -192,6 +325,7 @@ fn main() -> Result<()> {
 
     let mut guard = TerminalGuard::new()?;
     let mut last_cursor_shape: Option<CursorShape> = None;
+    let mut last_tree_sig: Option<(PanelMode, usize, usize, u64)> = None;
 
     while !app.should_quit {
         app.refresh_clock();
@@ -200,6 +334,14 @@ fn main() -> Result<()> {
         app.poll_embedded_editor();
         // Synchronized update (DEC 2026) commits new cells, cursor position, and cursor shape atomically.
         let _ = write!(guard.terminal.backend_mut(), "\x1b[?2026h");
+        let sig = tree_layout_sig(&app);
+        if last_tree_sig.is_some() && last_tree_sig != Some(sig) {
+            guard.terminal.clear()?;
+        }
+        last_tree_sig = Some(sig);
+        if let Ok(sz) = guard.terminal.size() {
+            guard.terminal.backend_mut().split_x = ui::split_panel_x(sz.width, app.panel_mode);
+        }
         guard.terminal.draw(|frame| ui::render(frame, &mut app))?;
         let shape = desired_cursor_shape(&app);
         if last_cursor_shape != Some(shape) {
@@ -207,7 +349,7 @@ fn main() -> Result<()> {
             last_cursor_shape = Some(shape);
         }
         let _ = write!(guard.terminal.backend_mut(), "\x1b[?2026l");
-        let _ = guard.terminal.backend_mut().flush();
+        let _ = Write::flush(guard.terminal.backend_mut());
 
         let poll_ms = if app.embedded_editor.is_some() { 16 } else { 100 };
         if event::poll(Duration::from_millis(poll_ms))?
@@ -261,6 +403,75 @@ mod tests {
         app.mode = AppMode::Edit;
         assert_eq!(desired_cursor_shape(&app), CursorShape::Block);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_cursor_backend_emits_moveto_after_non_ascii_and_at_split() {
+        let mut raw_out: Vec<u8> = Vec::new();
+        {
+            let mut backend = SyncCursorBackend::new(&mut raw_out);
+            backend.split_x = Some(10);
+
+            // Row 0: ASCII -> Nerd Font icon at x=2 -> ASCII at x=3,4 -> border at x=9,10 -> ASCII at x=11
+            let cells = [
+                (0u16, 0u16, Cell::new("a")),
+                (1, 0, Cell::new("b")),
+                (2, 0, Cell::new("\u{f0130}")),
+                (3, 0, Cell::new(" ")),
+                (4, 0, Cell::new("T")),
+                (9, 0, Cell::new("│")),
+                (10, 0, Cell::new("│")),
+                (11, 0, Cell::new("R")),
+            ];
+            backend
+                .draw(cells.iter().map(|(x, y, c)| (*x, *y, c)))
+                .unwrap();
+            Backend::flush(&mut backend).unwrap();
+        }
+
+        let out = String::from_utf8(raw_out).unwrap();
+        // MoveTo uses 1-based ANSI CSI row;colH:
+        // After non-ASCII icon at x=2 (col 3), cell at x=3 (col 4) must receive explicit MoveTo(3, 0) -> "\x1b[1;4H"
+        assert!(out.contains("\x1b[1;4H"), "expected MoveTo after icon: {out:?}");
+        // Left border at x=9 (col 10) and right border at x=10 (col 11) must each receive explicit MoveTo
+        assert!(out.contains("\x1b[1;10H"), "expected MoveTo at split_x-1: {out:?}");
+        assert!(out.contains("\x1b[1;11H"), "expected MoveTo at split_x: {out:?}");
+    }
+
+    #[test]
+    fn lightning_icon_draws_in_single_pass_and_moves_directly_to_label() {
+        let padded_icon = Cell::new(PADDED_EVENT_EMPTY_ICON);
+        let gap = Cell::new(" ");
+        let label = Cell::new("Event");
+
+        for redraw_gap in [false, true] {
+            let mut out = Vec::new();
+            let cells = [(2, 0, &padded_icon), (4, 0, &gap), (5, 0, &label)];
+            SyncCursorBackend::new(&mut out)
+                .draw(cells.into_iter().filter(|(x, _, _)| redraw_gap || *x != 4))
+                .unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let expected_icon = if redraw_gap {
+                "\u{26a1}\u{fe0e}  "
+            } else {
+                PADDED_EVENT_EMPTY_ICON
+            };
+            assert!(
+                out.contains(&format!("\x1b[1;3H{expected_icon}")),
+                "{out:?}"
+            );
+            assert!(
+                !out.contains(&format!("\x1b[1;3H  ")),
+                "should not overdraw spaces before icon: {out:?}"
+            );
+            assert!(out.contains("\x1b[1;6HEvent"), "{out:?}");
+            // Single occurrence of the bolt (no jump-back overdraw)
+            assert_eq!(
+                out.matches(crate::ui::hierarchy::ICON_EVENT_EMPTY).count(),
+                1,
+                "{out:?}"
+            );
+        }
     }
 
     #[test]

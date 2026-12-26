@@ -88,10 +88,12 @@ pub fn render_vt_screen(buf: &mut ratatui::buffer::Buffer, area: Rect, screen: &
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };
+            let buf_cell = &mut buf[(area.x + col, area.y + row)];
             if cell.is_wide_continuation() {
+                buf_cell.set_symbol(" ");
+                buf_cell.set_skip(true);
                 continue;
             }
-            let buf_cell = &mut buf[(area.x + col, area.y + row)];
             let contents = cell.contents();
             if contents.is_empty() {
                 buf_cell.set_symbol(" ");

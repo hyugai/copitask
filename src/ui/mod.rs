@@ -52,6 +52,20 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     render_update_popup(frame, frame.area(), app);
 }
 
+/// Returns the x-coordinate where the right panel starts when split mode is active.
+pub fn split_panel_x(width: u16, panel_mode: PanelMode) -> Option<u16> {
+    match panel_mode {
+        PanelMode::Hidden => None,
+        PanelMode::Details | PanelMode::EmbeddedEditor => {
+            let main_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(Rect::new(0, 0, width, 1));
+            Some(main_chunks[1].left())
+        }
+    }
+}
+
 fn display_width(text: &str) -> usize {
     Span::raw(text).width()
 }
@@ -229,7 +243,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             AppMode::Normal => "  |  j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
             AppMode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
             AppMode::Details => {
-                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  Esc/q: close"
+                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
             }
             AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             AppMode::Edit => "  |  Embedded $EDITOR active (exit editor e.g. :wq / :q to return)",
@@ -367,8 +381,11 @@ mod tests {
         let buf = terminal.backend().buffer();
         let mut out = String::new();
         for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
+            let mut x = 0;
+            while x < buf.area.width {
+                let symbol = buf[(x, y)].symbol();
+                out.push_str(symbol);
+                x += Span::raw(symbol).width().max(1) as u16;
             }
             out.push('\n');
         }
@@ -562,9 +579,16 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects"));
 
         // Event & Project states (with task: \u{f0e7}, without task: \u{26a1}\u{fe0e})
-        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
-        assert!(screen.contains(&format!("\u{26a1}\u{fe0e}{empty_ev_pad}Standup")));
+        assert!(screen.contains("\u{26a1}\u{fe0e}  Standup"));
         assert!(screen.contains("\u{f0e7}  Summit"));
+        let label_column = |label: &str| {
+            let (prefix, _) = screen
+                .lines()
+                .find_map(|line| line.split_once(label))
+                .unwrap();
+            Span::raw(prefix).width()
+        };
+        assert_eq!(label_column("Standup"), label_column("Summit"));
         assert!(screen.contains("\u{f114}  EmptyProj"));
         assert!(screen.contains("\u{f115}  ActiveProj"));
 
@@ -796,6 +820,7 @@ mod tests {
             app.expanded.insert(node);
         }
         app.rebuild_rows(None);
+        terminal.clear().unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
 
@@ -804,8 +829,7 @@ mod tests {
         assert!(screen.contains("\u{f0d7} projects (\u{f0692} : 2)"));
 
         // Root-level undated events and symlinks show inline \u{f128} marker (not \u{f0692})
-        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
-        assert!(screen.contains(&format!("\u{26a1}\u{fe0e}{empty_ev_pad}Undated Event \u{f128}")));
+        assert!(screen.contains("\u{26a1}\u{fe0e}  Undated Event \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Event Todo \u{f128}"));
         assert!(screen.contains("  \u{f063c}  Project Todo \u{f128}"));
         assert!(screen.contains("  \u{f0130}  Project Sub \u{f128}"));
@@ -846,7 +870,7 @@ mod tests {
         assert_eq!(find_fg("events (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
         assert_eq!(find_fg("projects (\u{f0692} : 2)", "\u{f0692}"), Color::Red);
 
-        assert_eq!(find_fg("Undated Event \u{f128}", "\u{26a1}\u{fe0e}"), Color::Red);
+        assert_eq!(find_fg("Undated Event \u{f128}", "\u{26a1}\u{fe0e} "), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "U"), Color::Red);
         assert_eq!(find_fg("Undated Event \u{f128}", "\u{f128}"), Color::Red);
 
@@ -934,6 +958,61 @@ mod tests {
     }
 
     #[test]
+    fn collapse_and_reexpand_leaves_no_stray_gutter_numbers() {
+        let tmp = TempDir::new("collapse_reexpand_gutter");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        for i in 1..=8 {
+            storage.create_event(&format!("Event {i}")).unwrap();
+        }
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.rebuild_rows(Some(crate::model::TreeNodeId::Section(
+            crate::model::SectionKind::Events,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+
+        // Expand events (l), collapse (h), re-expand (l)
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        // When collapsed, rows below "projects" (y=7..16) must contain no stray digits in gutter
+        let cbuf = terminal.backend().buffer();
+        let proj_y = (1..cbuf.area.height)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| cbuf[(x, y)].symbol()).collect();
+                line.contains("projects")
+            })
+            .unwrap();
+        for y in (proj_y + 1)..15 {
+            let gutter: String = (1..5).map(|x| cbuf[(x, y)].symbol()).collect();
+            assert!(
+                gutter.trim().is_empty(),
+                "unexpected gutter text at y={y}: {gutter:?}"
+            );
+        }
+
+        // Re-expand and confirm gutter numbers strictly match visible rows
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let ebuf = terminal.backend().buffer();
+        let ev_y = (1..ebuf.area.height)
+            .find(|&y| {
+                let line: String = (0..30).map(|x| ebuf[(x, y)].symbol()).collect();
+                line.contains("events")
+            })
+            .unwrap();
+        let ev_gutter: String = (1..5).map(|x| ebuf[(x, ev_y)].symbol()).collect();
+        assert_eq!(ev_gutter.trim(), "4");
+        for offset in 1..=8u16 {
+            let y = ev_y + offset;
+            let gutter: String = (1..5).map(|x| ebuf[(x, y)].symbol()).collect();
+            assert_eq!(gutter.trim(), offset.to_string());
+        }
+    }
+
+    #[test]
     fn renders_fuzzy_search_popup_and_right_panel_search_highlights() {
         let tmp = TempDir::new("fuzzy_and_search_ui");
         let storage = Storage::new(tmp.path.clone());
@@ -942,6 +1021,16 @@ mod tests {
         let owner = crate::model::TaskOwner::Project(vec!["book".to_string()]);
         storage.create_task(&owner, &[], "Chap 01").unwrap();
         storage.create_task(&owner, &[], "Chap 02").unwrap();
+        storage
+            .set_markdown_done(
+                &tmp.path
+                    .join("projects")
+                    .join("book")
+                    .join("tasks")
+                    .join("chap-02.md"),
+                true,
+            )
+            .unwrap();
 
         let mut app = AppState::load_with_date(storage, today).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -976,7 +1065,45 @@ mod tests {
         assert_eq!(popup_bottom_y, 16);
         assert!(!buf[(0, popup_bottom_y)].modifier.contains(Modifier::DIM));
 
-        // Enter jumps to Chap 01 and keeps Normal mode
+        // Selected active item uses Cyan name + Gray breadcrumb on DarkGray background
+        let chap1_y = (0..16)
+            .find(|&y| {
+                let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("Chap 01")
+            })
+            .unwrap();
+        let name_x = (0..buf.area.width)
+            .find(|&x| buf[(x, chap1_y)].symbol() == "C")
+            .unwrap();
+        let crumb_x = name_x + "Chap 01  ".len() as u16;
+        assert_eq!(buf[(name_x, chap1_y)].fg, Color::Cyan);
+        assert_eq!(buf[(name_x, chap1_y)].bg, Color::DarkGray);
+        assert!(buf[(name_x, chap1_y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(crumb_x, chap1_y)].fg, Color::Gray);
+        assert_eq!(buf[(crumb_x, chap1_y)].bg, Color::DarkGray);
+
+        // Moving selection to done item keeps both name (crossed-out Cyan) and breadcrumb (Gray) readable
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        let chap2_y = (0..16)
+            .find(|&y| {
+                let line: String = (0..buf2.area.width).map(|x| buf2[(x, y)].symbol()).collect();
+                line.contains("Chap 02")
+            })
+            .unwrap();
+        let c2_name_x = (0..buf2.area.width)
+            .find(|&x| buf2[(x, chap2_y)].symbol() == "C")
+            .unwrap();
+        let c2_crumb_x = c2_name_x + "Chap 02  ".len() as u16;
+        assert_eq!(buf2[(c2_name_x, chap2_y)].fg, Color::Cyan);
+        assert_eq!(buf2[(c2_name_x, chap2_y)].bg, Color::DarkGray);
+        assert!(buf2[(c2_name_x, chap2_y)].modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(buf2[(c2_crumb_x, chap2_y)].fg, Color::Gray);
+        assert_eq!(buf2[(c2_crumb_x, chap2_y)].bg, Color::DarkGray);
+
+        // Shift+Tab moves back to Chap 01; Enter jumps to Chap 01 and keeps Normal mode
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.mode, AppMode::Normal);
         assert_eq!(app.selected_row().unwrap().name, "Chap 01");
@@ -1195,10 +1322,9 @@ mod tests {
                 && !l.contains("    \u{f0130}  Build API \u{eba5}")
                 && !trimmed.contains('\u{f128}')
         }));
-        let empty_ev_pad = " ".repeat(3usize.saturating_sub(Span::raw("\u{26a1}\u{fe0e}").width()).max(1));
-        assert!(screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf")));
+        assert!(screen.contains("  \u{26a1}\u{fe0e}  Live Conf"));
         assert!(screen.lines().any(|l| {
-            l.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf")) && !l.contains('\u{eba5}')
+            l.contains("  \u{26a1}\u{fe0e}  Live Conf") && !l.contains('\u{eba5}')
         }));
 
         // Inside Overdue: default icon only for Late Task (no prepended \u{f0955})
@@ -1206,15 +1332,15 @@ mod tests {
 
         // Outside Ongoing (canonical & missing-date symlink): replace leading icon with blue \u{eba5}
         assert!(screen.contains("  \u{eba5}  Live Conf"));
-        assert!(!screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Live Conf \u{eba5}")));
+        assert!(!screen.contains("  \u{26a1}\u{fe0e}  Live Conf \u{eba5}"));
         assert!(screen.contains("    \u{eba5}  Build API"));
         assert!(screen.contains("  \u{eba5}  Build API \u{f128}"));
 
         // Outside Overdue: canonical overdue task prepends red \u{f0955}  before default icon
         assert!(screen.contains("    \u{f0955}  \u{f0130}  Late Task"));
         // Overdue event stays unchanged (no prepended \u{f0955})
-        assert!(screen.contains(&format!("  \u{26a1}\u{fe0e}{empty_ev_pad}Past Event")));
-        assert!(!screen.contains(&format!("\u{f0955}  \u{26a1}\u{fe0e}{empty_ev_pad}Past Event")));
+        assert!(screen.contains("  \u{26a1}\u{fe0e}  Past Event"));
+        assert!(!screen.contains("\u{f0955}  \u{26a1}\u{fe0e}  Past Event"));
         // Overdue task that is also ongoing shows ongoing icon only (not overdue icon)
         assert!(screen.contains("    \u{eba5}  Late WIP"));
         assert!(!screen.contains("\u{f0955}  \u{f0130}  Late WIP"));
@@ -1399,5 +1525,33 @@ mod tests {
         assert_eq!(buf[(1, 0)].fg, Color::DarkGray);
         let parent_x = 1 + "events > ".len() as u16;
         assert_eq!(buf[(parent_x, 0)].fg, Color::White);
+    }
+
+    #[test]
+    fn preserves_text_after_lightning_in_split_view() {
+        let tmp = TempDir::new("lightning_in_split_view");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        storage.create_event("Volt \u{26a1}\u{fe0e}Demo").unwrap();
+        let mut app = AppState::load_with_date(storage, today).unwrap();
+        app.expanded.insert(crate::model::TreeNodeId::Section(
+            crate::model::SectionKind::Events,
+        ));
+        app.rebuild_rows(Some(crate::model::TreeNodeId::Entity(
+            crate::model::EntityRef::Event {
+                project_path: Vec::new(),
+                slug: "volt-demo".to_string(),
+            },
+        )));
+        app.panel_mode = PanelMode::Details;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("\u{26a1}\u{fe0e}  Volt \u{26a1}\u{fe0e}Demo"));
+        assert!(screen.contains("Volt \u{26a1}\u{fe0e}Demo [READ-ONLY]"));
+        assert_eq!(split_panel_x(80, PanelMode::Hidden), None);
+        assert_eq!(split_panel_x(80, PanelMode::Details), Some(32));
+        assert_eq!(split_panel_x(80, PanelMode::EmbeddedEditor), Some(32));
     }
 }

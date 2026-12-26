@@ -184,18 +184,30 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &AppState)
     } else {
         let items: Vec<ListItem> = matches
             .iter()
-            .map(|m| {
-                let name_style = if m.done {
+            .enumerate()
+            .map(|(idx, m)| {
+                let is_sel = idx == selected;
+                let mut name_style = if is_sel {
                     Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::CROSSED_OUT)
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if m.done {
+                    Style::default().fg(Color::DarkGray)
                 } else {
                     Style::default().fg(Color::White)
+                };
+                if m.done {
+                    name_style = name_style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                let breadcrumb_style = if is_sel {
+                    Style::default().fg(Color::Gray)
+                } else {
+                    Style::default().fg(Color::DarkGray)
                 };
                 ListItem::new(Line::from(vec![
                     Span::styled(m.name.clone(), name_style),
                     Span::raw("  "),
-                    Span::styled(m.breadcrumb.clone(), Style::default().fg(Color::DarkGray)),
+                    Span::styled(m.breadcrumb.clone(), breadcrumb_style),
                 ]))
             })
             .collect();

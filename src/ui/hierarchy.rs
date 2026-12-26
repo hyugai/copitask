@@ -16,7 +16,11 @@ const ICON_ONGOING: &str = "\u{eba5}";
 const ICON_ONGOING_WITH_TASKS: &str = "\u{f28d}";
 const ICON_TODAY: &str = "\u{f00f6}";
 const ICON_EVENT_WITH_TASKS: &str = "\u{f0e7}";
-const ICON_EVENT_EMPTY: &str = "\u{26a1}\u{fe0e}";
+pub(crate) const ICON_EVENT_EMPTY: &str = "\u{26a1}\u{fe0e}";
+const EVENT_EMPTY_PLACEHOLDER: &str = "\u{26a1}";
+// Reserve two cells in Ratatui's diff. The terminal backend paints these before
+// drawing the bolt, which can occupy either one or two cells.
+pub(crate) const PADDED_EVENT_EMPTY_ICON: &str = "\u{26a1}\u{fe0e} ";
 const ICON_SUMMARY_EVENT: &str = "\u{f0820}";
 const ICON_CARET_RIGHT: &str = "\u{f0da}";
 const ICON_CARET_DOWN: &str = "\u{f0d7}";
@@ -380,6 +384,7 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let mut gutter_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
     let mut tree_items: Vec<ListItem> = Vec::with_capacity(app.rows.len());
+    let mut row_layout = Vec::with_capacity(app.rows.len());
 
     for (idx, row) in app.rows.iter().enumerate() {
         let is_selected = idx == app.selected_index;
@@ -472,7 +477,17 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             };
             prefix_spans.push(Span::styled(format!("{ICON_OVERDUE}  "), prefix_style));
         }
-        prefix_spans.push(Span::styled(icon_text, icon_style));
+        let icon_column = prefix_spans.iter().map(Span::width).sum::<usize>();
+        let empty_icon_column = (icon == ICON_EVENT_EMPTY && icon_column + 3 <= tree_width)
+            .then_some(icon_column as u16);
+        let icon_span = if empty_icon_column.is_some() {
+            Span::styled("\u{26a1} ", icon_style)
+        } else if icon == ICON_EVENT_EMPTY {
+            Span::styled("   ", icon_style)
+        } else {
+            Span::styled(icon_text, icon_style)
+        };
+        prefix_spans.push(icon_span);
         let prefix_width: usize = prefix_spans.iter().map(Span::width).sum();
 
         let summary = match &row.id {
@@ -553,6 +568,7 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             gutter_lines.push(Line::from(Span::raw(" ".repeat(gutter_width as usize))));
         }
         gutter_items.push(ListItem::new(Text::from(gutter_lines)));
+        row_layout.push((row_lines.len(), empty_icon_column));
         tree_items.push(ListItem::new(Text::from(row_lines)));
     }
 
@@ -567,6 +583,22 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             .add_modifier(Modifier::BOLD),
     );
     frame.render_stateful_widget(tree_list, tree_area, &mut list_state);
+
+    // Fill only the icon slots of fully visible list items, after selection styling.
+    let mut y = tree_area.top();
+    let buffer = frame.buffer_mut();
+    for &(height, icon_column) in &row_layout[list_state.offset()..] {
+        if height > usize::from(tree_area.bottom() - y) {
+            break;
+        }
+        if let Some(column) = icon_column {
+            let cell = &mut buffer[(tree_area.left() + column, y)];
+            if cell.symbol() == EVENT_EMPTY_PLACEHOLDER {
+                cell.set_symbol(PADDED_EVENT_EMPTY_ICON);
+            }
+        }
+        y += height as u16;
+    }
 
     let mut gutter_state = list_state;
     let gutter_list = List::new(gutter_items);

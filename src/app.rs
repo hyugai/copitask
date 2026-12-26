@@ -1076,6 +1076,9 @@ impl AppState {
             (KeyCode::Char('y'), KeyModifiers::NONE) => {
                 self.yank_selected_details();
             }
+            (KeyCode::Char('/'), KeyModifiers::NONE) => {
+                self.enter_command_mode("/");
+            }
             (KeyCode::Tab, _) | (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
                 self.mode = AppMode::Normal;
                 self.pending_g = false;
@@ -3061,8 +3064,20 @@ mod tests {
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.details_scroll, 0);
 
-        // `/` in Details does NOT enter Command mode (only Normal mode does)
+        // `/` in Details enters Command mode and returns to Details on Esc or `/edit`
         app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Details);
+
+        // Typing `/edit` + Enter while right panel is focused queues embedded editor for the entity
+        app.handle_key(key(KeyCode::Char('/')));
+        for ch in "edit".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.pending_edit.is_some());
+        app.pending_edit = None;
         assert_eq!(app.mode, AppMode::Details);
 
         // `h` / `Tab` returns focus to Left Hierarchy without closing Details
@@ -4386,13 +4401,15 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Normal);
 
-        // In Details mode (right pane focused), neither `/` nor `:` enters Command mode.
+        // In Details mode (right pane focused), `/` enters Command mode while `:` does not.
         app.execute_command_line("/details");
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.mode, AppMode::Details);
-        app.handle_key(key(KeyCode::Char('/')));
-        assert_eq!(app.mode, AppMode::Details);
         app.handle_key(key(KeyCode::Char(':')));
+        assert_eq!(app.mode, AppMode::Details);
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Details);
     }
 
