@@ -11,13 +11,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use auth::AuthStore;
-use gdrive::{DriveBackend, GoogleDriveClient, RemoteFile};
+use gdrive::{DriveBackend, GoogleDriveClient, RemoteFile, UploadTarget};
 
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(1500);
 const PERIODIC_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -30,6 +30,7 @@ pub enum SyncStatus {
     LocalOnly,
     Syncing,
     Synced,
+    Partial(String),
     Offline(String),
 }
 
@@ -54,12 +55,75 @@ pub struct SyncStats {
     pub pulled: usize,
     pub pushed: usize,
     pub conflicts: usize,
+    pub skipped_duplicates: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl SyncStats {
+    pub fn duplicate_warning(&self) -> Option<String> {
+        if self.skipped_duplicates.is_empty() {
+            return None;
+        }
+        let paths = self
+            .skipped_duplicates
+            .iter()
+            .map(|(path, count)| format!("{count} copies of {path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "Skipped {paths}. Move extra copies out of the Drive sync folder."
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncManifest {
     #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
     pub entries: HashMap<String, ManifestEntry>,
+    /// Reserve an ID on disk before creating a file so a lost response is safe to retry.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_creates: HashMap<String, String>,
+}
+
+impl SyncManifest {
+    /// Return the unambiguous file, or the number of copies requiring review.
+    fn select_remote(
+        &self,
+        rel: &str,
+        mut copies: Vec<RemoteFile>,
+        local_exists: bool,
+    ) -> Result<Option<RemoteFile>, usize> {
+        if copies.len() > 1 {
+            // Repeated list results for the same file are not separate copies.
+            copies.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            copies.dedup();
+        }
+        let count = copies.len();
+        if count < 2 {
+            return Ok(copies.pop());
+        }
+
+        // Deleting just one copy would bring another back on the next sync.
+        if !local_exists
+            || copies[0].md5_checksum.is_empty()
+            || copies
+                .iter()
+                .any(|file| file.md5_checksum != copies[0].md5_checksum)
+        {
+            return Err(count);
+        }
+        let tracked_id = self
+            .entries
+            .get(rel)
+            .map(|entry| &entry.drive_file_id)
+            .or_else(|| self.pending_creates.get(rel));
+        copies
+            .into_iter()
+            .find(|file| Some(&file.id) == tracked_id)
+            .map(Some)
+            .ok_or(count)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,6 +132,23 @@ pub struct ManifestEntry {
     pub local_hash: String,
     pub remote_md5: String,
     pub remote_modified_time: String,
+}
+
+impl ManifestEntry {
+    fn from_file(file: &RemoteFile, bytes: &[u8]) -> Self {
+        Self {
+            drive_file_id: file.id.clone(),
+            local_hash: sha256_hex(bytes),
+            remote_md5: file.md5_checksum.clone(),
+            remote_modified_time: file.modified_time.clone(),
+        }
+    }
+
+    fn matches_remote(&self, file: &RemoteFile) -> bool {
+        self.drive_file_id == file.id
+            && self.remote_md5 == file.md5_checksum
+            && self.remote_modified_time == file.modified_time
+    }
 }
 
 pub struct SyncHandle {
@@ -184,33 +265,39 @@ pub fn spawn_detached_sync(data_dir: &Path) {
     let _ = cmd.spawn();
 }
 
-struct SyncLock(File);
-
-impl Drop for SyncLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-fn acquire_sync_lock(data_dir: &Path, max_wait: Duration) -> Option<SyncLock> {
-    let lock_path = data_dir.join(LOCK_FILENAME);
+fn lock_file(path: &Path, max_wait: Duration) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(lock_path)
-        .ok()?;
+        .open(path)
+        .with_context(|| format!("failed to open sync lock {}", path.display()))?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(SyncLock(file)),
-            Err(_) if start.elapsed() < max_wait => {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < max_wait => {
                 thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => return None,
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
         }
     }
+}
+
+// Both locks are released on drop. Distinct local stores can share the same Drive login.
+fn acquire_sync_locks(
+    data_dir: &Path,
+    auth: &AuthStore,
+    max_wait: Duration,
+) -> Result<Option<(File, File)>> {
+    let start = Instant::now();
+    let Some(local) = lock_file(&data_dir.join(LOCK_FILENAME), max_wait)? else {
+        return Ok(None);
+    };
+    let shared = auth.tokens_path().with_file_name(".drive-sync.lock");
+    Ok(lock_file(&shared, max_wait.saturating_sub(start.elapsed()))?.map(|drive| (local, drive)))
 }
 
 fn build_http_client() -> Result<Client> {
@@ -336,10 +423,19 @@ fn run_sync_worker(
                 last_sync = Instant::now();
                 continue;
             }
-            let Some(_lock) = acquire_sync_lock(&data_dir, Duration::ZERO) else {
-                // Another copitask / detached sync process is already running.
-                last_sync = Instant::now();
-                continue;
+            let _locks = match acquire_sync_locks(&data_dir, &auth, Duration::ZERO) {
+                Ok(Some(locks)) => locks,
+                Ok(None) => {
+                    pending_at = Some(Instant::now() + DEBOUNCE_DELAY);
+                    continue;
+                }
+                Err(err) => {
+                    let _ = event_tx.send(SyncEvent::Status(SyncStatus::Offline(format!(
+                        "Sync paused: {err}"
+                    ))));
+                    last_sync = Instant::now();
+                    continue;
+                }
             };
             let gen_at_start = dirty_gen.load(Ordering::Acquire);
             let _ = event_tx.send(SyncEvent::Status(SyncStatus::Syncing));
@@ -356,14 +452,19 @@ fn run_sync_worker(
                     if cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    synced_gen.store(gen_at_start, Ordering::Release);
-                    let _ = event_tx.send(SyncEvent::Status(SyncStatus::Synced));
                     if stats.pulled > 0 || stats.conflicts > 0 {
                         let _ = event_tx.send(SyncEvent::PulledUpdates {
                             pulled: stats.pulled,
                             conflicts: stats.conflicts,
                         });
                     }
+                    let status = if let Some(reason) = stats.duplicate_warning() {
+                        SyncStatus::Partial(reason)
+                    } else {
+                        synced_gen.store(gen_at_start, Ordering::Release);
+                        SyncStatus::Synced
+                    };
+                    let _ = event_tx.send(SyncEvent::Status(status));
                 }
                 Err(err) => {
                     if cancel.load(Ordering::Acquire) {
@@ -389,9 +490,15 @@ pub fn cli_login(data_dir: &Path) -> Result<()> {
 
     fs::create_dir_all(data_dir.join("events"))?;
     fs::create_dir_all(data_dir.join("projects"))?;
+    let _locks = acquire_sync_locks(data_dir, &auth, CLI_LOCK_WAIT)?
+        .context("another copitask sync is still running")?;
     let mut drive = GoogleDriveClient::new(client, auth);
     match sync_once_cancellable(data_dir, &mut drive, &AtomicBool::new(false)) {
         Ok(stats) => {
+            if let Some(warning) = stats.duplicate_warning() {
+                eprintln!("Initial sync partially complete. {warning}");
+                return Ok(());
+            }
             println!(
                 "Initial sync complete (pulled: {}, pushed: {}, conflicts: {}).",
                 stats.pulled, stats.pushed, stats.conflicts
@@ -421,7 +528,7 @@ pub fn cli_sync(data_dir: &Path) -> Result<SyncStats> {
     if !auth.is_signed_in() {
         anyhow::bail!("Not signed in to Google Drive. Run `copitask login` first.");
     }
-    let _lock = acquire_sync_lock(data_dir, CLI_LOCK_WAIT)
+    let _locks = acquire_sync_locks(data_dir, &auth, CLI_LOCK_WAIT)?
         .context("another copitask sync is still running")?;
     let client = build_http_client()?;
     let mut drive = GoogleDriveClient::new(client, auth);
@@ -446,198 +553,146 @@ pub fn sync_once_cancellable(
 
     let mut manifest = load_manifest(data_dir)?;
     let local_files = scan_local_markdown(data_dir)?;
-    let remote_list = backend.list_files()?;
-    let mut remote_files: BTreeMap<String, RemoteFile> = BTreeMap::new();
-    for rf in remote_list {
-        remote_files.insert(rf.relative_path.clone(), rf);
+    let mut stats = SyncStats::default();
+    if cancel.load(Ordering::Acquire) {
+        save_manifest(data_dir, &manifest)?;
+        return Ok(stats);
+    }
+
+    let first_sync = manifest.root_id.is_none() && manifest.entries.is_empty();
+    let Some(listing) = backend.list_files(first_sync && !local_files.is_empty())? else {
+        if first_sync {
+            return Ok(stats);
+        }
+        bail!("Sync paused: original copitask folder missing. Check the Drive account and folder.");
+    };
+    if let Some(id) = &manifest.root_id {
+        if *id != listing.root_id {
+            bail!("Sync paused: Drive folder changed. Reconnect the original account and folder.");
+        }
+    } else if !first_sync {
+        // Older manifests have only file IDs. Require evidence of continuity before
+        // treating paths absent from a listing as deletions.
+        let known_file = listing.files.iter().any(|file| {
+            manifest
+                .entries
+                .get(&file.relative_path)
+                .is_some_and(|entry| entry.drive_file_id == file.id)
+        });
+        if !known_file {
+            bail!("Sync paused: cannot verify the original Drive folder from the old manifest.");
+        }
+    }
+    manifest.root_id = Some(listing.root_id);
+    let mut remote_files: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
+    for file in listing.files {
+        remote_files
+            .entry(file.relative_path.clone())
+            .or_default()
+            .push(file);
     }
 
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(local_files.keys().cloned());
     all_paths.extend(remote_files.keys().cloned());
     all_paths.extend(manifest.entries.keys().cloned());
-
-    let mut stats = SyncStats::default();
+    all_paths.extend(manifest.pending_creates.keys().cloned());
 
     for rel in all_paths {
         if cancel.load(Ordering::Acquire) {
-            save_manifest(data_dir, &manifest)?;
-            return Ok(stats);
+            break;
         }
         let local = local_files.get(&rel);
-        let remote = remote_files.get(&rel);
-        let prev = manifest.entries.get(&rel).cloned();
-
-        match (local, remote, prev) {
-            (Some(local_hash), Some(rf), Some(entry)) => {
-                let local_changed = local_hash != &entry.local_hash;
-                let remote_changed = rf.md5_checksum != entry.remote_md5
-                    || rf.modified_time != entry.remote_modified_time;
-
-                match (local_changed, remote_changed) {
-                    (false, false) => {}
-                    (true, false) => {
-                        let bytes = read_local_file(data_dir, &rel)?;
-                        let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
-                        manifest.entries.insert(
-                            rel,
-                            ManifestEntry {
-                                drive_file_id: updated.id,
-                                local_hash: local_hash.clone(),
-                                remote_md5: updated.md5_checksum,
-                                remote_modified_time: updated.modified_time,
-                            },
-                        );
-                        stats.pushed += 1;
-                    }
-                    (false, true) => {
-                        let remote_bytes = backend.download_file(&rf.id)?;
-                        write_local_file(data_dir, &rel, &remote_bytes)?;
-                        manifest.entries.insert(
-                            rel,
-                            ManifestEntry {
-                                drive_file_id: rf.id.clone(),
-                                local_hash: sha256_hex(&remote_bytes),
-                                remote_md5: rf.md5_checksum.clone(),
-                                remote_modified_time: rf.modified_time.clone(),
-                            },
-                        );
-                        stats.pulled += 1;
-                    }
-                    (true, true) => {
-                        let bytes = read_local_file(data_dir, &rel)?;
-                        let remote_bytes = backend.download_file(&rf.id)?;
-                        if remote_bytes == bytes {
-                            manifest.entries.insert(
-                                rel,
-                                ManifestEntry {
-                                    drive_file_id: rf.id.clone(),
-                                    local_hash: local_hash.clone(),
-                                    remote_md5: rf.md5_checksum.clone(),
-                                    remote_modified_time: rf.modified_time.clone(),
-                                },
-                            );
-                        } else {
-                            write_conflict_copy(data_dir, &rel, &remote_bytes)?;
-                            let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
-                            manifest.entries.insert(
-                                rel,
-                                ManifestEntry {
-                                    drive_file_id: updated.id,
-                                    local_hash: local_hash.clone(),
-                                    remote_md5: updated.md5_checksum,
-                                    remote_modified_time: updated.modified_time,
-                                },
-                            );
-                            stats.pushed += 1;
-                            stats.conflicts += 1;
-                        }
-                    }
-                }
+        let prev = manifest.entries.get(&rel);
+        let candidates = remote_files.remove(&rel).unwrap_or_default();
+        let remote = match manifest.select_remote(&rel, candidates, local.is_some()) {
+            Ok(file) => file,
+            Err(count) => {
+                stats.skipped_duplicates.insert(rel, count);
+                continue;
             }
-            (Some(local_hash), Some(rf), None) => {
-                let bytes = read_local_file(data_dir, &rel)?;
-                let remote_bytes = backend.download_file(&rf.id)?;
-                if remote_bytes == bytes {
-                    manifest.entries.insert(
-                        rel,
-                        ManifestEntry {
-                            drive_file_id: rf.id.clone(),
-                            local_hash: local_hash.clone(),
-                            remote_md5: rf.md5_checksum.clone(),
-                            remote_modified_time: rf.modified_time.clone(),
-                        },
-                    );
-                } else {
-                    write_conflict_copy(data_dir, &rel, &remote_bytes)?;
-                    let updated = backend.upload_file(&rel, Some(&rf.id), &bytes)?;
-                    manifest.entries.insert(
-                        rel,
-                        ManifestEntry {
-                            drive_file_id: updated.id,
-                            local_hash: local_hash.clone(),
-                            remote_md5: updated.md5_checksum,
-                            remote_modified_time: updated.modified_time,
-                        },
-                    );
+        };
+        let remote = remote.as_ref();
+        if remote.is_some() || local.is_none() {
+            manifest.pending_creates.remove(&rel);
+        }
+
+        if let Some(file) = remote
+            && !prev.is_some_and(|entry| entry.matches_remote(file))
+        {
+            let bytes = backend.download_file(&file.id)?;
+            // The user can save while the network request runs. Compare the
+            // latest bytes with the last synced version, not the earlier scan.
+            let current = match fs::read(data_dir.join(&rel)) {
+                Ok(content) => Some(content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            let entry = match current {
+                Some(content) if content == bytes => ManifestEntry::from_file(file, &bytes),
+                Some(content)
+                    if !prev.is_some_and(|old| old.local_hash == sha256_hex(&content)) =>
+                {
+                    write_conflict_copy(data_dir, &rel, &bytes)?;
+                    let updated =
+                        backend.upload_file(&rel, UploadTarget::Update(&file.id), &content)?;
                     stats.pushed += 1;
                     stats.conflicts += 1;
+                    ManifestEntry::from_file(&updated, &content)
                 }
-            }
-            (Some(local_hash), None, Some(entry)) => {
-                if local_hash != &entry.local_hash {
-                    let bytes = read_local_file(data_dir, &rel)?;
-                    let created = backend.upload_file(&rel, None, &bytes)?;
-                    manifest.entries.insert(
-                        rel,
-                        ManifestEntry {
-                            drive_file_id: created.id,
-                            local_hash: local_hash.clone(),
-                            remote_md5: created.md5_checksum,
-                            remote_modified_time: created.modified_time,
-                        },
-                    );
-                    stats.pushed += 1;
-                } else {
+                _ => {
+                    write_local_file(data_dir, &rel, &bytes)?;
+                    stats.pulled += 1;
+                    ManifestEntry::from_file(file, &bytes)
+                }
+            };
+            manifest.entries.insert(rel, entry);
+            continue;
+        }
+
+        // The remote version is unchanged or absent.
+        match (local, remote) {
+            (Some(hash), _) if prev.is_some_and(|old| old.local_hash == *hash) => {
+                if remote.is_none() {
+                    // A local edit during the listing takes priority over a remote deletion.
+                    if sha256_file(&data_dir.join(&rel))? != *hash {
+                        continue;
+                    }
                     remove_local_file(data_dir, &rel)?;
                     manifest.entries.remove(&rel);
                     stats.pulled += 1;
                 }
             }
-            (Some(local_hash), None, None) => {
+            (Some(_), _) => {
                 let bytes = read_local_file(data_dir, &rel)?;
-                let created = backend.upload_file(&rel, None, &bytes)?;
-                manifest.entries.insert(
-                    rel,
-                    ManifestEntry {
-                        drive_file_id: created.id,
-                        local_hash: local_hash.clone(),
-                        remote_md5: created.md5_checksum,
-                        remote_modified_time: created.modified_time,
-                    },
-                );
+                let target = if let Some(file) = remote {
+                    UploadTarget::Update(&file.id)
+                } else {
+                    if !manifest.pending_creates.contains_key(&rel) {
+                        manifest
+                            .pending_creates
+                            .insert(rel.clone(), backend.reserve_file_id()?);
+                        save_manifest(data_dir, &manifest)?;
+                    }
+                    UploadTarget::Create(&manifest.pending_creates[&rel])
+                };
+                let updated = backend.upload_file(&rel, target, &bytes)?;
+                manifest.pending_creates.remove(&rel);
+                manifest
+                    .entries
+                    .insert(rel, ManifestEntry::from_file(&updated, &bytes));
                 stats.pushed += 1;
             }
-            (None, Some(rf), Some(entry)) => {
-                let remote_changed = rf.md5_checksum != entry.remote_md5
-                    || rf.modified_time != entry.remote_modified_time;
-                if remote_changed {
-                    let remote_bytes = backend.download_file(&rf.id)?;
-                    write_local_file(data_dir, &rel, &remote_bytes)?;
-                    manifest.entries.insert(
-                        rel,
-                        ManifestEntry {
-                            drive_file_id: rf.id.clone(),
-                            local_hash: sha256_hex(&remote_bytes),
-                            remote_md5: rf.md5_checksum.clone(),
-                            remote_modified_time: rf.modified_time.clone(),
-                        },
-                    );
-                    stats.pulled += 1;
-                } else {
-                    backend.delete_file(&rf.id)?;
+            (None, Some(file)) => {
+                if !data_dir.join(&rel).try_exists()? {
+                    backend.delete_file(&file.id)?;
                     manifest.entries.remove(&rel);
                     stats.pushed += 1;
                 }
             }
-            (None, Some(rf), None) => {
-                let remote_bytes = backend.download_file(&rf.id)?;
-                write_local_file(data_dir, &rel, &remote_bytes)?;
-                manifest.entries.insert(
-                    rel,
-                    ManifestEntry {
-                        drive_file_id: rf.id.clone(),
-                        local_hash: sha256_hex(&remote_bytes),
-                        remote_md5: rf.md5_checksum.clone(),
-                        remote_modified_time: rf.modified_time.clone(),
-                    },
-                );
-                stats.pulled += 1;
-            }
-            (None, None, Some(_)) => {
+            (None, None) => {
                 manifest.entries.remove(&rel);
             }
-            (None, None, None) => {}
         }
     }
 
@@ -818,9 +873,13 @@ mod tests {
 
     #[derive(Default)]
     struct MockDriveBackend {
+        root_id: Option<String>,
+        edit_on_download: Option<PathBuf>,
         files: HashMap<String, (RemoteFile, Vec<u8>)>,
         next_seq: usize,
         fail_list: bool,
+        lose_create_response: bool,
+        hide_files: bool,
     }
 
     impl MockDriveBackend {
@@ -839,30 +898,50 @@ mod tests {
     }
 
     impl DriveBackend for MockDriveBackend {
-        fn list_files(&mut self) -> Result<Vec<RemoteFile>> {
+        fn list_files(&mut self, create_root: bool) -> Result<Option<gdrive::DriveListing>> {
             if self.fail_list {
                 anyhow::bail!("network offline");
             }
-            Ok(self.files.values().map(|(rf, _)| rf.clone()).collect())
+            if create_root || !self.files.is_empty() {
+                self.root_id.get_or_insert_with(|| "root".to_string());
+            }
+            Ok(self.root_id.clone().map(|root_id| gdrive::DriveListing {
+                root_id,
+                files: if self.hide_files {
+                    vec![]
+                } else {
+                    self.files.values().map(|(rf, _)| rf.clone()).collect()
+                },
+            }))
         }
 
         fn download_file(&mut self, file_id: &str) -> Result<Vec<u8>> {
+            if let Some(path) = self.edit_on_download.take() {
+                fs::write(path, b"new local edit")?;
+            }
             self.files
                 .get(file_id)
                 .map(|(_, bytes)| bytes.clone())
                 .context("missing remote file")
         }
 
+        fn reserve_file_id(&mut self) -> Result<String> {
+            self.next_seq += 1;
+            Ok(format!("reserved-{}", self.next_seq))
+        }
+
         fn upload_file(
             &mut self,
             relative_path: &str,
-            existing_id: Option<&str>,
+            target: UploadTarget<'_>,
             content: &[u8],
         ) -> Result<RemoteFile> {
             self.next_seq += 1;
-            let id = existing_id
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("id-{}", self.next_seq));
+            let id = match target {
+                UploadTarget::Create(id) if self.files.contains_key(id) => bail!("ID already used"),
+                UploadTarget::Update(id) if !self.files.contains_key(id) => bail!("no such file"),
+                UploadTarget::Create(id) | UploadTarget::Update(id) => id.to_string(),
+            };
             let rf = RemoteFile {
                 id: id.clone(),
                 relative_path: relative_path.to_string(),
@@ -870,6 +949,11 @@ mod tests {
                 modified_time: format!("2026-12-18T00:00:{:02}Z", self.next_seq),
             };
             self.files.insert(id, (rf.clone(), content.to_vec()));
+            if matches!(target, UploadTarget::Create(_))
+                && std::mem::take(&mut self.lose_create_response)
+            {
+                bail!("lost create response");
+            }
             Ok(rf)
         }
 
@@ -894,7 +978,7 @@ mod tests {
             SyncStats {
                 pulled: 1,
                 pushed: 1,
-                conflicts: 0
+                ..SyncStats::default()
             }
         );
         assert_eq!(
@@ -913,7 +997,11 @@ mod tests {
             .id
             .clone();
         drive
-            .upload_file("projects/web/_project.md", Some(&web_id), b"remote v2")
+            .upload_file(
+                "projects/web/_project.md",
+                UploadTarget::Update(&web_id),
+                b"remote v2",
+            )
             .unwrap();
         let s2 = sync_once(&tmp.path, &mut drive).unwrap();
         assert_eq!(s2.pulled, 1);
@@ -933,7 +1021,11 @@ mod tests {
             .id
             .clone();
         drive
-            .upload_file("events/local.md", Some(&local_id), b"remote conflict")
+            .upload_file(
+                "events/local.md",
+                UploadTarget::Update(&local_id),
+                b"remote conflict",
+            )
             .unwrap();
         let s3 = sync_once(&tmp.path, &mut drive).unwrap();
         assert_eq!(s3.conflicts, 1);
@@ -982,17 +1074,223 @@ mod tests {
         assert!(tmp.path.join(MANIFEST_FILENAME).is_file());
 
         // Lockfile prevents overlapping sync passes until dropped
-        let lock1 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        let auth = AuthStore::new(tmp.path.clone());
+        let lock1 = acquire_sync_locks(&tmp.path, &auth, Duration::ZERO).unwrap();
         assert!(lock1.is_some());
-        let lock2 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        let lock2 = acquire_sync_locks(&tmp.path, &auth, Duration::ZERO).unwrap();
         assert!(lock2.is_none());
+        let other = TempDir::new("other_store");
+        assert!(
+            acquire_sync_locks(&other.path, &auth, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
         drop(lock1);
-        let lock3 = acquire_sync_lock(&tmp.path, Duration::ZERO);
+        let lock3 = acquire_sync_locks(&other.path, &auth, Duration::ZERO).unwrap();
         assert!(lock3.is_some());
 
         // request_shutdown_for_exit returns false for inert / LocalOnly handle
         let mut inert = SyncHandle::inert();
         inert.notify_local_change();
         assert!(!inert.request_shutdown_for_exit(true, &SyncStatus::LocalOnly));
+    }
+
+    #[test]
+    fn missing_or_different_drive_root_preserves_local_files_and_manifest() {
+        let tmp = TempDir::new("missing_root");
+        let mut drive = MockDriveBackend::default();
+        let rel = "events/sample.md";
+        write_local_file(&tmp.path, rel, b"sample").unwrap();
+        sync_once(&tmp.path, &mut drive).unwrap();
+        let manifest = load_manifest(&tmp.path).unwrap();
+        for root_id in [None, Some("another-account".into())] {
+            let mut other = MockDriveBackend {
+                root_id,
+                ..Default::default()
+            };
+            assert!(sync_once(&tmp.path, &mut other).is_err());
+            assert!(other.files.is_empty());
+            assert_eq!(read_local_file(&tmp.path, rel).unwrap(), b"sample");
+            assert_eq!(load_manifest(&tmp.path).unwrap(), manifest);
+        }
+
+        // Deleting the last file in the original folder is still a real deletion.
+        drive.files.clear();
+        assert_eq!(sync_once(&tmp.path, &mut drive).unwrap().pulled, 1);
+        assert!(!tmp.path.join(rel).exists());
+    }
+
+    #[test]
+    fn conflicting_drive_copies_skip_only_their_own_path() {
+        let tmp = TempDir::new("duplicate_path");
+        let mut drive = MockDriveBackend::default();
+        let rel = "events/sample.md";
+        write_local_file(&tmp.path, rel, b"original").unwrap();
+        sync_once(&tmp.path, &mut drive).unwrap();
+        let before = load_manifest(&tmp.path).unwrap();
+        let extra = drive.put_remote(rel, b"second");
+        write_local_file(&tmp.path, rel, b"local").unwrap();
+        write_local_file(&tmp.path, "events/send.md", b"send").unwrap();
+        drive.put_remote("events/get.md", b"get");
+
+        let stats = sync_once(&tmp.path, &mut drive).unwrap();
+        assert_eq!((stats.pulled, stats.pushed, stats.conflicts), (1, 1, 0));
+        assert_eq!(stats.skipped_duplicates[rel], 2);
+        let warning = stats.duplicate_warning().unwrap();
+        assert!(warning.contains(rel) && warning.contains("2 copies"));
+        assert_eq!(read_local_file(&tmp.path, rel).unwrap(), b"local");
+        assert_eq!(read_local_file(&tmp.path, "events/get.md").unwrap(), b"get");
+        let after = load_manifest(&tmp.path).unwrap();
+        assert_eq!(before.entries[rel], after.entries[rel]);
+        assert_eq!(
+            drive
+                .download_file(&after.entries[rel].drive_file_id)
+                .unwrap(),
+            b"original"
+        );
+        assert_eq!(drive.download_file(&extra.id).unwrap(), b"second");
+        drive.delete_file(&extra.id).unwrap();
+        let retry = sync_once(&tmp.path, &mut drive).unwrap();
+        assert_eq!(retry.pushed, 1);
+        assert!(retry.duplicate_warning().is_none());
+    }
+
+    #[test]
+    fn identical_copies_use_the_tracked_id_and_never_delete_an_extra() {
+        let tmp = TempDir::new("identical");
+        let mut drive = MockDriveBackend::default();
+        let rel = "projects/demo/main.md";
+        let extra = drive.put_remote(rel, b"same");
+        let tracked = drive.put_remote(rel, b"same");
+        let third = drive.put_remote(rel, b"same");
+        write_local_file(&tmp.path, rel, b"same").unwrap();
+
+        // Equal bytes alone cannot identify an untracked file.
+        assert_eq!(
+            sync_once(&tmp.path, &mut drive).unwrap().skipped_duplicates[rel],
+            3
+        );
+        let mut manifest = SyncManifest::default();
+        manifest
+            .entries
+            .insert(rel.into(), ManifestEntry::from_file(&tracked, b"same"));
+        save_manifest(&tmp.path, &manifest).unwrap();
+        assert_eq!(
+            sync_once(&tmp.path, &mut drive).unwrap(),
+            SyncStats::default()
+        );
+        assert_eq!(
+            load_manifest(&tmp.path).unwrap().entries[rel].drive_file_id,
+            tracked.id
+        );
+
+        fs::remove_file(tmp.path.join(rel)).unwrap();
+        assert_eq!(
+            sync_once(&tmp.path, &mut drive).unwrap().skipped_duplicates[rel],
+            3
+        );
+        assert_eq!(drive.files.len(), 3);
+        write_local_file(&tmp.path, rel, b"edited").unwrap();
+        let stats = sync_once(&tmp.path, &mut drive).unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(drive.download_file(&tracked.id).unwrap(), b"edited");
+        assert_eq!(drive.download_file(&extra.id).unwrap(), b"same");
+        assert_eq!(drive.download_file(&third.id).unwrap(), b"same");
+    }
+
+    #[test]
+    fn repeated_list_entries_and_missing_checksums_are_handled_conservatively() {
+        let rel = "events/example.md";
+        let mut drive = MockDriveBackend::default();
+        let mut first = drive.put_remote(rel, b"first");
+        let mut other = drive.put_remote(rel, b"other");
+        let mut manifest = SyncManifest::default();
+        manifest
+            .entries
+            .insert(rel.into(), ManifestEntry::from_file(&first, b"first"));
+        assert_eq!(
+            manifest.select_remote(rel, vec![first.clone(), first.clone()], true),
+            Ok(Some(first.clone()))
+        );
+        first.md5_checksum.clear();
+        other.md5_checksum.clear();
+        assert_eq!(
+            manifest.select_remote(rel, vec![first, other], true),
+            Err(2)
+        );
+    }
+
+    #[test]
+    fn lost_create_response_reuses_reserved_id_until_file_is_visible() {
+        let tmp = TempDir::new("lost_create");
+        let rel = "events/sample.md";
+        let mut drive = MockDriveBackend {
+            lose_create_response: true,
+            ..Default::default()
+        };
+        write_local_file(&tmp.path, rel, b"same").unwrap();
+        let err = sync_once(&tmp.path, &mut drive).unwrap_err();
+        assert_eq!(err.to_string(), "lost create response");
+        let pending = load_manifest(&tmp.path).unwrap().pending_creates[rel].clone();
+        assert!(drive.files.contains_key(&pending));
+
+        // Even if a stale listing misses the first upload, the retry cannot create a second file.
+        drive.hide_files = true;
+        let err = sync_once(&tmp.path, &mut drive).unwrap_err();
+        assert_eq!(err.to_string(), "ID already used");
+        assert_eq!(drive.files.len(), 1);
+        drive.hide_files = false;
+        assert_eq!(
+            sync_once(&tmp.path, &mut drive).unwrap(),
+            SyncStats::default()
+        );
+        let manifest = load_manifest(&tmp.path).unwrap();
+        assert!(manifest.pending_creates.is_empty());
+        assert_eq!(manifest.entries[rel].drive_file_id, pending);
+    }
+
+    #[test]
+    fn old_manifest_requires_a_matching_file_before_binding_to_a_folder() {
+        let tmp = TempDir::new("legacy_manifest");
+        let mut drive = MockDriveBackend::default();
+        write_local_file(&tmp.path, "events/sample.md", b"sample").unwrap();
+        sync_once(&tmp.path, &mut drive).unwrap();
+        let mut old = load_manifest(&tmp.path).unwrap();
+        old.root_id = None;
+        save_manifest(&tmp.path, &old).unwrap();
+        let mut other = MockDriveBackend::default();
+        other.put_remote("events/other.md", b"unrelated");
+        assert!(sync_once(&tmp.path, &mut other).is_err());
+        assert_eq!(load_manifest(&tmp.path).unwrap(), old);
+        sync_once(&tmp.path, &mut drive).unwrap();
+        assert_eq!(load_manifest(&tmp.path).unwrap().root_id, drive.root_id);
+    }
+
+    #[test]
+    fn local_save_during_download_keeps_both_versions() {
+        let tmp = TempDir::new("edit_during_download");
+        let rel = "events/sample.md";
+        let mut drive = MockDriveBackend::default();
+        write_local_file(&tmp.path, rel, b"initial").unwrap();
+        sync_once(&tmp.path, &mut drive).unwrap();
+        let file = drive.files.keys().next().unwrap().clone();
+        drive
+            .upload_file(rel, UploadTarget::Update(&file), b"remote edit")
+            .unwrap();
+        drive.edit_on_download = Some(tmp.path.join(rel));
+        let result = sync_once(&tmp.path, &mut drive).unwrap();
+        assert_eq!(result.conflicts, 1);
+        assert_eq!(read_local_file(&tmp.path, rel).unwrap(), b"new local edit");
+        assert_eq!(drive.download_file(&file).unwrap(), b"new local edit");
+        let copy = fs::read_dir(tmp.path.join("events"))
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .unwrap();
+        assert_eq!(fs::read(copy.path()).unwrap(), b"remote edit");
+        assert_eq!(
+            sync_once(&tmp.path, &mut drive).unwrap(),
+            SyncStats::default()
+        );
     }
 }

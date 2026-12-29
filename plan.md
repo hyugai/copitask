@@ -19,6 +19,7 @@
                 - metadata
                     - name
                     - due
+                        - use current date if no date is specified
                     - estimated time to complete
                     - docs 
                 - notes
@@ -39,6 +40,7 @@
     - Ongoing: like `Overdue`
         - commands
             - `/ongoing` (toggle)
+        - prepend entities with count-down clock
 
     - Today 
         - due `task`(s) and `event`(s) only
@@ -171,6 +173,7 @@
         - empty (without any tasks): 
     - task
         - undone: 󰄰
+            - replacable by other icons
         - done: 󱤧
         - ongoing: 
             - with task: 

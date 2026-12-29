@@ -1,3 +1,6 @@
+mod creation;
+mod hierarchy;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -7,6 +10,8 @@ use anyhow::Result;
 use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use creation::CreateKind;
+
 use crate::commands::{
     ParsedCommand, autocomplete_candidate, matching_commands, parse_command,
 };
@@ -15,12 +20,7 @@ use crate::model::{
     EntityRef, EventItem, ProjectItem, SectionKind, StoreData, TaskItem, TaskOwner, TreeNodeId,
     TreeRow,
 };
-use crate::storage::{
-    Storage, cmp_by_date_to_today, cmp_overdue_items, effective_event_datetime, event_is_ongoing,
-    event_is_overdue, event_is_today, event_missing_start, overdue_event_datetime,
-    parse_datetime_prefix, parse_frontmatter, slugify, task_is_due_today, task_is_ongoing,
-    task_is_overdue, task_missing_due,
-};
+use crate::storage::{Storage, parse_frontmatter, set_frontmatter_field};
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
 
@@ -75,6 +75,7 @@ pub struct AppState {
     pub data: StoreData,
     pub today: NaiveDate,
     pub now: NaiveDateTime,
+    next_change: Option<NaiveDateTime>,
     pub mode: AppMode,
     pub return_mode: AppMode,
     pub panel_mode: PanelMode,
@@ -127,7 +128,8 @@ impl AppState {
             storage,
             data,
             today,
-            now,
+            now: now.with_nanosecond(0).unwrap(),
+            next_change: None,
             mode: AppMode::Normal,
             return_mode: AppMode::Normal,
             panel_mode: PanelMode::Hidden,
@@ -173,26 +175,22 @@ impl AppState {
         self.update_rx = Some(update::spawn_update_check());
     }
 
-    /// Refreshes `self.now` / `self.today` from the local clock when the minute or date advances.
     pub fn refresh_clock(&mut self) {
         self.set_now(Local::now().naive_local());
     }
 
-    /// Updates `self.now` (and `self.today`), rebuilding/reloading rows if the minute or date changed.
+    /// Rebuild on clock jumps backwards, day changes, and the next event or deadline.
     pub fn set_now(&mut self, new_now: NaiveDateTime) {
-        let date_changed = new_now.date() != self.today;
-        let minute_changed =
-            new_now.hour() != self.now.hour() || new_now.minute() != self.now.minute();
-        if !date_changed && !minute_changed {
-            return;
-        }
-        self.now = new_now;
-        self.today = new_now.date();
-        let preferred = self.selected_row().map(|r| r.id.clone());
-        if date_changed {
-            let _ = self.reload_from_disk(preferred);
-        } else {
-            self.rebuild_rows(preferred);
+        let new_now = new_now.with_nanosecond(0).unwrap();
+        let previous = std::mem::replace(&mut self.now, new_now);
+        if new_now.date() != self.today {
+            self.today = new_now.date();
+            if let Err(err) = self.reload_from_disk(None) {
+                self.set_status(format!("Reload failed: {err}"), true);
+                self.rebuild_rows(None);
+            }
+        } else if new_now < previous || self.next_change.is_some_and(|at| new_now >= at) {
+            self.rebuild_rows(None);
         }
     }
 
@@ -225,6 +223,25 @@ impl AppState {
         for event in self.sync.drain_events() {
             match event {
                 SyncEvent::Status(status) => {
+                    let is_sync_paused_msg = self
+                        .status_message
+                        .as_ref()
+                        .is_some_and(|(msg, is_err)| *is_err && msg.starts_with("Sync paused"));
+                    if (matches!(status, SyncStatus::Synced | SyncStatus::Partial(_))
+                        && is_sync_paused_msg)
+                        || (matches!(status, SyncStatus::Partial(_))
+                            && self
+                                .status_message
+                                .as_ref()
+                                .is_some_and(|(_, error)| !error))
+                    {
+                        self.clear_status();
+                    }
+                    if let SyncStatus::Offline(reason) = &status
+                        && reason.starts_with("Sync paused")
+                    {
+                        self.set_status(reason.clone(), true);
+                    }
                     self.sync_status = status;
                 }
                 SyncEvent::AuthMessage { message, is_error } => {
@@ -260,426 +277,6 @@ impl AppState {
 
     pub fn clear_status(&mut self) {
         self.status_message = None;
-    }
-
-    /// Rebuilds the flattened visible tree rows while trying to preserve selection.
-    pub fn rebuild_rows(&mut self, preferred_selection: Option<TreeNodeId>) {
-        let previous_id = preferred_selection.or_else(|| self.selected_row().map(|r| r.id.clone()));
-        let mut rows = Vec::new();
-
-        // 1. overdue section
-        let overdue_id = TreeNodeId::Section(SectionKind::Overdue);
-        let overdue_items = self.collect_overdue_tasks();
-        let overdue_expanded = self.expanded.contains(&overdue_id);
-        rows.push(TreeRow {
-            id: overdue_id,
-            name: SectionKind::Overdue.label().to_string(),
-            depth: 0,
-            has_children: !overdue_items.is_empty(),
-            expanded: overdue_expanded,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        });
-        if overdue_expanded {
-            for (entity_ref, name) in overdue_items {
-                rows.push(TreeRow {
-                    id: TreeNodeId::InOverdue(entity_ref),
-                    name,
-                    depth: 1,
-                    has_children: false,
-                    expanded: false,
-                    done: false,
-                    ongoing: false,
-                    overdue: true,
-                });
-            }
-        }
-
-        // 2. ongoing section (in-progress events and tasks)
-        let ongoing_id = TreeNodeId::Section(SectionKind::Ongoing);
-        let ongoing_items = self.collect_ongoing_tasks();
-        let ongoing_expanded = self.expanded.contains(&ongoing_id);
-        rows.push(TreeRow {
-            id: ongoing_id,
-            name: SectionKind::Ongoing.label().to_string(),
-            depth: 0,
-            has_children: !ongoing_items.is_empty(),
-            expanded: ongoing_expanded,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        });
-        if ongoing_expanded {
-            for (entity_ref, name) in ongoing_items {
-                rows.push(TreeRow {
-                    id: TreeNodeId::InOngoing(entity_ref),
-                    name,
-                    depth: 1,
-                    has_children: false,
-                    expanded: false,
-                    done: false,
-                    ongoing: true,
-                    overdue: false,
-                });
-            }
-        }
-
-        // 3. today section
-        let todays_id = TreeNodeId::Section(SectionKind::Todays);
-        let todays_items = self.collect_todays_items();
-        let todays_expanded = self.expanded.contains(&todays_id);
-        rows.push(TreeRow {
-            id: todays_id,
-            name: SectionKind::Todays.label().to_string(),
-            depth: 0,
-            has_children: !todays_items.is_empty(),
-            expanded: todays_expanded,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        });
-        if todays_expanded {
-            for (entity_ref, name) in todays_items {
-                rows.push(TreeRow {
-                    id: TreeNodeId::InTodays(entity_ref),
-                    name,
-                    depth: 1,
-                    has_children: false,
-                    expanded: false,
-                    done: false,
-                    ongoing: false,
-                    overdue: false,
-                });
-            }
-        }
-
-        // 3. events section
-        let events_id = TreeNodeId::Section(SectionKind::Events);
-        let events_expanded = self.expanded.contains(&events_id);
-        let mut missing_event_tasks: Vec<(EntityRef, String)> = Vec::new();
-        for event in &self.data.events {
-            if event.done {
-                continue;
-            }
-            let owner = TaskOwner::Event {
-                project_path: Vec::new(),
-                slug: event.slug.clone(),
-            };
-            collect_missing_date_tasks_in(&owner, &[], &event.tasks, &mut missing_event_tasks);
-        }
-        rows.push(TreeRow {
-            id: events_id,
-            name: SectionKind::Events.label().to_string(),
-            depth: 0,
-            has_children: !self.data.events.is_empty() || !missing_event_tasks.is_empty(),
-            expanded: events_expanded,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        });
-        if events_expanded {
-            enum EventTopItem<'a> {
-                UndatedEvent(&'a EventItem),
-                UndatedTask(EntityRef, String),
-            }
-            let mut top_undated: Vec<EventTopItem<'_>> = self
-                .data
-                .events
-                .iter()
-                .filter(|e| event_missing_start(e))
-                .map(EventTopItem::UndatedEvent)
-                .chain(
-                    missing_event_tasks
-                        .into_iter()
-                        .map(|(entity, name)| EventTopItem::UndatedTask(entity, name)),
-                )
-                .collect();
-            top_undated.sort_by(|a, b| {
-                let name_a = match a {
-                    EventTopItem::UndatedEvent(e) => e.name.as_str(),
-                    EventTopItem::UndatedTask(_, n) => n.as_str(),
-                };
-                let name_b = match b {
-                    EventTopItem::UndatedEvent(e) => e.name.as_str(),
-                    EventTopItem::UndatedTask(_, n) => n.as_str(),
-                };
-                name_a.to_lowercase().cmp(&name_b.to_lowercase())
-            });
-
-            for item in top_undated {
-                match item {
-                    EventTopItem::UndatedEvent(event) => {
-                        self.push_event_rows(&[], event, 1, &mut rows);
-                    }
-                    EventTopItem::UndatedTask(entity_ref, name) => {
-                        let ongoing = self.entity_ongoing_status(&entity_ref);
-                        rows.push(TreeRow {
-                            id: TreeNodeId::InMissingDate(entity_ref),
-                            name,
-                            depth: 1,
-                            has_children: false,
-                            expanded: false,
-                            done: false,
-                            ongoing,
-                            overdue: false,
-                        });
-                    }
-                }
-            }
-
-            for event in &self.data.events {
-                if !event_missing_start(event) {
-                    self.push_event_rows(&[], event, 1, &mut rows);
-                }
-            }
-        }
-
-        // 4. projects section
-        let projects_id = TreeNodeId::Section(SectionKind::Projects);
-        let projects_expanded = self.expanded.contains(&projects_id);
-        let mut missing_project_tasks: Vec<(EntityRef, String)> = Vec::new();
-        collect_missing_project_tasks_in(
-            &[],
-            &self.data.projects,
-            &mut missing_project_tasks,
-        );
-        missing_project_tasks.sort_by_key(|a| a.1.to_lowercase());
-        rows.push(TreeRow {
-            id: projects_id,
-            name: SectionKind::Projects.label().to_string(),
-            depth: 0,
-            has_children: !self.data.projects.is_empty() || !missing_project_tasks.is_empty(),
-            expanded: projects_expanded,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        });
-        if projects_expanded {
-            for (entity_ref, name) in missing_project_tasks {
-                let ongoing = self.entity_ongoing_status(&entity_ref);
-                rows.push(TreeRow {
-                    id: TreeNodeId::InMissingDate(entity_ref),
-                    name,
-                    depth: 1,
-                    has_children: false,
-                    expanded: false,
-                    done: false,
-                    ongoing,
-                    overdue: false,
-                });
-            }
-            for project in &self.data.projects {
-                self.push_project_rows(Vec::new(), project, 1, &mut rows);
-            }
-        }
-
-        self.rows = rows;
-        if self.rows.is_empty() {
-            self.selected_index = 0;
-            return;
-        }
-
-        if let Some(target) = previous_id {
-            if let Some(pos) = self.rows.iter().position(|r| r.id == target) {
-                self.selected_index = pos;
-                return;
-            }
-            if let Some(target_entity) = target.entity_ref()
-                && let Some(pos) = self
-                    .rows
-                    .iter()
-                    .position(|r| r.id.entity_ref() == Some(target_entity))
-            {
-                self.selected_index = pos;
-                return;
-            }
-        }
-
-        self.selected_index = self.selected_index.min(self.rows.len() - 1);
-    }
-
-    fn push_project_rows(
-        &self,
-        mut parent_path: Vec<String>,
-        project: &ProjectItem,
-        depth: usize,
-        out: &mut Vec<TreeRow>,
-    ) {
-        parent_path.push(project.slug.clone());
-        let project_id = TreeNodeId::Entity(EntityRef::Project {
-            path: parent_path.clone(),
-        });
-        let project_expanded = self.expanded.contains(&project_id);
-        out.push(TreeRow {
-            id: project_id,
-            name: project.name.clone(),
-            depth,
-            has_children: !project.projects.is_empty()
-                || !project.events.is_empty()
-                || !project.tasks.is_empty(),
-            expanded: project_expanded,
-            done: project.done,
-            ongoing: false,
-            overdue: false,
-        });
-        if project_expanded {
-            for sub in &project.projects {
-                self.push_project_rows(parent_path.clone(), sub, depth + 1, out);
-            }
-            for event in &project.events {
-                self.push_event_rows(&parent_path, event, depth + 1, out);
-            }
-            let owner = TaskOwner::Project(parent_path);
-            for task in &project.tasks {
-                self.push_task_rows(&owner, Vec::new(), task, depth + 1, out);
-            }
-        }
-    }
-
-    fn push_event_rows(
-        &self,
-        project_path: &[String],
-        event: &EventItem,
-        depth: usize,
-        out: &mut Vec<TreeRow>,
-    ) {
-        let event_id = TreeNodeId::Entity(EntityRef::Event {
-            project_path: project_path.to_vec(),
-            slug: event.slug.clone(),
-        });
-        let event_expanded = self.expanded.contains(&event_id);
-        out.push(TreeRow {
-            id: event_id,
-            name: event.name.clone(),
-            depth,
-            has_children: !event.tasks.is_empty(),
-            expanded: event_expanded,
-            done: event.done,
-            ongoing: event_is_ongoing(event, self.now),
-            overdue: false,
-        });
-        if event_expanded {
-            let owner = TaskOwner::Event {
-                project_path: project_path.to_vec(),
-                slug: event.slug.clone(),
-            };
-            for task in &event.tasks {
-                self.push_task_rows(&owner, Vec::new(), task, depth + 1, out);
-            }
-        }
-    }
-
-    fn push_task_rows(
-        &self,
-        owner: &TaskOwner,
-        mut parent_path: Vec<String>,
-        task: &TaskItem,
-        depth: usize,
-        out: &mut Vec<TreeRow>,
-    ) {
-        parent_path.push(task.slug.clone());
-        let id = TreeNodeId::Entity(EntityRef::Task {
-            owner: owner.clone(),
-            path: parent_path.clone(),
-        });
-        let expanded = self.expanded.contains(&id);
-        out.push(TreeRow {
-            id,
-            name: task.name.clone(),
-            depth,
-            has_children: !task.subtasks.is_empty(),
-            expanded,
-            done: task.done,
-            ongoing: task.ongoing,
-            overdue: !task.ongoing && task_is_overdue(task, self.now),
-        });
-        if expanded {
-            for sub in &task.subtasks {
-                self.push_task_rows(owner, parent_path.clone(), sub, depth + 1, out);
-            }
-        }
-    }
-
-    pub fn collect_todays_items(&self) -> Vec<(EntityRef, String)> {
-        let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
-        collect_matching_events_and_tasks(
-            &[],
-            &self.data.events,
-            self.now,
-            |e, now| !event_is_ongoing(e, now) && event_is_today(e, now.date()) && !event_is_overdue(e, now),
-            |e, now| effective_event_datetime(e, now.date()),
-            |t, now| !t.ongoing && task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
-            &mut items,
-        );
-        collect_matching_project_items(
-            &[],
-            &self.data.projects,
-            self.now,
-            |e, now| !event_is_ongoing(e, now) && event_is_today(e, now.date()) && !event_is_overdue(e, now),
-            |e, now| effective_event_datetime(e, now.date()),
-            |t, now| !t.ongoing && task_is_due_today(t, now.date()) && !task_is_overdue(t, now),
-            &mut items,
-        );
-        items.sort_by(|a, b| cmp_by_date_to_today(a.0, &a.2, b.0, &b.2, self.today));
-        items
-            .into_iter()
-            .map(|(_, entity, name)| (entity, name))
-            .collect()
-    }
-
-    pub fn collect_ongoing_tasks(&self) -> Vec<(EntityRef, String)> {
-        let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
-        collect_matching_events_and_tasks(
-            &[],
-            &self.data.events,
-            self.now,
-            |e, now| event_is_ongoing(e, now),
-            |e, _| overdue_event_datetime(e),
-            |t, _| task_is_ongoing(t),
-            &mut items,
-        );
-        collect_matching_project_items(
-            &[],
-            &self.data.projects,
-            self.now,
-            |e, now| event_is_ongoing(e, now),
-            |e, _| overdue_event_datetime(e),
-            |t, _| task_is_ongoing(t),
-            &mut items,
-        );
-        items.sort_by(|a, b| cmp_overdue_items(a.0, &a.2, b.0, &b.2));
-        items
-            .into_iter()
-            .map(|(_, entity, name)| (entity, name))
-            .collect()
-    }
-
-    pub fn collect_overdue_tasks(&self) -> Vec<(EntityRef, String)> {
-        let mut items: Vec<(Option<NaiveDateTime>, EntityRef, String)> = Vec::new();
-        collect_matching_events_and_tasks(
-            &[],
-            &self.data.events,
-            self.now,
-            |e, now| !event_is_ongoing(e, now) && event_is_overdue(e, now),
-            |e, _| overdue_event_datetime(e),
-            |t, now| !t.ongoing && task_is_overdue(t, now),
-            &mut items,
-        );
-        collect_matching_project_items(
-            &[],
-            &self.data.projects,
-            self.now,
-            |e, now| !event_is_ongoing(e, now) && event_is_overdue(e, now),
-            |e, _| overdue_event_datetime(e),
-            |t, now| !t.ongoing && task_is_overdue(t, now),
-            &mut items,
-        );
-        items.sort_by(|a, b| cmp_overdue_items(a.0, &a.2, b.0, &b.2));
-        items
-            .into_iter()
-            .map(|(_, entity, name)| (entity, name))
-            .collect()
     }
 
     pub fn reload_from_disk(&mut self, preferred_selection: Option<TreeNodeId>) -> Result<()> {
@@ -1176,187 +773,6 @@ impl AppState {
             || cmd.eq_ignore_ascii_case("/task")
     }
 
-    /// Resolves a sequence of project path segments (matching `slug` or `name` case-insensitively)
-    /// against `self.data.projects`, returning canonical slugs if every segment exists.
-    fn resolve_project_path(&self, segments: &[&str]) -> Option<Vec<String>> {
-        let mut current: &[ProjectItem] = &self.data.projects;
-        let mut resolved = Vec::with_capacity(segments.len());
-        for seg in segments {
-            let found = current
-                .iter()
-                .find(|p| p.slug.eq_ignore_ascii_case(seg) || p.name.eq_ignore_ascii_case(seg))?;
-            resolved.push(found.slug.clone());
-            current = &found.projects;
-        }
-        Some(resolved)
-    }
-
-    /// Returns the base project path for `/project <name>` or `/event <name>` when no `/`
-    /// path separator is given: the selected project itself, or the owning project if a
-    /// project event or project task/subtask is selected (including via `Today` or
-    /// missing-date symlinks). Otherwise returns root (`Vec::new()`).
-    fn current_project_scope(&self) -> Vec<String> {
-        match self.selected_row().map(|r| &r.id) {
-            Some(
-                TreeNodeId::Entity(EntityRef::Project { path })
-                | TreeNodeId::InTodays(EntityRef::Project { path })
-                | TreeNodeId::Entity(EntityRef::Event {
-                    project_path: path, ..
-                })
-                | TreeNodeId::InTodays(EntityRef::Event {
-                    project_path: path, ..
-                })
-                | TreeNodeId::InMissingDate(EntityRef::Event {
-                    project_path: path, ..
-                })
-                | TreeNodeId::Entity(EntityRef::Task {
-                    owner: TaskOwner::Project(path),
-                    ..
-                })
-                | TreeNodeId::InTodays(EntityRef::Task {
-                    owner: TaskOwner::Project(path),
-                    ..
-                })
-                | TreeNodeId::InMissingDate(EntityRef::Task {
-                    owner: TaskOwner::Project(path),
-                    ..
-                })
-                | TreeNodeId::Entity(EntityRef::Task {
-                    owner: TaskOwner::Event {
-                        project_path: path, ..
-                    },
-                    ..
-                })
-                | TreeNodeId::InTodays(EntityRef::Task {
-                    owner: TaskOwner::Event {
-                        project_path: path, ..
-                    },
-                    ..
-                })
-                | TreeNodeId::InMissingDate(EntityRef::Task {
-                    owner: TaskOwner::Event {
-                        project_path: path, ..
-                    },
-                    ..
-                }),
-            ) => path.clone(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Returns the base `(TaskOwner, task_path, due_today)` scope for `/task` based on the
-    /// currently selected tree row. For `Today` header, points at `inbox` (even if not yet on disk).
-    fn current_task_scope(&self) -> Option<(TaskOwner, Vec<String>, bool)> {
-        match self.selected_row().map(|r| &r.id) {
-            Some(TreeNodeId::Section(SectionKind::Todays)) => {
-                Some((TaskOwner::Project(vec!["inbox".to_string()]), Vec::new(), true))
-            }
-            Some(TreeNodeId::InTodays(entity)) => match entity {
-                EntityRef::Event { project_path, slug } => Some((
-                    TaskOwner::Event {
-                        project_path: project_path.clone(),
-                        slug: slug.clone(),
-                    },
-                    Vec::new(),
-                    true,
-                )),
-                EntityRef::Project { path } => {
-                    Some((TaskOwner::Project(path.clone()), Vec::new(), true))
-                }
-                EntityRef::Task { owner, path } => Some((owner.clone(), path.clone(), true)),
-            },
-            Some(TreeNodeId::Entity(entity) | TreeNodeId::InMissingDate(entity)) => match entity {
-                EntityRef::Event { project_path, slug } => Some((
-                    TaskOwner::Event {
-                        project_path: project_path.clone(),
-                        slug: slug.clone(),
-                    },
-                    Vec::new(),
-                    false,
-                )),
-                EntityRef::Project { path } => {
-                    Some((TaskOwner::Project(path.clone()), Vec::new(), false))
-                }
-                EntityRef::Task { owner, path } => Some((owner.clone(), path.clone(), false)),
-            },
-            _ => None,
-        }
-    }
-
-    /// Walks `segments` starting from global root (`projects` + `events`) for `/task`.
-    /// Level 0 matches a top-level project (preferred) or event.
-    /// Once inside a project (with empty `task_path`), segments traverse nested sub-projects,
-    /// project-nested events, or direct tasks. Once inside a task or event, segments traverse tasks/subtasks only.
-    fn resolve_task_path_from_root(&self, segments: &[&str]) -> Option<(TaskOwner, Vec<String>)> {
-        let (&first, rest) = segments.split_first()?;
-        let mut cur_owner = if let Some(proj) = self
-            .data
-            .projects
-            .iter()
-            .find(|p| p.slug.eq_ignore_ascii_case(first) || p.name.eq_ignore_ascii_case(first))
-        {
-            TaskOwner::Project(vec![proj.slug.clone()])
-        } else if let Some(ev) = self
-            .data
-            .events
-            .iter()
-            .find(|e| e.slug.eq_ignore_ascii_case(first) || e.name.eq_ignore_ascii_case(first))
-        {
-            TaskOwner::Event {
-                project_path: Vec::new(),
-                slug: ev.slug.clone(),
-            }
-        } else {
-            return None;
-        };
-        let mut cur_task_path: Vec<String> = Vec::new();
-
-        for seg in rest {
-            if cur_task_path.is_empty() {
-                match &cur_owner {
-                    TaskOwner::Project(proj_path) => {
-                        let proj = self.find_project(proj_path)?;
-                        if let Some(sub) = proj.projects.iter().find(|p| {
-                            p.slug.eq_ignore_ascii_case(seg) || p.name.eq_ignore_ascii_case(seg)
-                        }) {
-                            let mut next = proj_path.clone();
-                            next.push(sub.slug.clone());
-                            cur_owner = TaskOwner::Project(next);
-                        } else if let Some(ev) = proj.events.iter().find(|e| {
-                            e.slug.eq_ignore_ascii_case(seg) || e.name.eq_ignore_ascii_case(seg)
-                        }) {
-                            cur_owner = TaskOwner::Event {
-                                project_path: proj_path.clone(),
-                                slug: ev.slug.clone(),
-                            };
-                        } else if let Some(task) = proj.tasks.iter().find(|t| {
-                            t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
-                        }) {
-                            cur_task_path.push(task.slug.clone());
-                        } else {
-                            return None;
-                        }
-                    }
-                    TaskOwner::Event { project_path, slug } => {
-                        let ev = self.find_event(project_path, slug)?;
-                        let task = ev.tasks.iter().find(|t| {
-                            t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
-                        })?;
-                        cur_task_path.push(task.slug.clone());
-                    }
-                }
-            } else {
-                let task = self.find_task(&cur_owner, &cur_task_path)?;
-                let sub = task.subtasks.iter().find(|t| {
-                    t.slug.eq_ignore_ascii_case(seg) || t.name.eq_ignore_ascii_case(seg)
-                })?;
-                cur_task_path.push(sub.slug.clone());
-            }
-        }
-
-        Some((cur_owner, cur_task_path))
-    }
-
     /// Returns `(replace_start_byte, leaf_prefix, matching_names)` for single-level
     /// shell-style path completion on the active comma-separated segment of `/project <path>`
     /// or `/task <path>`. For `/task`, completion always starts from global root
@@ -1402,14 +818,8 @@ impl AppState {
         };
 
         let mut matches: Vec<String> = if is_project || is_event {
-            let mut children: &[ProjectItem] = &self.data.projects;
-            for parent in &parent_segments {
-                let found = children.iter().find(|p| {
-                    p.slug.eq_ignore_ascii_case(parent) || p.name.eq_ignore_ascii_case(parent)
-                })?;
-                children = &found.projects;
-            }
-            children
+            let path = self.resolve_project_path(&parent_segments)?;
+            self.projects_at(&path)
                 .iter()
                 .filter(|p| !p.done && matches_leaf(&p.name, &p.slug))
                 .map(|p| p.name.clone())
@@ -1487,7 +897,8 @@ impl AppState {
         };
         match &row.id {
             TreeNodeId::Section(kind) => {
-                let text_widget = crate::ui::markdown::section_summary_text(*kind, self);
+                let text_widget =
+                    crate::ui::markdown::section_summary_text(*kind, row.summary, self);
                 let plain = text_widget
                     .lines
                     .iter()
@@ -1797,266 +1208,9 @@ impl AppState {
         };
 
         match parsed {
-            ParsedCommand::Project(entries) => {
-                if let Some(section) = self.restricted_creation_section() {
-                    self.set_status(
-                        format!("Cannot create projects, events, or tasks in {section}"),
-                        true,
-                    );
-                    return;
-                }
-                let mut resolved_targets = Vec::with_capacity(entries.len());
-                let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
-                for entry in &entries {
-                    let entry = entry.trim();
-                    let (parent_path, leaf_name) = if let Some((parent_str, leaf_raw)) =
-                        entry.rsplit_once('/')
-                    {
-                        let leaf = leaf_raw.trim();
-                        if leaf.is_empty() {
-                            self.set_status("Project name cannot be empty", true);
-                            return;
-                        }
-                        let parent_segs: Vec<&str> = parent_str
-                            .split('/')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        let Some(path) = self.resolve_project_path(&parent_segs) else {
-                            self.set_status(
-                                format!("Parent project \"{}\" not found", parent_str.trim()),
-                                true,
-                            );
-                            return;
-                        };
-                        (path, leaf.to_string())
-                    } else {
-                        (self.current_project_scope(), entry.to_string())
-                    };
-                    let slug = slugify(&leaf_name);
-                    if self.project_sibling_exists(&parent_path, &leaf_name, None)
-                        || !seen.insert((parent_path.clone(), slug))
-                    {
-                        self.set_status(
-                            format!("Project \"{leaf_name}\" already exists here"),
-                            true,
-                        );
-                        return;
-                    }
-                    resolved_targets.push((parent_path, leaf_name));
-                }
-
-                let mut created = Vec::with_capacity(resolved_targets.len());
-                for (parent_path, leaf_name) in &resolved_targets {
-                    match self.storage.create_project_in(parent_path, leaf_name) {
-                        Ok(entity) => {
-                            self.expanded
-                                .insert(TreeNodeId::Section(SectionKind::Projects));
-                            if let EntityRef::Project { path } = &entity {
-                                for len in 1..=path.len() {
-                                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                                        path: path[..len].to_vec(),
-                                    }));
-                                }
-                            }
-                            created.push(entity);
-                        }
-                        Err(err) => {
-                            if let Some(last) = created.last() {
-                                let _ = self.reload_from_disk(Some(TreeNodeId::Entity(last.clone())));
-                            }
-                            self.set_status(err.to_string(), true);
-                            return;
-                        }
-                    }
-                }
-
-                let Some(last) = created.last() else {
-                    return;
-                };
-                if let Err(err) = self.reload_from_disk(Some(TreeNodeId::Entity(last.clone()))) {
-                    self.set_status(format!("Created project, reload failed: {err}"), true);
-                    return;
-                }
-                self.panel_mode = PanelMode::Hidden;
-                self.mode = AppMode::Normal;
-                self.sync.notify_local_change();
-                if entries.len() == 1 {
-                    self.set_status(format!("Created project \"{}\"", entries[0]), false);
-                } else {
-                    self.set_status(format!("Created {} projects", entries.len()), false);
-                }
-            }
-            ParsedCommand::Event(entries) => {
-                if let Some(section) = self.restricted_creation_section() {
-                    self.set_status(
-                        format!("Cannot create projects, events, or tasks in {section}"),
-                        true,
-                    );
-                    return;
-                }
-                let mut resolved_targets = Vec::with_capacity(entries.len());
-                let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
-                for entry in &entries {
-                    let entry = entry.trim();
-                    let (project_path, leaf_name) = if let Some((parent_str, leaf_raw)) =
-                        entry.rsplit_once('/')
-                    {
-                        let leaf = leaf_raw.trim();
-                        if leaf.is_empty() {
-                            self.set_status("Event name cannot be empty", true);
-                            return;
-                        }
-                        let parent_segs: Vec<&str> = parent_str
-                            .split('/')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        let Some(path) = self.resolve_project_path(&parent_segs) else {
-                            self.set_status(
-                                format!("Parent project \"{}\" not found", parent_str.trim()),
-                                true,
-                            );
-                            return;
-                        };
-                        (path, leaf.to_string())
-                    } else {
-                        (self.current_project_scope(), entry.to_string())
-                    };
-                    let slug = slugify(&leaf_name);
-                    if self.event_sibling_exists(&project_path, &leaf_name, None)
-                        || !seen.insert((project_path.clone(), slug))
-                    {
-                        self.set_status(
-                            format!("Event \"{leaf_name}\" already exists here"),
-                            true,
-                        );
-                        return;
-                    }
-                    resolved_targets.push((project_path, leaf_name));
-                }
-
-                let mut created = Vec::with_capacity(resolved_targets.len());
-                for (project_path, leaf_name) in &resolved_targets {
-                    match self.storage.create_event_in(project_path, leaf_name) {
-                        Ok(entity) => {
-                            if project_path.is_empty() {
-                                self.expanded
-                                    .insert(TreeNodeId::Section(SectionKind::Events));
-                            } else {
-                                self.expanded
-                                    .insert(TreeNodeId::Section(SectionKind::Projects));
-                                for len in 1..=project_path.len() {
-                                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                                        path: project_path[..len].to_vec(),
-                                    }));
-                                }
-                            }
-                            created.push(entity);
-                        }
-                        Err(err) => {
-                            if let Some(last) = created.last() {
-                                let _ =
-                                    self.reload_from_disk(Some(TreeNodeId::Entity(last.clone())));
-                            }
-                            self.set_status(err.to_string(), true);
-                            return;
-                        }
-                    }
-                }
-
-                let Some(last) = created.last() else {
-                    return;
-                };
-                if let Err(err) = self.reload_from_disk(Some(TreeNodeId::Entity(last.clone()))) {
-                    self.set_status(format!("Created event, reload failed: {err}"), true);
-                    return;
-                }
-                self.panel_mode = PanelMode::Hidden;
-                self.mode = AppMode::Normal;
-                self.sync.notify_local_change();
-                if entries.len() == 1 {
-                    self.set_status(format!("Created event \"{}\"", entries[0]), false);
-                } else {
-                    self.set_status(format!("Created {} events", entries.len()), false);
-                }
-            }
-            ParsedCommand::Task(entries) => {
-                if let Some(section) = self.restricted_creation_section() {
-                    self.set_status(
-                        format!("Cannot create projects, events, or tasks in {section}"),
-                        true,
-                    );
-                    return;
-                }
-                let today_str = self.today.format("%Y-%m-%d").to_string();
-                let is_today_header = matches!(
-                    self.selected_row().map(|r| &r.id),
-                    Some(TreeNodeId::Section(SectionKind::Todays))
-                );
-
-                let mut resolved_targets = Vec::with_capacity(entries.len());
-                let mut seen: HashSet<(TaskOwner, Vec<String>, String)> = HashSet::new();
-                let mut needs_inbox = false;
-                for entry in &entries {
-                    let entry = entry.trim();
-                    let target = if let Some((parent_str, leaf_raw)) = entry.rsplit_once('/') {
-                        let leaf = leaf_raw.trim();
-                        if leaf.is_empty() {
-                            self.set_status("Task name cannot be empty", true);
-                            return;
-                        }
-                        let parent_segs: Vec<&str> = parent_str
-                            .split('/')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        let Some((owner, path)) = self.resolve_task_path_from_root(&parent_segs)
-                        else {
-                            self.set_status(
-                                format!("Parent \"{}\" not found", parent_str.trim()),
-                                true,
-                            );
-                            return;
-                        };
-                        (owner, path, leaf.to_string(), None, false)
-                    } else {
-                        let Some((base_owner, base_task_path, in_todays)) =
-                            self.current_task_scope()
-                        else {
-                            self.set_status("Select Today, an event, project, or task first", true);
-                            return;
-                        };
-                        if is_today_header {
-                            needs_inbox = true;
-                        }
-                        let due = if in_todays {
-                            Some(today_str.clone())
-                        } else {
-                            None
-                        };
-                        (base_owner, base_task_path, entry.to_string(), due, in_todays)
-                    };
-                    let slug = slugify(&target.2);
-                    if self.task_sibling_exists(&target.0, &target.1, &target.2, None)
-                        || !seen.insert((target.0.clone(), target.1.clone(), slug))
-                    {
-                        self.set_status(
-                            format!("Task \"{}\" already exists here", target.2),
-                            true,
-                        );
-                        return;
-                    }
-                    resolved_targets.push(target);
-                }
-
-                if needs_inbox && let Err(err) = self.storage.ensure_project("inbox", "Inbox") {
-                    self.set_status(format!("Failed to prepare Inbox: {err}"), true);
-                    return;
-                }
-
-                self.create_task_targets(&resolved_targets, &entries);
-            }
+            ParsedCommand::Project(entries) => self.create_batch(CreateKind::Project, &entries),
+            ParsedCommand::Event(entries) => self.create_batch(CreateKind::Event, &entries),
+            ParsedCommand::Task(entries) => self.create_batch(CreateKind::Task, &entries),
             ParsedCommand::Details => {
                 if self.selected_row().is_none() {
                     self.set_status("No item selected", true);
@@ -2182,223 +1336,6 @@ impl AppState {
         }
     }
 
-    fn restricted_creation_section(&self) -> Option<&'static str> {
-        match self.selected_row().map(|r| &r.id) {
-            Some(TreeNodeId::Section(SectionKind::Overdue) | TreeNodeId::InOverdue(_)) => {
-                Some("Overdue")
-            }
-            Some(TreeNodeId::Section(SectionKind::Ongoing) | TreeNodeId::InOngoing(_)) => {
-                Some("Ongoing")
-            }
-            _ => None,
-        }
-    }
-
-    fn entity_ongoing_status(&self, entity: &EntityRef) -> bool {
-        match entity {
-            EntityRef::Event { project_path, slug } => self
-                .find_event(project_path, slug)
-                .is_some_and(|e| event_is_ongoing(e, self.now)),
-            EntityRef::Task { owner, path } => {
-                self.find_task(owner, path).is_some_and(task_is_ongoing)
-            }
-            EntityRef::Project { .. } => false,
-        }
-    }
-
-    fn projects_at(&self, parent_path: &[String]) -> &[ProjectItem] {
-        if parent_path.is_empty() {
-            &self.data.projects
-        } else {
-            self.find_project(parent_path)
-                .map(|p| p.projects.as_slice())
-                .unwrap_or(&[])
-        }
-    }
-
-    fn tasks_at(&self, owner: &TaskOwner, parent_path: &[String]) -> &[TaskItem] {
-        if parent_path.is_empty() {
-            match owner {
-                TaskOwner::Event { project_path, slug } => self
-                    .find_event(project_path, slug)
-                    .map(|e| e.tasks.as_slice())
-                    .unwrap_or(&[]),
-                TaskOwner::Project(path) => self
-                    .find_project(path)
-                    .map(|p| p.tasks.as_slice())
-                    .unwrap_or(&[]),
-            }
-        } else {
-            self.find_task(owner, parent_path)
-                .map(|t| t.subtasks.as_slice())
-                .unwrap_or(&[])
-        }
-    }
-
-    fn event_sibling_exists(
-        &self,
-        project_path: &[String],
-        name: &str,
-        exclude_slug: Option<&str>,
-    ) -> bool {
-        let slug = slugify(name);
-        self.events_at(project_path).iter().any(|e| {
-            exclude_slug != Some(e.slug.as_str())
-                && (e.slug == slug || e.name.eq_ignore_ascii_case(name))
-        })
-    }
-
-    fn project_sibling_exists(
-        &self,
-        parent_path: &[String],
-        name: &str,
-        exclude_slug: Option<&str>,
-    ) -> bool {
-        let slug = slugify(name);
-        self.projects_at(parent_path).iter().any(|p| {
-            exclude_slug != Some(p.slug.as_str())
-                && (p.slug == slug || p.name.eq_ignore_ascii_case(name))
-        })
-    }
-
-    fn task_sibling_exists(
-        &self,
-        owner: &TaskOwner,
-        parent_path: &[String],
-        name: &str,
-        exclude_slug: Option<&str>,
-    ) -> bool {
-        let slug = slugify(name);
-        self.tasks_at(owner, parent_path).iter().any(|t| {
-            exclude_slug != Some(t.slug.as_str())
-                && (t.slug == slug || t.name.eq_ignore_ascii_case(name))
-        })
-    }
-
-    fn duplicate_sibling_error_for_entity(&self, entity: &EntityRef, new_name: &str) -> Option<String> {
-        let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return None;
-        }
-        match entity {
-            EntityRef::Event { project_path, slug }
-                if self.event_sibling_exists(project_path, new_name, Some(slug)) =>
-            {
-                Some(format!("Event \"{new_name}\" already exists here"))
-            }
-            EntityRef::Project { path } if !path.is_empty() => {
-                let parent = &path[..path.len() - 1];
-                let own_slug = path.last().map(String::as_str);
-                if self.project_sibling_exists(parent, new_name, own_slug) {
-                    Some(format!("Project \"{new_name}\" already exists here"))
-                } else {
-                    None
-                }
-            }
-            EntityRef::Task { owner, path } if !path.is_empty() => {
-                let parent = &path[..path.len() - 1];
-                let own_slug = path.last().map(String::as_str);
-                if self.task_sibling_exists(owner, parent, new_name, own_slug) {
-                    Some(format!("Task \"{new_name}\" already exists here"))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn create_task_targets(
-        &mut self,
-        targets: &[(TaskOwner, Vec<String>, String, Option<String>, bool)],
-        display_entries: &[String],
-    ) {
-        let mut created: Vec<(EntityRef, bool)> = Vec::with_capacity(targets.len());
-        for (owner, parent_path, name, due, select_in_todays) in targets {
-            match self
-                .storage
-                .create_task_with_due(owner, parent_path, name, due.as_deref())
-            {
-                Ok(entity) => {
-                    if *select_in_todays {
-                        self.expanded
-                            .insert(TreeNodeId::Section(SectionKind::Todays));
-                    }
-                    match owner {
-                        TaskOwner::Event { project_path, slug } => {
-                            if project_path.is_empty() {
-                                self.expanded
-                                    .insert(TreeNodeId::Section(SectionKind::Events));
-                            } else {
-                                self.expanded
-                                    .insert(TreeNodeId::Section(SectionKind::Projects));
-                                for len in 1..=project_path.len() {
-                                    self.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
-                                        path: project_path[..len].to_vec(),
-                                    }));
-                                }
-                            }
-                            self.expanded.insert(TreeNodeId::Entity(EntityRef::Event {
-                                project_path: project_path.clone(),
-                                slug: slug.clone(),
-                            }));
-                        }
-                        TaskOwner::Project(proj_path) => {
-                            self.expanded
-                                .insert(TreeNodeId::Section(SectionKind::Projects));
-                            for len in 1..=proj_path.len() {
-                                self.expanded
-                                    .insert(TreeNodeId::Entity(EntityRef::Project {
-                                        path: proj_path[..len].to_vec(),
-                                    }));
-                            }
-                        }
-                    }
-                    for len in 1..=parent_path.len() {
-                        self.expanded.insert(TreeNodeId::Entity(EntityRef::Task {
-                            owner: owner.clone(),
-                            path: parent_path[..len].to_vec(),
-                        }));
-                    }
-                    created.push((entity, *select_in_todays));
-                }
-                Err(err) => {
-                    if let Some((last, in_todays)) = created.last() {
-                        let node = if *in_todays {
-                            TreeNodeId::InTodays(last.clone())
-                        } else {
-                            TreeNodeId::Entity(last.clone())
-                        };
-                        let _ = self.reload_from_disk(Some(node));
-                    }
-                    self.set_status(err.to_string(), true);
-                    return;
-                }
-            }
-        }
-
-        let Some((last, in_todays)) = created.last() else {
-            return;
-        };
-        let target_node = if *in_todays {
-            TreeNodeId::InTodays(last.clone())
-        } else {
-            TreeNodeId::Entity(last.clone())
-        };
-        if let Err(err) = self.reload_from_disk(Some(target_node)) {
-            self.set_status(format!("Created task, reload failed: {err}"), true);
-            return;
-        }
-        self.panel_mode = PanelMode::Hidden;
-        self.mode = AppMode::Normal;
-        self.sync.notify_local_change();
-        if display_entries.len() == 1 {
-            self.set_status(format!("Created task \"{}\"", display_entries[0]), false);
-        } else {
-            self.set_status(format!("Created {} tasks", display_entries.len()), false);
-        }
-    }
-
     /// Spawns the configured `$EDITOR` (default `vim`) inside the right-hand panel.
     pub fn start_embedded_editor(
         &mut self,
@@ -2441,6 +1378,7 @@ impl AppState {
                 let (fields, _) = parse_frontmatter(&current);
                 let dup_err = fields
                     .iter()
+                    .rev()
                     .find(|(k, _)| k.eq_ignore_ascii_case("name"))
                     .and_then(|(_, new_name)| {
                         self.duplicate_sibling_error_for_entity(&entity, new_name)
@@ -2452,7 +1390,10 @@ impl AppState {
                     self.set_status(format!("Duplicate name (will revert on exit): {err}"), true);
                 } else {
                     let preferred = self.selected_row().map(|r| r.id.clone());
-                    let _ = self.reload_from_disk(preferred);
+                    if let Err(err) = self.reload_from_disk(preferred) {
+                        self.set_status(format!("Saved, reload failed: {err}"), true);
+                        return;
+                    }
                     self.sync.notify_local_change();
                     self.set_status("Reloaded saved changes", false);
                 }
@@ -2479,7 +1420,7 @@ impl AppState {
     }
 
     /// Reconciles disk state after external `$EDITOR` exits for `/edit`.
-    /// Validates duplicate sibling `name:` changes (reverting to `original` on conflict),
+    /// Restores only a conflicting name, keeping notes and other saved changes,
     /// reloads the tree, and triggers auto-sync only when file content changed.
     pub fn finish_external_edit(
         &mut self,
@@ -2496,13 +1437,26 @@ impl AppState {
             let (fields, _) = parse_frontmatter(content);
             if let Some((_, new_name)) = fields
                 .iter()
+                .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case("name"))
                 && let Some(err) = self.duplicate_sibling_error_for_entity(&entity, new_name)
             {
-                if let Some(orig) = original.as_deref() {
-                    let _ = self.storage.save_markdown(&path, orig);
+                // The hierarchy tracks the last accepted save, which can be newer
+                // than the document that was opened at the start of the session.
+                let Some((valid_name, _)) = self.entity_details(&entity) else {
+                    self.set_status(format!("Cannot restore previous name: {err}"), true);
+                    return;
+                };
+                let restored = set_frontmatter_field(content, "name", valid_name);
+                if let Err(error) = self.storage.save_markdown(&path, &restored) {
+                    self.set_status(format!("Failed to restore name: {error}"), true);
+                    return;
                 }
-                self.raw_markdown_cache.borrow_mut().take();
+                self.sync.notify_local_change();
+                if let Err(error) = self.reload_from_disk(None) {
+                    self.set_status(format!("Name restored, reload failed: {error}"), true);
+                    return;
+                }
                 self.set_status(format!("Rename reverted: {err}"), true);
                 return;
             }
@@ -2534,7 +1488,7 @@ impl AppState {
 
     fn handle_confirm_delete_key(&mut self, key: KeyEvent, target: EntityRef, label: String) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
                 if let Err(err) = self.storage.delete_entity(&target) {
                     self.set_status(format!("Delete failed: {err}"), true);
                     self.mode = self.focus_mode();
@@ -2554,7 +1508,7 @@ impl AppState {
                 self.panel_mode = PanelMode::Hidden;
                 self.mode = AppMode::Normal;
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
                 self.mode = self.focus_mode();
                 self.set_status("Delete cancelled", false);
             }
@@ -2724,169 +1678,6 @@ fn collect_fuzzy_task_matches(
     }
 }
 
-fn collect_missing_project_tasks_in(
-    parent_path: &[String],
-    projects: &[ProjectItem],
-    out: &mut Vec<(EntityRef, String)>,
-) {
-    for project in projects {
-        if project.done {
-            continue;
-        }
-        let mut path = parent_path.to_vec();
-        path.push(project.slug.clone());
-        collect_missing_project_tasks_in(&path, &project.projects, out);
-        for event in &project.events {
-            if event.done {
-                continue;
-            }
-            if event_missing_start(event) {
-                out.push((
-                    EntityRef::Event {
-                        project_path: path.clone(),
-                        slug: event.slug.clone(),
-                    },
-                    event.name.clone(),
-                ));
-            }
-            let ev_owner = TaskOwner::Event {
-                project_path: path.clone(),
-                slug: event.slug.clone(),
-            };
-            collect_missing_date_tasks_in(&ev_owner, &[], &event.tasks, out);
-        }
-        let owner = TaskOwner::Project(path);
-        collect_missing_date_tasks_in(&owner, &[], &project.tasks, out);
-    }
-}
-
-fn collect_matching_events_and_tasks(
-    project_path: &[String],
-    events: &[EventItem],
-    now: NaiveDateTime,
-    event_predicate: fn(&EventItem, NaiveDateTime) -> bool,
-    event_sort_dt: fn(&EventItem, NaiveDateTime) -> Option<NaiveDateTime>,
-    task_predicate: fn(&TaskItem, NaiveDateTime) -> bool,
-    out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
-) {
-    for event in events {
-        if event.done {
-            continue;
-        }
-        if event_predicate(event, now) {
-            out.push((
-                event_sort_dt(event, now),
-                EntityRef::Event {
-                    project_path: project_path.to_vec(),
-                    slug: event.slug.clone(),
-                },
-                event.name.clone(),
-            ));
-        }
-        let owner = TaskOwner::Event {
-            project_path: project_path.to_vec(),
-            slug: event.slug.clone(),
-        };
-        for task in &event.tasks {
-            collect_matching_tasks(&owner, Vec::new(), task, now, task_predicate, out);
-        }
-    }
-}
-
-fn collect_matching_project_items(
-    parent_path: &[String],
-    projects: &[ProjectItem],
-    now: NaiveDateTime,
-    event_predicate: fn(&EventItem, NaiveDateTime) -> bool,
-    event_sort_dt: fn(&EventItem, NaiveDateTime) -> Option<NaiveDateTime>,
-    task_predicate: fn(&TaskItem, NaiveDateTime) -> bool,
-    out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
-) {
-    for project in projects {
-        if project.done {
-            continue;
-        }
-        let mut path = parent_path.to_vec();
-        path.push(project.slug.clone());
-        collect_matching_project_items(
-            &path,
-            &project.projects,
-            now,
-            event_predicate,
-            event_sort_dt,
-            task_predicate,
-            out,
-        );
-        collect_matching_events_and_tasks(
-            &path,
-            &project.events,
-            now,
-            event_predicate,
-            event_sort_dt,
-            task_predicate,
-            out,
-        );
-        let owner = TaskOwner::Project(path);
-        for task in &project.tasks {
-            collect_matching_tasks(&owner, Vec::new(), task, now, task_predicate, out);
-        }
-    }
-}
-
-fn collect_missing_date_tasks_in(
-    owner: &TaskOwner,
-    parent_path: &[String],
-    tasks: &[TaskItem],
-    out: &mut Vec<(EntityRef, String)>,
-) {
-    for task in tasks {
-        if task.done {
-            continue;
-        }
-        let mut path = parent_path.to_vec();
-        path.push(task.slug.clone());
-        if task_missing_due(task) {
-            out.push((
-                EntityRef::Task {
-                    owner: owner.clone(),
-                    path: path.clone(),
-                },
-                task.name.clone(),
-            ));
-        }
-        collect_missing_date_tasks_in(owner, &path, &task.subtasks, out);
-    }
-}
-
-fn collect_matching_tasks<F>(
-    owner: &TaskOwner,
-    mut parent_path: Vec<String>,
-    task: &TaskItem,
-    now: NaiveDateTime,
-    predicate: F,
-    out: &mut Vec<(Option<NaiveDateTime>, EntityRef, String)>,
-) where
-    F: Fn(&TaskItem, NaiveDateTime) -> bool + Copy,
-{
-    if task.done {
-        return;
-    }
-    parent_path.push(task.slug.clone());
-    if predicate(task, now) {
-        out.push((
-            parse_datetime_prefix(&task.due),
-            EntityRef::Task {
-                owner: owner.clone(),
-                path: parent_path.clone(),
-            },
-            task.name.clone(),
-        ));
-    }
-    for sub in &task.subtasks {
-        collect_matching_tasks(owner, parent_path.clone(), sub, now, predicate, out);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2979,7 +1770,7 @@ mod tests {
         let (entity, path) = app.pending_edit.take().expect("expected pending_edit");
         assert_eq!(app.mode, AppMode::Normal);
         let original = fs::read_to_string(&path).unwrap();
-        let updated = original.replace("due:\n", "due: 2026-12-17\n");
+        let updated = original.replace("due: 2026-12-17\n", "due: 2026-12-17 10:00\n");
         fs::write(&path, &updated).unwrap();
         app.finish_external_edit(entity, path, Some(original), None);
         assert_eq!(app.mode, AppMode::Normal);
@@ -3248,7 +2039,7 @@ mod tests {
         app.execute_command_line("/edit");
         let (entity, path) = app.pending_edit.take().expect("expected pending_edit");
         let original = fs::read_to_string(&path).unwrap();
-        let updated = original.replace("due:\n", "due: 2026-12-17 10:00\n");
+        let updated = original.replace("due: 2026-12-17\n", "due: 2026-12-17 10:00\n");
         fs::write(&path, &updated).unwrap();
         app.finish_external_edit(entity, path, Some(original), None);
 
@@ -3975,12 +2766,28 @@ mod tests {
         app.execute_command_line("/project Parent/Child A, Parent/Child B");
         assert_eq!(app.target_breadcrumb(), "projects > Parent > Child B");
 
-        // Create task inside Child B -> undated symlink appears at root of `projects`
-        app.execute_command_line("/task Sub Undated");
+        // Create task inside Child B -> defaults to due=today (2026-12-17), not missing-date
+        app.execute_command_line("/task Sub Default Due");
         assert_eq!(
             app.target_breadcrumb(),
-            "projects > Parent > Child B > Sub Undated"
+            "projects > Parent > Child B > Sub Default Due"
         );
+        let child_b_owner = TaskOwner::Project(vec!["parent".to_string(), "child-b".to_string()]);
+        let created_sub = app
+            .find_task(&child_b_owner, &["sub-default-due".to_string()])
+            .unwrap();
+        assert_eq!(created_sub.due, "2026-12-17");
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InMissingDate(_)) && r.name == "Sub Default Due")
+        );
+
+        // Explicitly undated task via storage still appears as root missing-date symlink
+        app.storage
+            .create_task(&child_b_owner, &[], "Sub Undated")
+            .unwrap();
+        app.reload_from_disk(None).unwrap();
         assert!(app.rows.iter().any(|r| {
             matches!(r.id, TreeNodeId::InMissingDate(_))
                 && r.depth == 1
@@ -4016,18 +2823,23 @@ mod tests {
             panic!("expected task");
         };
         let _ = (t_today, t_late);
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Todays));
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Overdue));
         app.reload_from_disk(None).unwrap();
-
-        let today_names: Vec<String> = app
-            .collect_todays_items()
-            .into_iter()
-            .map(|(_, n)| n)
+        let today_names: Vec<_> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InTodays(_)))
+            .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(today_names, vec!["GC Today"]);
-        let overdue_names: Vec<String> = app
-            .collect_overdue_tasks()
-            .into_iter()
-            .map(|(_, n)| n)
+        assert_eq!(today_names, vec!["GC Today", "Sub Default Due"]);
+        let overdue_names: Vec<_> = app
+            .rows
+            .iter()
+            .filter(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+            .map(|r| r.name.as_str())
             .collect();
         assert_eq!(overdue_names, vec!["GC Overdue"]);
 
@@ -4048,8 +2860,11 @@ mod tests {
             .unwrap();
         app.selected_index = parent_idx;
         app.execute_command_line("/done");
-        assert!(app.collect_todays_items().is_empty());
-        assert!(app.collect_overdue_tasks().is_empty());
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| { matches!(r.id, TreeNodeId::InTodays(_) | TreeNodeId::InOverdue(_)) })
+        );
         assert!(
             !app.rows
                 .iter()
@@ -4292,7 +3107,7 @@ mod tests {
             "events > Launch > Checklist > Verify DNS"
         );
 
-        // Mixed batch while `Today` is selected: explicit path gets NO due date; plain name goes in Inbox with due=today
+        // Mixed batch while `Today` is selected: all newly created tasks default to due=today; plain name goes in Inbox
         app.rebuild_rows(Some(TreeNodeId::Section(SectionKind::Todays)));
         app.execute_command_line("/task Work/Backend/Metrics, Launch/Standup, TodayErrand");
         let metrics = app
@@ -4301,7 +3116,7 @@ mod tests {
                 &["metrics".to_string()],
             )
             .unwrap();
-        assert_eq!(metrics.due, "");
+        assert_eq!(metrics.due, "2026-12-17");
         let standup = app
             .find_task(
                 &TaskOwner::Event {
@@ -4311,7 +3126,7 @@ mod tests {
                 &["standup".to_string()],
             )
             .unwrap();
-        assert_eq!(standup.due, "");
+        assert_eq!(standup.due, "2026-12-17");
         let errand = app
             .find_task(
                 &TaskOwner::Project(vec!["inbox".to_string()]),
@@ -4321,17 +3136,29 @@ mod tests {
         assert_eq!(errand.due, "2026-12-17");
 
         // Creating a task or project while a missing-date symlink is selected targets that task / its owning project
+        let work_owner = TaskOwner::Project(vec!["work".to_string()]);
+        app.storage
+            .create_task(&work_owner, &[], "Undated Docs")
+            .unwrap();
         app.expanded
             .insert(TreeNodeId::Section(SectionKind::Projects));
-        app.rebuild_rows(Some(TreeNodeId::InMissingDate(EntityRef::Task {
-            owner: TaskOwner::Project(vec!["work".to_string()]),
-            path: vec!["docs".to_string()],
-        })));
+        app.reload_from_disk(Some(TreeNodeId::InMissingDate(EntityRef::Task {
+            owner: work_owner.clone(),
+            path: vec!["undated-docs".to_string()],
+        })))
+        .unwrap();
         app.execute_command_line("/task FromSymlink");
         assert_eq!(
             app.target_breadcrumb(),
-            "projects > Work > Docs > FromSymlink"
+            "projects > Work > Undated Docs > FromSymlink"
         );
+        let from_symlink = app
+            .find_task(
+                &work_owner,
+                &["undated-docs".to_string(), "fromsymlink".to_string()],
+            )
+            .unwrap();
+        assert_eq!(from_symlink.due, "2026-12-17");
         app.execute_command_line("/project FromSymlinkProj");
         assert_eq!(
             app.target_breadcrumb(),
@@ -4791,11 +3618,13 @@ mod tests {
                 "---\nname: Sprint Sync\nstart: 2026-12-17 10:00\nend: 2026-12-17 14:00\n---\n",
             )
             .unwrap();
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Ongoing));
         app.reload_from_disk(None).unwrap();
         assert!(
-            app.collect_ongoing_tasks()
+            app.rows
                 .iter()
-                .any(|(_, name)| name == "Sprint Sync")
+                .any(|r| matches!(r.id, TreeNodeId::InOngoing(_)) && r.name == "Sprint Sync")
         );
 
         // Fuzzy search finds project-nested event and its task
@@ -4809,9 +3638,9 @@ mod tests {
         })));
         app.execute_command_line("/done");
         assert!(
-            !app.collect_ongoing_tasks()
+            !app.rows
                 .iter()
-                .any(|(_, name)| name == "Sprint Sync")
+                .any(|r| matches!(r.id, TreeNodeId::InOngoing(_)) && r.name == "Sprint Sync")
         );
         app.expanded
             .insert(TreeNodeId::Section(SectionKind::Projects));
@@ -4820,6 +3649,140 @@ mod tests {
             !app.rows
                 .iter()
                 .any(|r| matches!(r.id, TreeNodeId::InMissingDate(_)) && r.name == "Release Review")
+        );
+    }
+
+    #[test]
+    fn duplicate_rename_preserves_notes_and_last_valid_name() {
+        let tmp = TempDir::new("revert_name");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/task One, Two");
+        let entity = app.selected_entity().unwrap().clone();
+        let path = app.entity_details(&entity).unwrap().1.clone();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let saved = original
+            .replace("name: Two", "name: Valid")
+            .replace("## Docs", "## Docs\nNew notes");
+        std::fs::write(&path, &saved).unwrap();
+        app.reload_from_disk(None).unwrap();
+        let with_notes = saved.replace("New notes", "New notes and more");
+        fs::write(&path, with_notes.replace("name: Valid", "name: One")).unwrap();
+        app.finish_external_edit(entity.clone(), path.clone(), Some(original), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), with_notes);
+        assert_eq!(app.entity_details(&entity).unwrap().0, "Valid");
+        assert_eq!(app.entity_markdown(&entity).unwrap(), with_notes);
+    }
+
+    #[test]
+    fn event_enters_and_leaves_ongoing_within_a_minute() {
+        let tmp = TempDir::new("event_boundaries");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let at = |second| today.and_hms_opt(10, 0, second).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.create_event("Review").unwrap();
+        storage
+            .save_markdown(
+                &tmp.path.join("events/review.md"),
+                "---\nname: Review\nstart: 2026-12-17 10:00:10\nend: 2026-12-17 10:00:20\n---\n",
+            )
+            .unwrap();
+        let mut app = AppState::load_with_datetime(storage, at(0)).unwrap();
+        for (second, section) in [
+            (9, SectionKind::Todays),
+            (10, SectionKind::Ongoing),
+            (20, SectionKind::Ongoing),
+            (21, SectionKind::Overdue),
+            (5, SectionKind::Todays),
+        ] {
+            app.set_now(at(second));
+            let active: Vec<_> = app
+                .rows
+                .iter()
+                .take(3)
+                .filter(|row| row.has_children)
+                .map(|row| row.id.clone())
+                .collect();
+            assert_eq!(
+                active,
+                vec![TreeNodeId::Section(section)],
+                "second {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn time_only_tasks_follow_the_local_day_and_blank_tasks_stay_undated() {
+        let tmp = TempDir::new("time_only");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.create_project("Work").unwrap();
+        let owner = TaskOwner::Project(vec!["work".into()]);
+        let task = storage
+            .create_task_with_due(&owner, &[], "Send", Some("14:30"))
+            .unwrap();
+        storage.create_task(&owner, &[], "Plan").unwrap();
+        let mut app =
+            AppState::load_with_datetime(storage, today.and_hms_opt(14, 30, 0).unwrap()).unwrap();
+        for section in [
+            SectionKind::Todays,
+            SectionKind::Overdue,
+            SectionKind::Projects,
+        ] {
+            app.expanded.insert(TreeNodeId::Section(section));
+        }
+        app.rebuild_rows(Some(TreeNodeId::InTodays(task.clone())));
+        assert_eq!(app.selected_row().unwrap().name, "Send");
+        let missing: Vec<_> = app
+            .rows
+            .iter()
+            .filter(|r| r.missing_date)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(missing, ["Plan"]);
+
+        app.set_now(today.and_hms_opt(14, 30, 1).unwrap());
+        assert_eq!(
+            app.selected_row().unwrap().id,
+            TreeNodeId::InOverdue(task.clone())
+        );
+        app.set_now(today.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap());
+        assert_eq!(app.selected_row().unwrap().id, TreeNodeId::InTodays(task));
+        let source = fs::read_to_string(tmp.path.join("projects/work/tasks/send.md")).unwrap();
+        assert!(source.contains("due: 14:30\n"));
+    }
+
+    #[test]
+    fn overdue_updates_within_the_same_minute() {
+        let tmp = TempDir::new("deadline");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let storage = Storage::new(tmp.path.clone());
+        storage.create_project("Work").unwrap();
+        storage
+            .create_task_with_due(
+                &TaskOwner::Project(vec!["work".into()]),
+                &[],
+                "Ship",
+                Some("2026-12-17 10:00:10"),
+            )
+            .unwrap();
+        let mut app =
+            AppState::load_with_datetime(storage, today.and_hms_opt(10, 0, 0).unwrap()).unwrap();
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Overdue));
+        app.rebuild_rows(None);
+        app.set_now(today.and_hms_opt(10, 0, 10).unwrap());
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)))
+        );
+        app.set_now(today.and_hms_opt(10, 0, 11).unwrap());
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Ship")
         );
     }
 }

@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -114,7 +115,9 @@ impl EmbeddedEditor {
             .take_writer()
             .context("failed to open PTY writer")?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
+        let nz_rows = NonZeroU16::new(rows.max(1)).expect("rows >= 1");
+        let nz_cols = NonZeroU16::new(cols.max(1)).expect("cols >= 1");
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz_rows, nz_cols, 0)));
         let reader_parser = Arc::clone(&parser);
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -158,7 +161,9 @@ impl EmbeddedEditor {
             pixel_height: 0,
         });
         if let Ok(mut p) = self.parser.lock() {
-            p.set_size(rows, cols);
+            let nz_rows = NonZeroU16::new(rows).expect("rows >= 1");
+            let nz_cols = NonZeroU16::new(cols).expect("cols >= 1");
+            p.set_size(nz_rows, nz_cols);
         }
     }
 

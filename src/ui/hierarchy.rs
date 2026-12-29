@@ -5,10 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 
 use crate::app::{AppMode, AppState};
-use crate::model::{
-    EntityRef, EventItem, ProjectItem, SectionKind, TaskItem, TreeNodeId, TreeRow,
-};
-use crate::storage::{event_missing_start, task_missing_due};
+use crate::model::{EntityRef, SectionKind, SectionSummary, TreeNodeId, TreeRow};
 
 const ICON_OVERDUE: &str = "\u{f0955}";
 const ICON_ONGOING_SECTION: &str = "\u{f46a}";
@@ -44,7 +41,7 @@ fn section_caret_icon(row: &TreeRow) -> &'static str {
 }
 
 fn folder_icon(row: &TreeRow) -> &'static str {
-    if !row.has_children {
+    if !row.has_active_tasks {
         ICON_FOLDER_EMPTY
     } else if row.expanded {
         ICON_FOLDER_OPEN
@@ -53,29 +50,19 @@ fn folder_icon(row: &TreeRow) -> &'static str {
     }
 }
 
-fn event_icon(app: &AppState, project_path: &[String], slug: &str) -> &'static str {
-    if app
-        .find_event(project_path, slug)
-        .is_some_and(|e| !e.tasks.is_empty())
-    {
-        ICON_EVENT_WITH_TASKS
+fn show_ongoing_icon(row: &TreeRow) -> bool {
+    row.ongoing && !row.done && !matches!(row.id, TreeNodeId::InOngoing(_))
+}
+
+fn ongoing_icon(has_tasks: bool) -> &'static str {
+    if has_tasks {
+        ICON_ONGOING_WITH_TASKS
     } else {
-        ICON_EVENT_EMPTY
+        ICON_ONGOING
     }
 }
 
-fn task_icon(app: &AppState, owner: &crate::model::TaskOwner, path: &[String]) -> &'static str {
-    if app
-        .find_task(owner, path)
-        .is_some_and(|t| !t.subtasks.is_empty())
-    {
-        ICON_TASK_NESTING
-    } else {
-        ICON_TASK_UNDONE
-    }
-}
-
-fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
+fn row_icon_and_style(row: &TreeRow) -> (&'static str, Style) {
     match &row.id {
         TreeNodeId::Section(SectionKind::Overdue) => {
             let color = if row.has_children {
@@ -105,29 +92,6 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
             (section_caret_icon(row), Style::default().fg(Color::DarkGray))
         }
         other => match other.entity_ref() {
-            Some(EntityRef::Event { project_path, slug }) => {
-                if row.done {
-                    (
-                        event_icon(app, project_path, slug),
-                        Style::default().fg(Color::DarkGray),
-                    )
-                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
-                    let icon = if app
-                        .find_event(project_path, slug)
-                        .is_some_and(|e| !e.tasks.is_empty())
-                    {
-                        ICON_ONGOING_WITH_TASKS
-                    } else {
-                        ICON_ONGOING
-                    };
-                    (icon, Style::default().fg(Color::Blue))
-                } else {
-                    (
-                        event_icon(app, project_path, slug),
-                        Style::default().fg(Color::Yellow),
-                    )
-                }
-            }
             Some(EntityRef::Project { .. }) => {
                 let color = if row.done {
                     Color::DarkGray
@@ -136,39 +100,70 @@ fn row_icon_and_style(app: &AppState, row: &TreeRow) -> (&'static str, Style) {
                 };
                 (folder_icon(row), Style::default().fg(color))
             }
-            Some(EntityRef::Task { owner, path }) => {
-                if row.done {
-                    (ICON_TASK_DONE, Style::default().fg(Color::Green))
-                } else if row.ongoing && !matches!(other, TreeNodeId::InOngoing(_)) {
-                    let icon = if app
-                        .find_task(owner, path)
-                        .is_some_and(|t| !t.subtasks.is_empty())
-                    {
-                        ICON_ONGOING_WITH_TASKS
-                    } else {
-                        ICON_ONGOING
-                    };
-                    (icon, Style::default().fg(Color::Blue))
+            Some(_) if show_ongoing_icon(row) => (
+                ongoing_icon(row.has_active_tasks),
+                Style::default().fg(Color::Blue),
+            ),
+            Some(EntityRef::Event { .. }) => {
+                let icon = if row.has_active_tasks {
+                    ICON_EVENT_WITH_TASKS
                 } else {
-                    (task_icon(app, owner, path), Style::default().fg(Color::Gray))
-                }
+                    ICON_EVENT_EMPTY
+                };
+                let color = if row.done {
+                    Color::DarkGray
+                } else {
+                    Color::Yellow
+                };
+                (icon, Style::default().fg(color))
+            }
+            Some(EntityRef::Task { .. }) if row.done => {
+                (ICON_TASK_DONE, Style::default().fg(Color::Green))
+            }
+            Some(EntityRef::Task { .. })
+                if row.overdue && !matches!(row.id, TreeNodeId::InOverdue(_)) =>
+            {
+                (ICON_OVERDUE, Style::default().fg(Color::Red))
+            }
+            Some(EntityRef::Task { .. }) => {
+                let icon = if row.has_active_tasks {
+                    ICON_TASK_NESTING
+                } else {
+                    ICON_TASK_UNDONE
+                };
+                (icon, Style::default().fg(Color::Gray))
             }
             None => (" ", Style::default()),
         },
     }
 }
 
-fn count_items(items: &[(EntityRef, String)]) -> (usize, usize) {
-    let mut tasks = 0usize;
-    let mut events = 0usize;
-    for (entity, _) in items {
-        match entity {
-            EntityRef::Task { .. } => tasks += 1,
-            EntityRef::Event { .. } => events += 1,
-            EntityRef::Project { .. } => {}
-        }
-    }
-    (tasks, events)
+fn countdown(seconds: Option<i64>, selected: bool) -> Span<'static> {
+    let Some(seconds) = seconds else {
+        let color = if selected {
+            Color::Gray
+        } else {
+            Color::DarkGray
+        };
+        return Span::styled(" --:--:--  ", Style::default().fg(color));
+    };
+    let (sign, color) = if seconds < 0 {
+        ('-', Color::Red)
+    } else if selected {
+        (' ', Color::White)
+    } else {
+        (' ', Color::Blue)
+    };
+    let total = seconds.unsigned_abs();
+    Span::styled(
+        format!(
+            "{sign}{:02}:{:02}:{:02}  ",
+            total / 3600,
+            total / 60 % 60,
+            total % 60
+        ),
+        Style::default().fg(color),
+    )
 }
 
 fn format_section_summary(tasks: usize, events: usize) -> Option<String> {
@@ -185,59 +180,6 @@ fn format_missing_date_summary(count: usize) -> Option<String> {
         None
     } else {
         Some(format!(" ({ICON_MISSING_DATE} : {count})"))
-    }
-}
-
-fn count_missing_dates_in_tasks(tasks: &[TaskItem]) -> usize {
-    let mut count = 0usize;
-    for task in tasks {
-        if task.done {
-            continue;
-        }
-        if task_missing_due(task) {
-            count += 1;
-        }
-        count += count_missing_dates_in_tasks(&task.subtasks);
-    }
-    count
-}
-
-fn count_missing_event_dates(events: &[EventItem]) -> usize {
-    let mut count = 0usize;
-    for event in events {
-        if event.done {
-            continue;
-        }
-        if event_missing_start(event) {
-            count += 1;
-        }
-        count += count_missing_dates_in_tasks(&event.tasks);
-    }
-    count
-}
-
-fn count_missing_project_dates(projects: &[ProjectItem]) -> usize {
-    projects
-        .iter()
-        .filter(|p| !p.done)
-        .map(|p| {
-            count_missing_project_dates(&p.projects)
-                + count_missing_event_dates(&p.events)
-                + count_missing_dates_in_tasks(&p.tasks)
-        })
-        .sum()
-}
-
-fn row_is_missing_date(app: &AppState, row: &TreeRow) -> bool {
-    if row.done {
-        return false;
-    }
-    match &row.id {
-        TreeNodeId::InMissingDate(_) => true,
-        TreeNodeId::Entity(EntityRef::Event { project_path, slug }) => app
-            .find_event(project_path, slug)
-            .is_some_and(event_missing_start),
-        _ => false,
     }
 }
 
@@ -341,7 +283,7 @@ fn wrap_text_lines(text: &str, first_avail: usize, cont_avail: usize) -> Vec<Str
     out
 }
 
-/// Renders the left-hand names-only Hierarchy tree pane with entity icons.
+/// Renders the Hierarchy tree, including countdowns on Ongoing rows.
 pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     let active = matches!(app.mode, AppMode::Normal | AppMode::FuzzySearch);
     let border_style = if active {
@@ -349,28 +291,10 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let title = if active {
-        " Hierarchy (Normal) "
-    } else {
-        " Hierarchy "
-    };
-
-    let (overdue_tasks, overdue_events) = count_items(&app.collect_overdue_tasks());
-    let (ongoing_tasks, ongoing_events) = count_items(&app.collect_ongoing_tasks());
-    let (today_tasks, today_events) = count_items(&app.collect_todays_items());
-    let overdue_summary = format_section_summary(overdue_tasks, overdue_events);
-    let ongoing_summary = format_section_summary(ongoing_tasks, ongoing_events);
-    let today_summary = format_section_summary(today_tasks, today_events);
-    let events_missing_summary =
-        format_missing_date_summary(count_missing_event_dates(&app.data.events));
-    let projects_missing_summary =
-        format_missing_date_summary(count_missing_project_dates(&app.data.projects));
-
     let num_width = app.rows.len().max(1).to_string().len().max(2);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(title);
+        .border_style(border_style);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -403,18 +327,14 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         };
 
         let indent = "  ".repeat(row.depth);
-        let missing_date = row_is_missing_date(app, row);
-        let (icon, base_icon_style) = row_icon_and_style(app, row);
+        let missing_date = row.missing_date;
+        let (icon, base_icon_style) = row_icon_and_style(row);
         let selected_text_style = Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
-        let is_ongoing_outside =
-            row.ongoing && !row.done && !matches!(row.id, TreeNodeId::InOngoing(_));
         let icon_style = if is_selected {
             selected_text_style
-        } else if is_ongoing_outside {
-            Style::default().fg(Color::Blue)
-        } else if missing_date {
+        } else if missing_date && !show_ongoing_icon(row) {
             Style::default().fg(MISSING_DATE_COLOR)
         } else {
             base_icon_style
@@ -449,33 +369,20 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             }
         };
         let icon_text = match &row.id {
-            TreeNodeId::Section(SectionKind::Overdue | SectionKind::Ongoing | SectionKind::Todays) => {
+            TreeNodeId::Section(SectionKind::Events | SectionKind::Projects) => format!("{icon} "),
+            _ => {
                 let pad = 3usize.saturating_sub(Span::raw(icon).width()).max(1);
                 format!("{icon}{}", " ".repeat(pad))
             }
-            other
-                if matches!(
-                    other.entity_ref(),
-                    Some(
-                        EntityRef::Project { .. }
-                            | EntityRef::Event { .. }
-                            | EntityRef::Task { .. }
-                    )
-                ) =>
-            {
-                let pad = 3usize.saturating_sub(Span::raw(icon).width()).max(1);
-                format!("{icon}{}", " ".repeat(pad))
-            }
-            _ => format!("{icon} "),
         };
         let mut prefix_spans = vec![Span::raw(indent.clone())];
-        if row.overdue && !row.done && !matches!(row.id, TreeNodeId::InOverdue(_)) {
-            let prefix_style = if is_selected {
-                selected_text_style
-            } else {
-                Style::default().fg(Color::Red)
-            };
-            prefix_spans.push(Span::styled(format!("{ICON_OVERDUE}  "), prefix_style));
+        if matches!(row.id, TreeNodeId::InOngoing(_)) {
+            let seconds = row.scheduled_at.map(|end| (end - app.now).num_seconds());
+            let clock = countdown(seconds, is_selected);
+            // Keep the icon and at least four name cells visible in a narrow split pane.
+            if indent.len() + clock.width() + 3 + 4 <= tree_width {
+                prefix_spans.push(clock);
+            }
         }
         let icon_column = prefix_spans.iter().map(Span::width).sum::<usize>();
         let empty_icon_column = (icon == ICON_EVENT_EMPTY && icon_column + 3 <= tree_width)
@@ -490,40 +397,18 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         prefix_spans.push(icon_span);
         let prefix_width: usize = prefix_spans.iter().map(Span::width).sum();
 
-        let summary = match &row.id {
-            TreeNodeId::Section(SectionKind::Overdue) => {
-                overdue_summary.as_deref().map(|s| (s, Color::DarkGray))
+        let suffix = match row.summary {
+            SectionSummary::Items { tasks, events } => {
+                format_section_summary(tasks, events).map(|text| (text, Color::DarkGray))
             }
-            TreeNodeId::Section(SectionKind::Ongoing) => {
-                ongoing_summary.as_deref().map(|s| (s, Color::DarkGray))
+            SectionSummary::MissingDates(count) => {
+                format_missing_date_summary(count).map(|text| (text, MISSING_DATE_COLOR))
             }
-            TreeNodeId::Section(SectionKind::Todays) => {
-                today_summary.as_deref().map(|s| (s, Color::DarkGray))
+            SectionSummary::None if missing_date => {
+                Some((format!(" {ICON_MISSING_DATE_ITEM}"), MISSING_DATE_COLOR))
             }
-            TreeNodeId::Section(SectionKind::Events) => events_missing_summary
-                .as_deref()
-                .map(|s| (s, MISSING_DATE_COLOR)),
-            TreeNodeId::Section(SectionKind::Projects) => projects_missing_summary
-                .as_deref()
-                .map(|s| (s, MISSING_DATE_COLOR)),
-            _ => None,
+            SectionSummary::None => None,
         };
-        let mut suffixes: Vec<(String, Style)> = Vec::new();
-        if let Some((s, color)) = summary {
-            let style = if is_selected {
-                selected_text_style
-            } else {
-                Style::default().fg(color)
-            };
-            suffixes.push((s.to_string(), style));
-        } else if missing_date {
-            let style = if is_selected {
-                selected_text_style
-            } else {
-                Style::default().fg(MISSING_DATE_COLOR)
-            };
-            suffixes.push((format!(" {ICON_MISSING_DATE_ITEM}"), style));
-        }
 
         let first_avail = tree_width.saturating_sub(prefix_width);
         let cont_indent_width = if tree_width > prefix_width + 4 {
@@ -546,7 +431,12 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
             row_lines.push(Line::from(spans));
         }
 
-        for (suffix_text, suffix_style) in suffixes {
+        if let Some((suffix_text, color)) = suffix {
+            let suffix_style = if is_selected {
+                selected_text_style
+            } else {
+                Style::default().fg(color)
+            };
             let suffix_w = Span::raw(suffix_text.as_str()).width();
             let last_w = row_lines.last().map(Line::width).unwrap_or(0);
             if tree_width == 0 || last_w + suffix_w <= tree_width {
@@ -632,147 +522,42 @@ mod tests {
     }
 
     #[test]
-    fn ongoing_section_children_use_default_task_icon() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "copitask_ongoing_icon_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let storage = crate::storage::Storage::new(tmp_dir.clone());
-        storage.create_project("Work").unwrap();
-        let owner = crate::model::TaskOwner::Project(vec!["work".to_string()]);
-        storage.create_task(&owner, &[], "Build").unwrap();
-        storage
-            .create_task(&owner, &["build".to_string()], "Sub")
-            .unwrap();
-        storage.create_event("Conf With Task").unwrap();
-        let ev_owner = crate::model::TaskOwner::Event {
-            project_path: Vec::new(),
-            slug: "conf-with-task".to_string(),
-        };
-        storage.create_task(&ev_owner, &[], "Prep Slides").unwrap();
-        storage.create_event("Conf Empty").unwrap();
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
-        let app = AppState::load_with_date(storage, today).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-
+    fn overdue_replaces_the_nesting_icon_only_outside_overdue() {
         let entity = EntityRef::Task {
-            owner: owner.clone(),
-            path: vec!["build".to_string()],
+            owner: crate::model::TaskOwner::Project(vec!["work".into()]),
+            path: vec!["parent".into()],
         };
-        let leaf_entity = EntityRef::Task {
-            owner,
-            path: vec!["build".to_string(), "sub".to_string()],
-        };
-        let header_row = TreeRow {
-            id: TreeNodeId::Section(SectionKind::Ongoing),
-            name: "Ongoing".to_string(),
-            depth: 0,
-            expanded: true,
-            has_children: true,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        };
-        let in_ongoing_row = TreeRow {
-            id: TreeNodeId::InOngoing(entity.clone()),
-            name: "Build".to_string(),
-            depth: 1,
-            expanded: false,
-            has_children: false,
-            done: false,
-            ongoing: true,
-            overdue: false,
-        };
-        let canonical_row = TreeRow {
-            id: TreeNodeId::Entity(entity),
-            name: "Build".to_string(),
-            depth: 2,
-            expanded: false,
-            has_children: true,
-            done: false,
-            ongoing: true,
-            overdue: false,
-        };
-        let leaf_row = TreeRow {
-            id: TreeNodeId::Entity(leaf_entity.clone()),
-            name: "Sub".to_string(),
-            depth: 3,
-            expanded: false,
-            has_children: false,
-            done: false,
-            ongoing: false,
-            overdue: false,
-        };
-        let ongoing_leaf_row = TreeRow {
-            id: TreeNodeId::Entity(leaf_entity),
-            name: "Sub".to_string(),
-            depth: 3,
-            expanded: false,
-            has_children: false,
-            done: false,
-            ongoing: true,
-            overdue: false,
-        };
+        let mut row = TreeRow::new(TreeNodeId::Entity(entity), "Parent", 2);
+        row.has_active_tasks = true;
+        row.overdue = true;
+        assert_eq!(row_icon_and_style(&row).0, ICON_OVERDUE);
+        let shortcut = row.shortcut(TreeNodeId::InOverdue, None);
+        assert_eq!(row_icon_and_style(&shortcut).0, ICON_TASK_NESTING);
+        row.done = true;
+        assert_eq!(row_icon_and_style(&row).0, ICON_TASK_DONE);
+    }
 
-        let ongoing_ev_with_tasks = TreeRow {
-            id: TreeNodeId::Entity(EntityRef::Event {
-                project_path: Vec::new(),
-                slug: "conf-with-task".to_string(),
-            }),
-            name: "Conf With Task".to_string(),
-            depth: 1,
-            expanded: false,
-            has_children: true,
-            done: false,
-            ongoing: true,
-            overdue: false,
+    #[test]
+    fn ongoing_section_children_use_default_task_icon() {
+        let entity = EntityRef::Task {
+            owner: crate::model::TaskOwner::Project(vec!["work".into()]),
+            path: vec!["build".into()],
         };
-        let ongoing_ev_empty = TreeRow {
-            id: TreeNodeId::Entity(EntityRef::Event {
-                project_path: Vec::new(),
-                slug: "conf-empty".to_string(),
-            }),
-            name: "Conf Empty".to_string(),
-            depth: 1,
-            expanded: false,
-            has_children: false,
-            done: false,
-            ongoing: true,
-            overdue: false,
-        };
-
+        let mut row = TreeRow::new(TreeNodeId::Entity(entity), "Build", 2);
+        row.ongoing = true;
+        row.has_active_tasks = true;
+        let shortcut = row.shortcut(TreeNodeId::InOngoing, None);
         assert_eq!(
-            row_icon_and_style(&app, &header_row),
-            (ICON_ONGOING_SECTION, Style::default().fg(Color::Blue))
-        );
-        // Nesting tasks inside Ongoing keep ICON_TASK_NESTING
-        assert_eq!(
-            row_icon_and_style(&app, &in_ongoing_row),
+            row_icon_and_style(&shortcut),
             (ICON_TASK_NESTING, Style::default().fg(Color::Gray))
         );
-        // Canonical ongoing tasks outside Ongoing use ICON_ONGOING_WITH_TASKS when they have subtasks
         assert_eq!(
-            row_icon_and_style(&app, &canonical_row),
+            row_icon_and_style(&row),
             (ICON_ONGOING_WITH_TASKS, Style::default().fg(Color::Blue))
         );
+        row.has_active_tasks = false;
         assert_eq!(
-            row_icon_and_style(&app, &leaf_row),
-            (ICON_TASK_UNDONE, Style::default().fg(Color::Gray))
-        );
-        // Ongoing leaf tasks outside Ongoing use ICON_ONGOING (Color::Blue)
-        assert_eq!(
-            row_icon_and_style(&app, &ongoing_leaf_row),
-            (ICON_ONGOING, Style::default().fg(Color::Blue))
-        );
-        // Ongoing events outside Ongoing use ICON_ONGOING_WITH_TASKS when they have tasks, else ICON_ONGOING
-        assert_eq!(
-            row_icon_and_style(&app, &ongoing_ev_with_tasks),
-            (ICON_ONGOING_WITH_TASKS, Style::default().fg(Color::Blue))
-        );
-        assert_eq!(
-            row_icon_and_style(&app, &ongoing_ev_empty),
+            row_icon_and_style(&row),
             (ICON_ONGOING, Style::default().fg(Color::Blue))
         );
     }

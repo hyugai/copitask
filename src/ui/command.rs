@@ -4,15 +4,38 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{AppMode, AppState};
+use crate::app::{AppMode, AppState, PanelMode};
 use crate::commands::{autocomplete_candidate, matching_commands};
+use crate::sync::SyncStatus;
 
-/// Renders the bottom Command input box (active in Command or ConfirmDelete mode).
+pub(crate) fn mode_badge(mode: &AppMode) -> (&'static str, Color) {
+    match mode {
+        AppMode::Normal => (" NORMAL ", Color::Cyan),
+        AppMode::Details => (" DETAILS ", Color::Cyan),
+        AppMode::Command => (" COMMAND ", Color::Yellow),
+        AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
+        AppMode::Edit => (" EDIT ", Color::Magenta),
+        AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
+    }
+}
+
+pub(crate) fn sync_badge_span(status: &SyncStatus) -> Span<'static> {
+    match status {
+        SyncStatus::Synced => Span::styled("[GDrive]", Style::default().fg(Color::Green)),
+        SyncStatus::Partial(_) => Span::styled("[Partial]", Style::default().fg(Color::Yellow)),
+        SyncStatus::Syncing => Span::styled("[Syncing]", Style::default().fg(Color::Yellow)),
+        SyncStatus::Offline(_) => Span::styled("[Offline]", Style::default().fg(Color::Red)),
+        SyncStatus::LocalOnly => Span::styled("[Local]", Style::default().fg(Color::DarkGray)),
+    }
+}
+
+/// Renders the bottom Command/FuzzySearch/ConfirmDelete input & status/hints box.
+/// Mode and sync badges sit on the top bar so the workspace and bottom borders stay uncluttered.
 pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
-    let (border_style, title, content) = match &app.mode {
+    let (border_style, left_title, right_hint, content) = match &app.mode {
         AppMode::Command => {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
-            let title = if let Some((_, leaf_prefix, matches)) = app.active_path_completion() {
+            if let Some((_, leaf_prefix, matches)) = app.active_path_completion() {
                 if let Some(name) =
                     matches.get(app.project_dest_selected.min(matches.len().saturating_sub(1)))
                 {
@@ -34,7 +57,6 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
                         ));
                     }
                 }
-                " Command "
             } else {
                 let matches = matching_commands(&app.command_input);
                 if autocomplete_candidate(&app.command_input).is_some()
@@ -50,17 +72,18 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
                         ));
                     }
                 }
-                " Command "
-            };
+            }
             (
                 Style::default().fg(Color::Yellow),
-                title,
+                Some(" Command "),
+                Some(" Enter: run | Tab: complete | Esc: cancel "),
                 Line::from(spans),
             )
         }
         AppMode::FuzzySearch => (
             Style::default().fg(Color::Cyan),
-            " Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) ",
+            Some(" Fuzzy Search "),
+            Some(" Tab/S-Tab: move | Enter: jump | Esc: cancel "),
             Line::from(vec![
                 Span::styled(
                     "> ",
@@ -73,7 +96,8 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         AppMode::ConfirmDelete { label, .. } => (
             Style::default().fg(Color::Red),
-            " Confirm Delete ",
+            Some(" Confirm Delete "),
+            Some(" y: confirm | Enter/n/Esc: cancel "),
             Line::from(vec![
                 Span::styled(
                     format!("Delete \"{label}\"? "),
@@ -82,23 +106,56 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
                 Span::raw("[y/N]"),
             ]),
         ),
-        _ => (
-            Style::default().fg(Color::DarkGray),
-            " Command ",
-            Line::from(Span::styled(
-                "Press / to enter Command mode (/project, /event, /task, /details, /edit, /ongoing, /done, /del)",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ),
+        _ => {
+            let line = if let Some((msg, is_error)) = &app.status_message {
+                let style = if *is_error {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Green)
+                };
+                Line::from(Span::styled(msg.as_str(), style))
+            } else if let SyncStatus::Partial(reason) = &app.sync_status {
+                Line::from(Span::styled(
+                    reason.as_str(),
+                    Style::default().fg(Color::Yellow),
+                ))
+            } else {
+                let hints = match app.mode {
+                    AppMode::Normal if app.panel_mode == PanelMode::Details => {
+                        "j/k: move  h/l: fold  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
+                    }
+                    AppMode::Normal => "j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
+                    AppMode::Details => {
+                        "j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
+                    }
+                    AppMode::Edit => {
+                        "Embedded $EDITOR active (exit editor e.g. :wq / :q to return)"
+                    }
+                    _ => "",
+                };
+                Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
+            };
+            (Style::default().fg(Color::DarkGray), None, None, line)
+        }
     };
 
     if matches!(app.mode, AppMode::FuzzySearch) {
         frame.render_widget(Clear, area);
     }
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(title);
+        .border_style(border_style);
+    let left_w = left_title.map(|t| t.len()).unwrap_or(0);
+    if let Some(title) = left_title {
+        block = block.title_top(Line::from(title));
+    }
+    if let Some(hint) = right_hint {
+        let right_title = Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))
+            .right_aligned();
+        if left_w + right_title.width() + 4 <= area.width as usize {
+            block = block.title_top(right_title);
+        }
+    }
     let inner = block.inner(area);
     let paragraph = Paragraph::new(content).block(block);
     frame.render_widget(paragraph, area);

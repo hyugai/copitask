@@ -5,19 +5,20 @@ A Vim-style Terminal UI (TUI) task and event manager built in Rust with [Ratatui
 ## Features
 
 - **Hierarchical Tree (`Hierarchy`)** (all sections start collapsed; hybrid relative line numbers with `<number>j`/`<number>k` and `<number>G` navigation; `ff` fuzzy search using the bottom command input box over a dimmed backdrop with live results right above it and `Tab`/`Shift+Tab` cycling; Nerd Font entity icons, no fold triangles):
-  - `Overdue`: Separate section placed above `Today` for undone tasks, subtasks, and events past their date, with inline `(󰘻 : <count>, 󰠠 : <count>)` summary (zero counts omitted; most-recent first; creating projects, events, or tasks is disabled here, while `/details`, `/edit`, `/done`, and `/del` act directly on the underlying entity).
-  - `Today`: Events occurring today and tasks/subtasks due today, interleaved chronologically by time of day, with inline `(󰘻 : <count>, 󰠠 : <count>)` summary (zero counts omitted).
-  - `events`: Scheduled events sorted relative to today (`` with tasks / `⚡︎` without tasks in yellow; active events missing `start` interleaved A–Z at root level with symlink rows for active undated event tasks/subtasks, then today & upcoming ascending, past most-recent first), with a red inline `(󰚒 : <count>)` missing-date summary and red foreground + `` marker on the root-level undated items only.
+  - `Overdue` lists unfinished items past their deadline, most recent first. Elsewhere in the tree, a red `󰥕` replaces an overdue task's usual icon.
+  - `Ongoing` shows tasks marked with `/ongoing` and events in progress. A live countdown before each icon shows time until the task is due or the event ends. A red negative time means the task is past due. A dim `--:--:--` means the task has no usable deadline. In narrow panes the clock hides to keep names visible.
+  - `Today` lists the remaining events and tasks for today in chronological order.
+  - Newly created tasks (`/task`) default to today's local date (`due: YYYY-MM-DD`, end-of-day `23:59:59`). A task with `due: 14:30` or `due: 14:30:15` uses today's local date. The time applies to the new day at midnight. Include a date for a fixed deadline, such as `due: 2026-12-17 14:30`. A date alone means 23:59:59. Leave `due` blank to keep the task undated.
+  - `events`: Scheduled events sorted relative to today (`` with unfinished tasks / `⚡︎` otherwise; active events missing `start` interleaved A–Z at root level with symlink rows for active undated event tasks/subtasks, then today & upcoming ascending, past most-recent first), with a red inline `(󰚒 : <count>)` missing-date summary and red foreground + `` marker on the root-level undated items only.
   - `projects`: Root-level symlink rows for active undated project events and tasks/subtasks (sorted A–Z, red foreground + `` marker), followed by alphabetical projects—which can contain nested sub-projects, project-nested `event`s (via `/event`), and arbitrarily nested tasks/subtasks (`` open / `` closed / `` empty; tasks `󰄰` undone / `󱤧` done; canonical nested copies stay unflagged), with a red inline `(󰚒 : <count>)` missing-date summary.
+  - Projects, events, and parent tasks show their empty icons when all tasks underneath are done. Projects include tasks in nested events and subprojects. You can still expand these rows and reopen completed tasks with `/done`.
 - **On-Demand Right Panel**:
   - Starts hidden so `Hierarchy` uses full width (`100%`).
   - `/details` opens the read-only Markdown view (`40% / 60%` split) while keeping left-pane browsing active (`Tab` switches focus between left `Hierarchy` and right `Details` for scrolling and `y` yanking; `Esc` closes the panel).
   - `/edit` spawns `$EDITOR` (falling back to `$VISUAL`, then `vim`) directly inside the right-hand panel via an embedded PTY, keeping the left `Hierarchy` visible (live-reloads on `:w` and switches to read-only `Details` mode on exit).
-- **Vim Yank & Paste**:
-  - Linewise (`yy`, `Y`, `dd`) pastes as full lines below/above (`p` / `P`).
-  - Inline (`yw`, `y$`, `y0`, `x`) pastes inline after/before the cursor (`p` / `P`).
+  - Your editor handles keybindings, saving, and undo. If a rename duplicates a sibling's name, exiting the editor restores the last accepted name and keeps your other edits.
 - **`/command` Mode with Autocomplete & Batch Create**:
-  - Typing a prefix like `/de` highlights the longest match (`/details`); use `Tab`/`Shift+Tab` to cycle suggestions, press `Enter` to complete `/details `, and press `Enter` again to confirm.
+  - Typing a prefix like `/de` highlights the selected match (`/details`); use `Tab`/`Shift+Tab` to cycle suggestions, press `Enter` to complete `/details `, and press `Enter` again to confirm.
   - When typing `/project <path>`, a minimal **Destination** popup shows single-level matching child projects (`<name>/`) with inline completion and `Tab`/`Shift+Tab` cycling; `Enter` selects the match (`<name>/`) without creating yet, and `Enter` with no match creates the project (at root when there is no `/`, or inside the specified parent path).
   - Create multiple items at once using commas (e.g., `/task Setup DB, Auth API, Write Tests`).
 
@@ -123,7 +124,21 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 ### 3. How Implicit Auto-Sync & Fallback Work
 - **Automatic triggers**: Once signed in, `copitask` syncs implicitly on startup, ~1.5s after local mutations (`/project`, `/event`, `/task`, `/done`, `/del`, `:w`/`:wq`/`Ctrl+S`), every 60s in the background, and on quit (`copitask sync` also triggers a one-off CLI sync; `copitask logout` or `/logout` signs out).
 - **Local fallback**: If not signed in or offline, `copitask` runs normally on local storage (`[Local]` or `[Offline]` in the status bar; `[GDrive]` / `[Syncing]` when connected) and pushes pending changes once reconnected.
-- **Conflict & editor safety**: If both local and remote changed since the last sync, `copitask` keeps your local file and saves the remote copy alongside as `<slug>.conflict-<timestamp>.md`. Unsaved buffers in `/edit` are never overwritten by background pulls.
+- **Concurrent edits.** If you save locally while Drive downloads a different version, copitask keeps your edit and saves the remote version alongside it as `<slug>.conflict-<timestamp>.md`.
+
+### When Drive has several files with the same name
+
+Copitask can keep using a file it already tracks when all copies at that path have the same nonempty checksum and the local file still exists. It leaves the other copies untouched. If the copies disagree, the tracked file is unclear, or the local file is missing, Copitask skips that path and syncs the rest.
+
+The TUI shows `[Partial]` with the affected path and copy count. The `copitask sync` command lists every skipped path and returns a nonzero exit code. Compare the copies, keep the intended version in place, and move the others to a recovery folder outside `copitask/` in Drive. The next sync checks the path again.
+
+Local stores using the same login configuration take turns syncing. Each new upload reuses its reserved Drive ID after an interrupted request. Independent devices can still create same-name files simultaneously.
+
+### When sync pauses
+
+Each data directory remembers its Drive folder ID. If that folder is missing or you switch to a different folder or account, sync pauses and leaves your local files intact. Restore the original `copitask` folder to the root of the original account and run `copitask sync` to retry. For another account, use a separate data directory with `--data-dir`.
+
+On the first sync after upgrading an older manifest, copitask checks for a previously synced file with the same path and Drive ID. If none remain, sync pauses so you can verify both copies. Deleting individual files inside a verified folder still propagates, even if you delete the last file.
 
 ## Keybindings & Commands
 
@@ -135,22 +150,16 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 | | `gg` / `G` | Jump to top / bottom |
 | | `Ctrl+d` / `Ctrl+u`, `Tab` | Scroll open `/details` / focus right pane |
 | | `Esc` | Close open `/details` panel |
-| | `/` or `:` | Enter Command mode |
+| | `/` | Enter Command mode |
 | | `q` | Quit |
 | **`Details`** (Read-Only) | `j` / `k`, `Ctrl+d` / `Ctrl+u` | Scroll 1 line / 5 lines |
 | | `gg` / `G` | Jump to top / bottom |
 | | `y` | Yank document Markdown |
 | | `Tab`, `h`, `Left` | Focus left `Hierarchy` (keep panel open) |
-| | `/` or `:` | Enter Command mode |
+| | `/` | Enter Command mode |
 | | `Esc` or `q` | Close right panel |
-| **`Edit (VimNormal)`** | `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G` | Motions |
-| | `i`/`a`/`I`/`A`/`o`/`O`, `s`/`S` | Enter `VimInsert` (`s`/`S` substitutes char/line) |
-| | `v` / `V` / `Ctrl+q` | Enter Visual / Visual-Line / Visual-Block selection (`y`, `d`/`x`, `c`/`s`, `I`/`A` in block, `o`, `Esc`) |
-| | `x`, `X`, `D`, `d{w,b,$,0,d,j,k,G,gg}`, `u` | Delete chars, ranges, or lines; undo |
-| | `yy`/`Y`, `yw`/`yb`/`y$`/`y0`, `p`/`P` | Yank & paste (linewise or inline) |
-| | `Ctrl+S` | Quick save |
-| | `:` | Enter `VimCommand` (`:w`, `:q`, `:q!`, `:wq`, `:[%]s/old/new/[g]`) |
-| **`Command`** | `Tab` | Complete top match + space |
+| **`Edit`** | Editor shortcuts | Keys go to `$EDITOR`. Exit the editor to return to `Details`. |
+| **`Command`** | `Tab` / `Shift+Tab` | Cycle through suggestions |
 | | `Enter` | Complete partial prefix + space, or run command |
 | | `Esc` | Cancel |
 
@@ -164,7 +173,7 @@ OAuth tokens are saved locally at `$XDG_CONFIG_HOME/copitask/gdrive_tokens.json`
 | `/edit` | Open selected entity's Markdown file in embedded `$EDITOR` (default `vim`) inside the right panel |
 | `/done` | Toggle `done: true` / `done: false` in entity frontmatter (excludes from `Today`/`Ongoing`/`Overdue`) |
 | `/ongoing` | Toggle `ongoing: true` / `ongoing: false` on selected task (events enter `Ongoing` automatically when `start <= now <= end`) |
-| `/del` | Delete selected entity (with confirmation) |
+| `/del` | Delete the selected entity and its children. Press `y` to confirm or `Enter`, `n`, or `Esc` to cancel. |
 | `/login` | Sign in to Google Drive for implicit auto-sync |
 | `/logout` | Sign out of Google Drive (keeps local storage) |
 | `/update` | Update `copitask` from `main` branch and restart |

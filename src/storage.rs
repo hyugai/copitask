@@ -661,6 +661,12 @@ pub fn end_of_day_time() -> NaiveTime {
     NaiveTime::from_hms_opt(23, 59, 59).expect("valid end-of-day time")
 }
 
+fn parse_time(value: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(value, "%H:%M:%S")
+        .or_else(|_| NaiveTime::parse_from_str(value, "%H:%M"))
+        .ok()
+}
+
 /// Parses a leading `YYYY-MM-DD` date and optional `HH:MM[:SS]` time from strings
 /// like `"2026-12-17"`, `"2026-12-17 14:00"`, or `"2026-12-17T14:00"`.
 /// Date-only values default to `default_time`.
@@ -672,9 +678,7 @@ fn parse_datetime_with_default_time(value: &str, default_time: NaiveTime) -> Opt
     let rest = trimmed.get(10..).unwrap_or("").trim_start();
     let rest = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
     let time_token = rest.split_whitespace().next().unwrap_or("");
-    let time = NaiveTime::parse_from_str(time_token, "%H:%M:%S")
-        .or_else(|_| NaiveTime::parse_from_str(time_token, "%H:%M"))
-        .unwrap_or(default_time);
+    let time = parse_time(time_token).unwrap_or(default_time);
 
     Some(date.and_time(time))
 }
@@ -684,6 +688,15 @@ fn parse_datetime_with_default_time(value: &str, default_time: NaiveTime) -> Opt
 /// Date-only values default to `23:59:59`.
 pub fn parse_datetime_prefix(value: &str) -> Option<NaiveDateTime> {
     parse_datetime_with_default_time(value, end_of_day_time())
+}
+
+/// A task can specify just a local clock time. Leave empty and invalid values undated.
+pub fn task_due_datetime(value: &str, today: NaiveDate) -> Option<NaiveDateTime> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    parse_datetime_prefix(value).or_else(|| parse_time(value).map(|time| today.and_time(time)))
 }
 
 /// Parses a leading `YYYY-MM-DD` date prefix from strings like `"2026-12-17"` or `"2026-12-17 14:00"`.
@@ -787,9 +800,9 @@ fn sort_tasks_recursive(tasks: &mut [TaskItem], today: NaiveDate) {
     tasks.sort_by(|a, b| {
         a.done.cmp(&b.done).then_with(|| {
             cmp_by_date_to_today(
-                parse_datetime_prefix(&a.due),
+                task_due_datetime(&a.due, today),
                 &a.name,
-                parse_datetime_prefix(&b.due),
+                task_due_datetime(&b.due, today),
                 &b.name,
                 today,
             )
@@ -839,17 +852,6 @@ pub fn task_is_ongoing(task: &TaskItem) -> bool {
     !task.done && task.ongoing
 }
 
-/// Returns true when a Task's `due` date matches `today`.
-pub fn task_is_due_today(task: &TaskItem, today: NaiveDate) -> bool {
-    parse_date_prefix(&task.due) == Some(today)
-}
-
-/// Returns true when an undone Task's `due` datetime is strictly before `now`
-/// (date-only values default to `23:59:59`).
-pub fn task_is_overdue(task: &TaskItem, now: NaiveDateTime) -> bool {
-    !task.done && parse_datetime_prefix(&task.due).is_some_and(|dt| dt < now)
-}
-
 /// Returns true when an undone Event has ended (or started, if `end` is absent) strictly before `now`
 /// (date-only values default to `23:59:59`).
 pub fn event_is_overdue(event: &EventItem, now: NaiveDateTime) -> bool {
@@ -857,11 +859,6 @@ pub fn event_is_overdue(event: &EventItem, now: NaiveDateTime) -> bool {
         return false;
     }
     overdue_event_datetime(event).is_some_and(|dt| dt < now)
-}
-
-/// Returns true when an undone Task has a missing or unparseable `due` date.
-pub fn task_missing_due(task: &TaskItem) -> bool {
-    !task.done && parse_date_prefix(&task.due).is_none()
 }
 
 /// Returns true when an undone Event has a missing or unparseable `start` date.
@@ -1020,18 +1017,10 @@ mod tests {
         };
         assert!(event_is_today(&event, today));
 
-        let task = TaskItem {
-            slug: "t".into(),
-            name: "T".into(),
-            due: "2026-12-17".into(),
-            remaining: "1h".into(),
-            estimated: "2h".into(),
-            done: false,
-            ongoing: false,
-            file_path: PathBuf::new(),
-            subtasks: Vec::new(),
-        };
-        assert!(task_is_due_today(&task, today));
+        assert_eq!(
+            task_due_datetime("2026-12-17", today),
+            today.and_hms_opt(23, 59, 59)
+        );
     }
 
     #[test]
@@ -1091,11 +1080,13 @@ mod tests {
         make_task(&[], "Future Task", "2026-12-19 08:00");
         let parent_path = make_task(&[], "Today Parent", "2026-12-17 11:00");
         make_task(&[], "Today Midnight", "2026-12-17");
+        make_task(&[], "Time Only", "12:00");
 
         make_task(&parent_path, "Sub Undated", "");
         make_task(&parent_path, "Sub Past", "2026-12-15");
         make_task(&parent_path, "Sub Future", "2026-12-18");
         make_task(&parent_path, "Sub Today", "2026-12-17");
+        make_task(&parent_path, "Sub Clock", "09:00:05");
 
         let data = storage.load_all_with_date(today).unwrap();
 
@@ -1126,6 +1117,7 @@ mod tests {
             vec![
                 "Undated Task",
                 "Today Parent",
+                "Time Only",
                 "Today Midnight",
                 "Future Task",
                 "Past Recent",
@@ -1141,7 +1133,13 @@ mod tests {
         let sub_names: Vec<&str> = parent_task.subtasks.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             sub_names,
-            vec!["Sub Undated", "Sub Today", "Sub Future", "Sub Past"]
+            vec![
+                "Sub Undated",
+                "Sub Clock",
+                "Sub Today",
+                "Sub Future",
+                "Sub Past"
+            ]
         );
     }
 
@@ -1360,32 +1358,24 @@ mod tests {
     }
 
     #[test]
-    fn task_is_overdue_checks_date_and_done_status() {
-        let now = NaiveDate::from_ymd_opt(2026, 12, 17)
-            .unwrap()
-            .and_hms_opt(15, 0, 0)
-            .unwrap();
-        let make = |due: &str, done: bool| TaskItem {
-            slug: "t".into(),
-            name: "T".into(),
-            due: due.into(),
-            remaining: String::new(),
-            estimated: String::new(),
-            done,
-            ongoing: false,
-            file_path: PathBuf::new(),
-            subtasks: Vec::new(),
-        };
-
-        assert!(task_is_overdue(&make("2026-12-16", false), now));
-        assert!(task_is_overdue(&make("2026-12-16 23:59", false), now));
-        assert!(task_is_overdue(&make("2026-12-17 14:59", false), now));
-        assert!(!task_is_overdue(&make("2026-12-17 15:00", false), now));
-        assert!(!task_is_overdue(&make("2026-12-17 16:00", false), now));
-        assert!(!task_is_overdue(&make("2026-12-16", true), now));
-        assert!(!task_is_overdue(&make("2026-12-17", false), now));
-        assert!(!task_is_overdue(&make("2026-12-18", false), now));
-        assert!(!task_is_overdue(&make("", false), now));
+    fn task_deadlines_support_local_times_without_changing_event_dates() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        for (value, expected) in [
+            ("2026-12-16", yesterday.and_hms_opt(23, 59, 59)),
+            ("2026-12-16 23:59", yesterday.and_hms_opt(23, 59, 0)),
+            ("2026-12-17T14:59:45", today.and_hms_opt(14, 59, 45)),
+            (" 14:30 ", today.and_hms_opt(14, 30, 0)),
+            ("00:00:01", today.and_hms_opt(0, 0, 1)),
+            ("", None),
+            ("  ", None),
+            ("25:00", None),
+            ("14:30:99", None),
+            ("unplanned", None),
+        ] {
+            assert_eq!(task_due_datetime(value, today), expected, "{value}");
+        }
+        assert_eq!(parse_datetime_prefix("14:30"), None);
     }
 
     #[test]

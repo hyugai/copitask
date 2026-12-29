@@ -63,6 +63,8 @@ impl<W: Write> Write for SyncCursorBackend<W> {
 }
 
 impl<W: Write> Backend for SyncCursorBackend<W> {
+    type Error = io::Error;
+
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
@@ -307,6 +309,14 @@ fn main() -> Result<()> {
             let storage = Storage::new(data_dir.clone());
             storage.ensure_dirs()?;
             let stats = sync::cli_sync(&data_dir)?;
+            if let Some(warning) = stats.duplicate_warning() {
+                anyhow::bail!(
+                    "Partial sync (pulled: {}, pushed: {}, conflicts: {}). {warning}",
+                    stats.pulled,
+                    stats.pushed,
+                    stats.conflicts
+                );
+            }
             println!(
                 "Synced with Google Drive (pulled: {}, pushed: {}, conflicts: {}).",
                 stats.pulled, stats.pushed, stats.conflicts
@@ -461,7 +471,7 @@ mod tests {
                 "{out:?}"
             );
             assert!(
-                !out.contains(&format!("\x1b[1;3H  ")),
+                !out.contains("\x1b[1;3H  "),
                 "should not overdraw spaces before icon: {out:?}"
             );
             assert!(out.contains("\x1b[1;6HEvent"), "{out:?}");

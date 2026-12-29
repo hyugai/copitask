@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use chrono::NaiveDateTime;
+
 /// Top-level sections in the left hierarchy pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SectionKind {
@@ -78,6 +80,13 @@ impl TreeNodeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionSummary {
+    None,
+    Items { tasks: usize, events: usize },
+    MissingDates(usize),
+}
+
 /// A single visible row rendered in the left Hierarchy pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeRow {
@@ -85,10 +94,50 @@ pub struct TreeRow {
     pub name: String,
     pub depth: usize,
     pub has_children: bool,
+    pub has_active_tasks: bool,
+    pub missing_date: bool,
+    pub summary: SectionSummary,
+    /// Sort time for date sections. In Ongoing this is also the countdown target.
+    pub scheduled_at: Option<NaiveDateTime>,
     pub expanded: bool,
     pub done: bool,
     pub ongoing: bool,
     pub overdue: bool,
+}
+
+impl TreeRow {
+    pub fn new(id: TreeNodeId, name: &str, depth: usize) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            depth,
+            has_children: false,
+            has_active_tasks: false,
+            missing_date: false,
+            summary: SectionSummary::None,
+            scheduled_at: None,
+            expanded: false,
+            done: false,
+            ongoing: false,
+            overdue: false,
+        }
+    }
+
+    /// Shortcuts share the underlying icon but cannot expand in their section.
+    pub fn shortcut(
+        &self,
+        kind: fn(EntityRef) -> TreeNodeId,
+        scheduled_at: Option<NaiveDateTime>,
+    ) -> Self {
+        let entity = self.id.entity_ref().expect("only entities have shortcuts");
+        let mut row = Self::new(kind(entity.clone()), &self.name, 1);
+        row.scheduled_at = scheduled_at;
+        row.has_active_tasks = self.has_active_tasks;
+        row.ongoing = self.ongoing;
+        row.overdue = matches!(row.id, TreeNodeId::InOverdue(_));
+        row.missing_date = matches!(row.id, TreeNodeId::InMissingDate(_));
+        row
+    }
 }
 
 /// Parsed metadata, raw Markdown content, and recursive tasks for an Event.

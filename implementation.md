@@ -1,23 +1,25 @@
 # copitask Implementation Plan
 
-> Derived from [plan.md](./plan.md) with the finalized Ratatui TUI layout and names-only Hierarchy panel.
+> Derived from [plan.md](./plan.md) with the Ratatui layout and Hierarchy panel.
 
 ## 1. Overview & Core Requirements
 
 **copitask** is a Vim-style Terminal UI (TUI) built in Rust with **Ratatui**. It manages hierarchical events, projects, and nested tasks/subtasks, pairing a clean tree browser on the left with a live Markdown metadata panel on the right and a `/command` CRUD prompt at the bottom.
 
 ### Key Design Decisions
-- **Names-only Hierarchy (Left Pane)**: Displays only section headers (`Overdue`, `Today`, `events`, `projects`) and entity names with Nerd Font icons and indentation (no `▼`/`▸` fold glyphs, and no inline dates, durations, or parent tags; the only counts shown are the `(\u{f063b} : <count>, \u{f0820} : <count>)` summary suffixes on `Overdue` and `Today`, and red `(\u{f0692} : <count>)` missing-date counts on `events` and `projects`, omitting zero counts). All sections start collapsed when opening `copitask`. Icons: `Overdue` `\u{f0955}` (red when non-empty), `Today` `\u{f00f6}`, `events`/`projects` section headers `\u{f0da}` (closed) / `\u{f0d7}` (open), events `\u{26a1}\u{fe0e}` (empty) / `\u{f0e7}` (has tasks), projects `\u{f115}` (open) / `\u{f07b}` (closed) / `\u{f114}` (empty), tasks/subtasks `\u{f0130}` (undone) / `\u{f1927}` (done), missing due/start date marker `\u{f128}` appended to root-level active undated items (rendered with red foreground matching `Overdue`). Active undated tasks/subtasks appear at root level (`depth: 1`) of their section (`events` or `projects`) as symlink rows sorted alphabetically (interleaved with active undated events in `events`), while canonical nested copies inside their parent event/project remain unflagged. Completed (`done: true`) entities are styled dimmed/crossed-out while remaining names-only and excluded from missing-date counts/markers.
+- **Hierarchy** opens with all five sections collapsed. Indented names use a single three-cell icon column. Only `Ongoing` rows show a countdown. Completed names are dimmed and crossed out.
+- **Section summaries** show task and event counts in `Overdue`, `Ongoing`, and `Today`. The `events` and `projects` headers show red missing-date counts. All summaries omit zero counts. Active undated shortcuts and standalone undated events appear in alphabetical order at the top of their section with a red `` suffix. Nested copies keep their usual styling.
 - **Date/Time-to-Today Sorting**:
   - `events`, `tasks`, and `subtasks` are sorted with active (`done: false`) items first, then completed (`done: true`) items; within each group, items missing `start`/`due` sort first alphabetically, followed by today & upcoming (`>= today`) chronologically ascending, then past/overdue (`< today`) most-recent first (descending), with case-insensitive `name` tie-breaking. `projects` sort active projects before completed projects, alphabetically by `name`.
   - `Today` interleaves today's active (`done: false`) events and tasks chronologically by time of day (with case-insensitive `name` tie-breaking); items marked `done: true` (or nested under a `done: true` parent) are excluded from `Today`.
-  - `Overdue` lists active (`done: false`) tasks, subtasks, and events whose date (`due` for tasks; `end` if present else `start` for events) is strictly before `today` (excluding tasks under `done: true` parents), sorted most-recent first (descending by date/time, then case-insensitive `name`). Creating projects, events, or tasks is disabled while `Overdue` or any item inside `Overdue` is selected.
+  - `Overdue` lists active items after their deadline, including items due earlier today. Ongoing tasks and events stay in `Ongoing`. Both sections exclude completed branches and block creation commands.
 - **Markdown Metadata (Right Pane, On-Demand via `/details` and `/edit`)**: All entity metadata (`name`, `start`–`end`, `due date`, `estimated remaining time`, `estimated time to complete`, `done`, `docs` / `related docs/notes`) lives in an editable Markdown file. The right-sided panel starts hidden (`Hierarchy` at 100% width) and opens in a 40%/60% split when `/details` or `/edit` is run.
 - **Vim-Style Modal Flow**:
   - **Normal mode**: Browse the left hierarchy (`j`/`k` and `<number>j`/`<number>k` movement, `<number>G` jump to 1-based line, `gg`/`G`, `h`/`l` fold/unfold, `ff` fuzzy search using the bottom command input box with a dimmed backdrop and live results popup anchored directly above it—hidden until typing—using `Tab`/`Shift+Tab` to move and `Enter` to jump; selected match renders bold `Color::Cyan` name (crossed out if done) and `Color::Gray` breadcrumb on `Color::DarkGray`) with hybrid relative line numbers (current row's 1-based line number left-aligned and highlighted in yellow/bold; relative distance right-aligned in dark gray on other rows; row selection background starts after the line number gutter). Right panel starts hidden (`PanelMode::Hidden`, 100% width), or stays open in a 40%/60% split when `/details` is active so browsing live-updates the read-only preview.
   - **Details mode**: Triggered by `Tab` while `/details` is open—focuses the right-sided read-only panel for scrolling (`j`/`k`, `Ctrl+d`/`Ctrl+u`, `gg`/`G`), yanking (`y`), and entering Command mode (`/`, e.g. `/edit`); `Tab`/`h`/`Left` returns focus to `Normal` (Hierarchy), and `Esc` or `q` closes the panel back to `Normal` (`PanelMode::Hidden`).
   - **Command mode**: Bottom input box triggered with `/` (from `Normal` or `Details`) to execute CRUD `/command`s.
-  - **Edit mode (In-Pane Vim Editor)**: Triggered by `/edit` to open/focus the right-sided panel directly in Vim modal sub-modes (`VimNormal`, `VimInsert`, `VimCommand`). Exiting (`:q`, `:q!`, `:wq`) returns to `Normal` with `PanelMode::Details` open (Left Hierarchy focused).
+  - **Edit mode** opens the configured terminal editor in the right pane. Exiting returns focus to read-only `Details`.
+
 
 ---
 
@@ -27,7 +29,7 @@
 | :--- | :--- | :--- |
 | TUI framework | `ratatui` | Layout splitting, widgets, borders, styling |
 | Terminal backend | `crossterm` | Raw mode, alternate screen, keyboard events |
-| In-pane Vim editor | Built-in `MarkdownEditor` | Multi-line Vim modal buffer (`Normal` / `Insert` / `:ex`) inside the right panel for `/edit` |
+| Embedded editor | `portable-pty` and `vt100` | Run `$EDITOR`, falling back to `$VISUAL` and then `vim`, in the right pane |
 | Markdown rendering | Built-in styled parser | Styled read-only rendering (`#`, `##`, bullets, `` `code` ``, `**bold**`) in `/details` mode |
 | Metadata parsing | Built-in YAML frontmatter parser | Syncing frontmatter fields (`name`, `due`, `start`, `end`, `remaining`, `estimated`, `done`) |
 | Date/time handling | `chrono` | Computing `Today` / `Overdue` membership and sorting events/tasks by date/time relative to `today` |
@@ -41,69 +43,101 @@
 
 **Default (`Normal`, Right Panel Hidden — 100% Hierarchy):**
 ```text
-+--- Hierarchy (Normal) ---------------------------------------------------------------+
+ NORMAL  [GDrive]  projects > Backend
++--------------------------------------------------------------------------------------+
 | 󰥕 Overdue (󰘻 : 1)                                                                    |
 |   󰄰 Fix legacy auth bug                                                              |
-| 󰃶 Today (󰘻 : 1, : 1)                                                                |
-|    Standup                                                                          |
+|  Ongoing (󰘻 : 1)                                                                    |
+|    00:15:32  󰄰 Review logs                                                           |
+| 󰃶 Today (󰘻 : 1, 󰠠 : 1)                                                               |
+|   ⚡︎ Standup                                                                          |
 |   󰄰 Design API Schema                                                                |
 |  events                                                                             |
-|    Standup                                                                          |
-|    Design Sync                                                                      |
+|   ⚡︎ Standup                                                                          |
+|    Design Sync                                                                      |
 |  projects                                                                           |
 |    Backend                                                                          |
 |     󰄰 Setup DB                                                                       |
-|     󰄰 Design API Schema                                                              |
+|     󰘼 Design API Schema                                                              |
 |       󰄰 Write OpenAPI spec                                                           |
 +--------------------------------------------------------------------------------------+
-| NORMAL | projects > Backend > Design API Schema | j/k: move  h/l: fold  /: cmd       |
-+--- Command --------------------------------------------------------------------------+
-| /_                                                                                   |
++--------------------------------------------------------------------------------------+
+| j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit                                     |
 +--------------------------------------------------------------------------------------+
 ```
 
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
-+--- Hierarchy -------------------------+--- Design API Schema [READ-ONLY] ------------+
+ DETAILS  [GDrive]  projects > Backend
++---------------------------------------+--- Design API Schema [READ-ONLY] ------------+
 | 󰥕 Overdue (󰘻 : 1)                     | Design API Schema                            |
 |   󰄰 Fix legacy auth bug               |                                              |
-| 󰃶 Today (󰘻 : 1, : 1)                 | Due:         2026-12-17                    |
-|    Standup                           | Remaining:   2h                              |
+|  Ongoing (󰘻 : 1)                     |                                              |
+|    00:15:32  󰄰 Review logs            |                                              |
+| 󰃶 Today (󰘻 : 1, 󰠠 : 1)                | Due:         2026-12-17                    |
+|   ⚡︎ Standup                           | Remaining:   2h                              |
 |   󰄰 Design API Schema                 | Estimated:   4h                              |
 |  events                              |                                              |
-|    Standup                           |                                              |
-|    Design Sync                       | Docs                                         |
+|   ⚡︎ Standup                           |                                              |
+|    Design Sync                       | Docs                                         |
 |                                       | • Finalize OAuth2 scopes before kickoff.     |
 |  projects                            | • See auth-flow.md for sequence notes.       |
 |    Backend                           |                                              |
 |     󰄰 Setup DB                        |                                              |
-|     󰄰 Design API Schema               |                                              |
+|     󰘼 Design API Schema               |                                              |
 |       󰄰 Write OpenAPI spec            |                                              |
 |       󰄰 Validate payloads             |                                              |
 |    Web                               |                                              |
 +---------------------------------------+----------------------------------------------+
-| DETAILS  projects > Backend > Design API Schema  |  j/k: scroll  Tab/h: left pane    |
-+--- Command --------------------------------------------------------------------------+
-| Press / to enter Command mode (/project, /event, /task, /details, /edit, /done, /del)|
++--------------------------------------------------------------------------------------+
+| j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close         |
 +--------------------------------------------------------------------------------------+
 ```
 
 ### Ratatui Layout Constraints
 1. **Root (`Direction::Vertical`)**
-   - `Constraint::Length(1)` → Top breadcrumb bar (full-width selected target path; progressively shortens ancestors with `…`, dimming parent segments and highlighting the leaf)
-   - `Constraint::Min(0)` → Main workspace (single-pane 100% `Hierarchy` when `PanelMode::Hidden`, 2-pane 40%/60% split when `PanelMode::Details` or `PanelMode::Edit`)
-   - `Constraint::Length(1)` → Status bar (mode badge, sync badge, key hints / transient feedback)
-   - `Constraint::Length(3)` → Bottom Command input box (`Block::bordered().title(" Command ")`)
+   - `Constraint::Length(1)` → Top bar (left-aligned mode and sync badges, followed by the parent breadcrumb excluding the selected entity itself, progressively shortened with `…`)
+   - `Constraint::Min(0)` → Main workspace (single-pane 100% `Hierarchy` when `PanelMode::Hidden`, 2-pane 40%/60% split when `PanelMode::Details` or `PanelMode::EmbeddedEditor`)
+   - `Constraint::Length(3)` → Bottom command/hints box (transient feedback, `Partial` sync warnings, hints when idle; titled input + right-aligned hints when active)
 2. **Main Workspace (`Direction::Horizontal`)**
    - When `PanelMode::Hidden`:
      - `Constraint::Percentage(100)` → **Left Pane (Hierarchy)**
-   - When `PanelMode::Details` or `PanelMode::Edit`:
+   - When `PanelMode::Details` or `PanelMode::EmbeddedEditor`:
      - `Constraint::Percentage(40)` → **Left Pane (Hierarchy)**
      - `Constraint::Percentage(60)` → **Right Pane (Markdown Metadata)**
 
+### Hierarchy icons and completion
+
+An empty icon means there are no unfinished tasks under that row. Projects check their own tasks and those in active events and subprojects at every depth, including collapsed branches. Completed children and their descendants do not count toward a parent's icon.
+
+| Row | With unfinished tasks | Without unfinished tasks |
+| --- | --- | --- |
+| Project | `` expanded or `` collapsed | `` |
+| Event | `` | `⚡︎` |
+| Unfinished parent task | `󰘼` | `󰄰` |
+| Ongoing task or event outside `Ongoing` | `` | `` |
+| Overdue task outside `Overdue` | `󰥕` | `󰥕` |
+
+Task icons take priority in this order — completed `󱤧`, ongoing, overdue, nesting, incomplete. A red `󰥕` replaces the normal task icon without shifting the name. Overdue events keep their event icon. Inside `Overdue` and `Ongoing`, the section identifies the status and the row keeps its normal task or event icon.
+
+Folding uses `TreeRow.has_children`, so rows with completed children stay expandable. Reopening a task with `/done` updates the icons immediately.
+
+`src/app/hierarchy.rs` builds the rows, folds, and section counts in one traversal. Each row carries its icon state in `has_active_tasks`. Only root shortcuts and standalone undated events receive the missing-date marker. Drawing a frame reads the prepared rows. Clock updates rebuild them on the next event start, the second after an inclusive deadline, a backward clock jump, or a date change.
+
+The details pane uses Ratatui's `Paragraph::line_count` with the same inner width and wrapping options as the renderer. This requires the `unstable-rendered-line-info` feature of Ratatui 0.29.
+
+### Ongoing countdowns
+
+Each `Ongoing` row displays a clock before its icon. `TreeRow.scheduled_at` holds the same local timestamp used for sorting, taken from the task’s `due` or the event’s `end`. Rendering subtracts `AppState.now` from that timestamp. The existing clock updates the display every second without a separate timer or a tree rebuild on each tick.
+
+- Positive and zero values use `HH:MM:SS`. Hours can exceed 24.
+- A task still marked ongoing after its deadline stays in this section with a red negative clock, such as `-00:05:12`. An event leaves this section one second after its end.
+- An ongoing task without a usable deadline shows a dim `--:--:--`.
+- A narrow pane hides the clock if there is insufficient room for the icon and four name cells.
+
 ### Event Icon Width and Tmux Redraws
 
-The hierarchy reserves three cells for each event icon and its padding. Events with tasks use `` (`U+F0E7`). Events without tasks use `⚡︎` (`U+26A1 U+FE0E`). The selector requests text presentation, and terminals can assign the sequence different widths.
+The hierarchy reserves three cells for each event icon and its padding. Events with unfinished tasks use `` (`U+F0E7`). Events without unfinished tasks use `⚡︎` (`U+26A1 U+FE0E`). The selector requests text presentation, and terminals can assign the sequence different widths.
 
 In `src/ui/hierarchy.rs`, Ratatui lays out the empty-event icon with a two-cell placeholder and a one-cell gap. After layout, the renderer replaces the placeholder with the text-style bolt plus a space. In `src/main.rs`, `SyncCursorBackend` draws the bolt and its trailing space(s) in a single pass, avoiding overdraw artifacts outside tmux. The next draw starts with an absolute cursor move so the label position is independent of the bolt's cursor advance.
 
@@ -113,7 +147,7 @@ When `/details` or `/edit` opens the split view, tmux can reconstruct the row fr
 - **Normal mode**: Left pane border highlighted (`Color::Cyan`), bottom border `Color::DarkGray` (right pane hidden or unfocused), default terminal cursor.
 - **Details mode**: Right pane border highlighted (`Color::Cyan`), left & bottom borders `Color::DarkGray`, title shows `[READ-ONLY]`.
 - **Command mode**: Bottom input box border highlighted (`Color::Yellow`), terminal cursor switched to `SteadyBar`.
-- **Embedded `$EDITOR` (`/edit`)**: Spawns `$EDITOR` (falling back to `$VISUAL`, then `vim`) inside a PTY (`portable-pty` + `vt100`) rendered directly inside the 60% right-hand panel (`Color::Magenta` border, title ` <name> [<program>] `), keeping the 40% left `Hierarchy` visible. Passes `-c "set number relativenumber"` and `ttimeoutlen=10` for `vim`/`nvim`, using a constant block cursor (`SteadyBlock`) across editor modes to avoid cursor-shape flicker. All keys go strictly to the embedded editor until exit. On live `:w` saves, the left `Hierarchy` reloads and syncs immediately (warning if a duplicate sibling `name:` conflict is detected); on exit (`:wq` / `:q` / `:q!`), duplicate renames revert to the original content and the right panel switches to read-only `Details` mode (`AppMode::Details`).
+- **Embedded `$EDITOR` (`/edit`)**: Spawns `$EDITOR` (falling back to `$VISUAL`, then `vim`) inside a PTY (`portable-pty` + `vt100`) rendered directly inside the 60% right-hand panel (`Color::Magenta` border, title ` <name> [<program>] `), keeping the 40% left `Hierarchy` visible. Passes `-c "set number relativenumber"` and `ttimeoutlen=10` for `vim`/`nvim`, using a constant block cursor (`SteadyBlock`) across editor modes to avoid cursor-shape flicker. All keys go strictly to the embedded editor until exit. On live `:w` saves, the left `Hierarchy` reloads and syncs immediately (warning if a duplicate sibling `name:` conflict is detected); on exit (`:wq` / `:q` / `:q!`), only a duplicate name reverts to the last valid name and the right panel switches to read-only `Details` mode (`AppMode::Details`).
 
 ---
 
@@ -121,16 +155,16 @@ When `/details` or `/edit` opens the split view, tmux can reconstruct the row fr
 
 ### Entity Hierarchy
 - **`Overdue`**: Separate virtual section placed above `Ongoing` and `Today`, listing active (`done: false`, `ongoing: false`) events and event/project tasks/subtasks whose deadline (`end` else `start` for events; `due` for tasks) is strictly before the current local date/time `now` (excluding items inside `done: true` parents). Date-only values default to `23:59:59`, so items due today without an explicit time stay in `Today` until the next day, while same-day items with an explicit time that has already passed move automatically into `Overdue` (refreshed live as the clock advances). Ordered most-recent first (descending by deadline, then case-insensitive `name`). No projects, events, or tasks can be created while `Overdue` (or any item inside it) is selected; `/details`, `/edit`, `/done`, `/ongoing`, and `/del` operate on the underlying entity directly. On startup, the initial selection lands on `Today` so `/project`, `/event`, and `/task` work immediately.
-- **`Ongoing`**: Separate virtual section placed between `Overdue` and `Today`, listing active (`done: false`) event/project tasks/subtasks marked `ongoing: true` (via `/ongoing`, excluding tasks inside `done: true` parents) and active events whose time range spans `now` (`start <= now <= end`, strictly time-derived; date-only `start` defaults to `00:00:00` and date-only `end` defaults to `23:59:59`, keeping child tasks' own flags independent). Exclusive view: ongoing items are omitted from `Today` and `Overdue` (while remaining in their canonical position under `events` / `projects`). The `Ongoing` header uses `Color::Blue` and icon `\u{f46a}` (``) with `(tasks, events)` summary counts; rows inside `Ongoing` keep their default leading icons (`\u{f0130}` for tasks, `\u{f063c}` for nesting tasks with subtasks, `\u{f0e7}` for events with tasks, `\u{26a1}\u{fe0e}` for events without tasks, with padding inside the hierarchy icon slot to support one- and two-cell terminals), while canonical / missing-date ongoing rows under other sections replace their leading icon with `\u{f28d}  ` (tasks with subtasks and events with tasks) or `\u{eba5}  ` (tasks without subtasks and events without tasks) in `Color::Blue` (all `Project`, `Event`, and `Task` entity icons use a consistent 3-cell column). Similarly, overdue non-ongoing tasks outside `Overdue` prepend `\u{f0955}  ` in `Color::Red` before their default icon (overdue events stay unchanged). Ordered descending by deadline then case-insensitive `name`. No projects, events, or tasks can be created while `Ongoing` (or any item inside it) is selected; `/done` clears `ongoing: false`, and `/ongoing` clears `done: false`.
+- **`Ongoing`** lists unfinished tasks marked `ongoing: true` and events where `start <= now <= end`. Date-only starts use `00:00:00` and date-only ends use `23:59:59`. Each task has its own ongoing flag. Ongoing items remain under their project or event and are excluded from `Today` and `Overdue`. Completed branches are excluded. Rows sort by deadline descending, then by name ignoring case. The blue `` header shows task and event counts. Creation commands are disabled here.
 - **`Today`**: Virtual aggregated section listing active (`done: false`), non-ongoing, non-overdue events occurring today and active, non-ongoing, non-overdue event/project tasks or subtasks whose `due` date matches today, interleaved chronologically by time of day (with case-insensitive `name` tie-breaking). Selecting an item in `Today` targets the underlying `Event` or `Task` directly. Items marked `done: true` (or inside a `done: true` event/project/parent task), marked `ongoing: true`, or already in `Overdue` are excluded from `Today`.
 - **`events`**: Top-level scheduled events (active undated events interleaved alphabetically with symlink rows for active undated event tasks/subtasks at `depth: 1`, then dated/completed events sorted by date/time relative to `today`). Events can also contain recursive `tasks` and nested `subtasks` (canonical nested copies keep normal styling; sorted at each level by `due` date/time relative to `today` with undated items first).
-- **`projects`**: Root-level symlink rows for active undated project events and tasks/subtasks (sorted alphabetically at `depth: 1`), followed by top-level projects (active first, then completed, sorted alphabetically by `name`). Projects can be nested arbitrarily inside other projects (`projects/<parent>/projects/<child>/_project.md`); typing `/project <path>` or `/event <path>` uses shell-style single-level path completion with a minimal `Destination` popup (matching active child project names only, formatted as `<name>/`) and inline gray suffix completion, cycled with `Tab`/`Shift+Tab`. Each project contains recursive sub-projects (rendered first), nested **events** (`projects/<path>/events/<slug>.md`, promoted to `<slug>/_event.md` when adding tasks), and recursive `tasks` (canonical nested copies keep normal styling; sorted at each level by completion and date/time relative to `today` with undated items first). Marking a parent project `done: true` excludes its entire nested subtree (including nested events) from `Today`, `Ongoing`, `Overdue`, missing-date symlinks, and header counts.
+- **`projects`**: Root-level symlink rows for active undated project events and tasks/subtasks (sorted alphabetically at `depth: 1`), followed by top-level projects (active first, then completed, sorted alphabetically by `name`). Projects can be nested arbitrarily inside other projects (`projects/<parent>/projects/<child>/_project.md`); typing `/project <path>`, `/event <path>`, or `/task <path>` uses shell-style single-level path completion with a minimal `Destination` popup (matching active child names only, formatted as `<name>/`) and inline gray suffix completion, cycled with `Tab`/`Shift+Tab`. Each project contains recursive sub-projects (rendered first), nested **events** (`projects/<path>/events/<slug>.md`, promoted to `<slug>/_event.md` when adding tasks), and recursive `tasks` (canonical nested copies keep normal styling; sorted at each level by completion and date/time relative to `today` with undated items first). Marking a parent project `done: true` excludes its entire nested subtree (including nested events) from `Today`, `Ongoing`, `Overdue`, missing-date symlinks, and header counts.
 
 ### Sorting Rules (Relative to `today`)
 - **Completion Grouping**: At every level (`events`, `projects`, `tasks`, `subtasks`), active items (`done: false` or omitted) are ordered before completed items (`done: true`).
 - **Date/Time Parsing**:
   - **Events**: Missing `start` (empty or unparseable) sorts in the undated bucket regardless of `end`. Otherwise, parse `start`; multi-day events spanning `today` (`start <= today <= end`) use `today` at `00:00` as their effective sort timestamp when `start < today`, or `start` when `start == today`.
-  - **Tasks & Subtasks**: Parse `due`.
+  - **Tasks and subtasks** also accept a time-only `due` in `HH:MM` or `HH:MM:SS` format. The app uses the current local date for sorting, section membership, overdue icons, and countdowns. At midnight the same time applies to the new day. The Markdown value stays unchanged. Empty or unparseable values remain undated.
   - **Supported Formats**: `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`), optional `:SS`, and date-only `YYYY-MM-DD` (defaulting time to `23:59:59`).
 - **Ordering Buckets (within active and completed groups)**:
   1. **Undated / Unparseable**: Placed first (alphabetical tie-breaker).
@@ -213,43 +247,45 @@ User task/event data is **not** stored inside the repository (`.copitask/` and `
 
 ---
 
+### Sync safeguards
+
+The sync manifest records the Drive root folder ID. An absent or changed root stops synchronization before any file transfer or deletion. A legacy manifest with tracked files must match at least one path and Drive file ID before it can adopt a folder. A verified folder can legitimately contain zero files.
+
+The worker groups Drive files by relative path. Repeated listings of the same file count once. If multiple copies have matching nonempty checksums, the local file exists and the manifest identifies a copy, sync uses that ID. It leaves all other copies untouched. Otherwise it skips the path, preserves its manifest entry and continues syncing unrelated paths. A local deletion is deferred whenever multiple copies remain.
+
+The TUI shows `[Partial]` for skipped paths. The CLI reports each path and copy count and exits with an error on partial sync. Compare the files, move extra versions outside the synced folder and retry. An invalid Drive path component or an ambiguous root still pauses the entire pass.
+
+The background worker, login sync and CLI sync hold both a per-store `.sync.lock` and a shared `.drive-sync.lock` next to the Google login configuration. Before creating a Markdown file, sync saves a [pre-generated Drive ID](https://developers.google.com/workspace/drive/api/guides/create-file) in the manifest's `pending_creates` map. Retries reuse that ID. The client rechecks the parent and filename before uploading. Separate devices do not share the local lock, so simultaneous creates can still collide.
+
+After a download, the worker rereads the local file before deciding whether to apply the remote version. When both versions changed, the worker preserves the remote version in a conflict copy and uploads the current local bytes. The manifest records the hash of the bytes transferred. Sync also rechecks the local file before applying a remote deletion.
+
 ## 5. Modal State Machine & Keybindings
 
 ```rust
-pub enum VimMode {
-    Normal,
-    Insert,
-    Command,
-    Visual,
-    VisualLine,
-}
-
 pub enum PanelMode {
     Hidden,
     Details,
-    Edit,
+    EmbeddedEditor,
 }
 
 pub enum AppMode {
     Normal,
     Details,
     Command,
-    Edit { vim_mode: VimMode },
+    FuzzySearch,
+    Edit,
     ConfirmDelete { target: EntityRef, label: String },
 }
 ```
 
-| Mode | Active Widget | Keybindings | Transitions |
-| :--- | :--- | :--- | :--- |
-| **`Normal`** | Left Hierarchy `List` (100% when hidden; 40% when `/details` open) | `j` / `k`: move down/up (live-updates open `/details`)<br>`h` / `l` or `Enter`: collapse/expand node<br>`gg` / `G`: jump to top/bottom<br>`Ctrl+d` / `Ctrl+u`: scroll open `/details`<br>`Tab`: focus open right pane<br>`Esc`: close open `/details`<br>`q`: quit | `Tab` (when `/details` open) → `Details`<br>`/` (or `:`) → `Command` |
-| **`Details`** | Right Read-Only Panel (40%/60% split) | `j` / `k`: scroll down/up<br>`Ctrl+d` / `Ctrl+u`: page scroll<br>`gg` / `G`: top/bottom<br>`y`: yank document markdown<br>`Tab` / `h` / `Left`: focus left Hierarchy<br>`Esc` / `q`: close right panel | `Tab` / `h` / `Left` → `Normal` (panel stays open)<br>`Esc` / `q` → `Normal` (`PanelMode::Hidden`)<br>`/` (or `:`) → `Command` |
-| **`Command`** | Bottom input box | Type `/command [args]`<br>`Tab`: complete longest match + space<br>`Enter`: complete partial prefix to longest match + space (or run if complete)<br>`Esc`: cancel | `Esc` → previous focus (`Normal` or `Details`)<br>`/details` → `Normal` (`PanelMode::Details`)<br>`/edit` → `Edit { vim_mode: VimMode::Normal }`<br>`/done` → toggle `done` & reload (`Normal` or `Details`)<br>`/del` → `ConfirmDelete` |
-| **`Edit (VimNormal)`** | Right `MarkdownEditor` (block cursor) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`<br>Search: inline `f`/`F`/`t`/`T` + `<char>` (with `<number>`, `;`/`,`), global `/<pattern>` (`n`/`N`, `Esc` clears highlight)<br>Edits: `x` / `X`, `s` / `<number>s` / `S` (substitute char(s)/line → Insert), `D` / `d$` / `d0` / `dw` / `db`, `dd` / `dj` / `dk` / `dG` / `dgg`, `u` (undo)<br>Yank/Paste: `yy`/`Y` (line), `yw`/`yb`/`y$`/`y0` (inline), `p`/`P` (linewise below/above, or inline after/before)<br>`Ctrl+S`: quick save | `i`/`a`/`I`/`A`/`o`/`O`/`s`/`S` → `VimInsert`<br>`v` / `V` / `Ctrl+q` → `VimVisual` / `VimVisualLine` / `VimVisualBlock`<br>`/` → `VimSearch`<br>`:` → `VimCommand` |
-| **`Edit (VimSearch)`** | Right editor search prompt (bar cursor) | Type pattern for case-insensitive live jump & yellow match highlights | `Enter` → lock pattern & `VimNormal`<br>`Esc` → restore origin & `VimNormal` |
-| **`Edit (VimVisual / VimVisualLine / VimVisualBlock)`** | Right `MarkdownEditor` (block cursor + highlighted selection) | Motions: `h`/`j`/`k`/`l`, `w`/`b`, `0`/`$`, `gg`/`G`, `o` (swap anchor)<br>Operators: `y`/`Y` (yank selection/block), `d`/`x`/`X` (delete selection/block), `c`/`s`/`S` (change selection/block → Insert), `I`/`A` in `VimVisualBlock` (multi-line column insert → Insert)<br>`v`/`V`/`Ctrl+q`: switch or toggle off; `Ctrl+S`: quick save | `y`/`d`/`x`/`Esc` → `VimNormal`<br>`c`/`s`/`S` (and `I`/`A` in block) → `VimInsert` |
-| **`Edit (VimInsert)`** | Right `MarkdownEditor` (thin vertical bar cursor) | Type Markdown text, `Enter`, `Tab`, `Backspace`, `Delete`, arrow keys, `Home`/`End`<br>`Ctrl+S`: quick save | `Esc` → `VimNormal` |
-| **`Edit (VimCommand)`** | Right editor ex prompt | `:w` save file & refresh tree<br>`:q` exit if clean (warns if dirty)<br>`:q!` discard edits & exit<br>`:wq` save & exit<br>`:[%]s/old/new/[g]` substitute text | `Esc` → `VimNormal`<br>`:q` / `:q!` / `:wq` → `Normal` (`PanelMode::Details` open, Left Hierarchy focused) |
-| **`ConfirmDelete`** | Bottom input box | `y` / `Enter`: delete entity & children<br>`n` / `Esc`: cancel | Confirm → `Normal` (`PanelMode::Hidden`)<br>Cancel → previous focus |
+| Mode | Actions | Transitions |
+| --- | --- | --- |
+| Normal | Navigate with `j` and `k`. Fold with `h`, `l`, or `Enter`. | `/` opens Command, `ff` opens search, and `Tab` focuses an open Details panel. |
+| Details | Scroll with `j`, `k`, `Ctrl+d`, `Ctrl+u`, `gg`, or `G`. Yank with `y`. | `Tab` or `h` returns to the hierarchy. `Esc` or `q` closes the panel. `/` opens Command. |
+| Command | Cycle suggestions with `Tab` or `Shift+Tab`. Press `Enter` to complete or execute. | `Esc` returns to the previous pane. |
+| FuzzySearch | Type a query and cycle results with `Tab` or `Shift+Tab`. | `Enter` jumps to the selection. `Esc` cancels. |
+| Edit | All keys go to the configured editor. Saves refresh the hierarchy. | Exiting opens read-only Details with focus on the right. |
+| ConfirmDelete | Only `y` or `Y` deletes the selected entity and its children. | `Enter`, `n`, `N`, or `Esc` cancels. |
 
 ---
 
@@ -261,12 +297,12 @@ Commands are entered in the bottom input box in **Command mode**:
 | :--- | :--- | :--- | :--- |
 | **Create** | `/project <names>` | Global (blocked inside `Overdue` and `Ongoing`) | Creates one or more projects (comma-separated, e.g. `/project Backend, Web` or `/project Parent/Sub`). When no `/` is specified, defaults to the currently selected project (or the owning project when a project task/subtask is selected, including via `Today` or missing-date symlinks), or root `projects` otherwise; prefix with `/` (e.g. `/project /Top`) to force root. Expands `projects` (and parent path), selects the last created project, and keeps focus in `Normal` (`PanelMode::Hidden`). Refused with status error if `Overdue`, `Ongoing`, or an item inside either is selected. |
 | **Create** | `/event <names>` | Global (blocked inside `Overdue` and `Ongoing`) | Creates one or more events (comma-separated, e.g. `/event Standup, Sync` or `/event Work/Sprint Sync`). When no `/` is specified, defaults to the currently selected project (or the owning project when a project event or task is selected), or root `events/` otherwise; prefix with `/` (e.g. `/event /Solo`) to force root. Expands `events` (or `projects` + parent path), selects the last created event, and keeps focus in `Normal` (`PanelMode::Hidden`). Refused with status error if `Overdue`, `Ongoing`, or an item inside either is selected. |
-| **Create** | `/task <names>` | Must have `Today`, an `Event`, `Project`, or `Task` selected (including items viewed via `Today`; blocked inside `Overdue` and `Ongoing`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`).<br>If `Overdue`, `Ongoing`, or an item inside either is selected → displays `"Cannot create projects, events, or tasks in Overdue"` (or `Ongoing`).<br>If `Today` header is selected → ensures an `Inbox` project exists and creates task(s) under it with `due: YYYY-MM-DD` set to today.<br>If an `Event` or `Project` is selected (including via `Today`) → adds sibling top-level tasks under it (promoting flat `events/<slug>.md` to `events/<slug>/_event.md` when needed, setting `due` to today when invoked from `Today`).<br>If a `Task`/`Subtask` is selected (including via `Today` or missing-date symlinks) → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select Today, an event, project, or task first"` in the status bar.<br>Selects the last created task and keeps focus in `Normal` (`PanelMode::Hidden`). |
+| **Create** | `/task <names>` | Must have `Today`, an `Event`, `Project`, or `Task` selected (including items viewed via `Today`; blocked inside `Overdue` and `Ongoing`) | Supports comma-separated names (e.g. `/task Setup DB, Auth API`). Every newly created task defaults to `due: YYYY-MM-DD` set to today's local date (end-of-day `23:59:59`, clearable in `/edit`).<br>If `Overdue`, `Ongoing`, or an item inside either is selected → displays `"Cannot create projects, events, or tasks in Overdue"` (or `Ongoing`).<br>If `Today` header is selected → ensures an `Inbox` project exists and creates task(s) under it.<br>If an `Event` or `Project` is selected (including via `Today`) → adds sibling top-level tasks under it (promoting flat `events/<slug>.md` to `events/<slug>/_event.md` when needed).<br>If a `Task`/`Subtask` is selected (including via `Today` or missing-date symlinks) → adds sibling nested subtasks under it.<br>Otherwise → displays `"Select Today, an event, project, or task first"` in the status bar.<br>Selects the last created task (under `Today` when invoked from `Today`) and keeps focus in `Normal` (`PanelMode::Hidden`). |
 | **Read** | `/details` | Any selected entity (or section) | Opens the right-sided panel (`PanelMode::Details`) in **Read-Only** mode (40%/60% split) while keeping focus on Left Hierarchy (`AppMode::Normal`) for live browsing (`Tab` switches focus to the right panel). |
 | **Update** | `/edit` | Any selected entity | Spawns `$EDITOR` (falling back to `$VISUAL`, then `vim`) inside a PTY rendered in the right-hand panel (`40% / 60%` split). All keys go strictly to the editor until it exits; live `:w` saves refresh the left `Hierarchy` immediately, duplicate sibling `name:` renames revert on exit, and the right panel switches to read-only `Details` mode. |
 | **Update / Complete** | `/done` | Any selected entity (not root section headers `Today`, `Ongoing`, `Overdue`, `events`, `projects`) | Sets `done: true` (and clears `ongoing: false`) in the entity's YAML frontmatter (or toggles back to `done: false` if already done), excludes completed items from `Today`, `Ongoing`, and `Overdue`, sorts them after active siblings, styles them dimmed/crossed-out in `Hierarchy`, and reloads the tree immediately without confirmation. |
-| **Update / Ongoing** | `/ongoing` | Any selected `Task` or `Subtask` (events are automatically time-derived) | Sets `ongoing: true` (and clears `done: false`) in the task's YAML frontmatter (or toggles back to `ongoing: false` if already ongoing). Events enter `Ongoing` automatically while `start <= now <= end` (manual `/ongoing` on an event displays a status message). Keeps default leading icons inside `Ongoing`, and replaces their leading icon with `\u{eba5}  ` in `Color::Blue` under other sections; reloads immediately without confirmation. |
-| **Delete** | `/del` | Any selected entity (not root section headers `Today`, `Ongoing`, `Overdue`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). On confirm, removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
+| **Update / Ongoing** | `/ongoing` | Any selected `Task` or `Subtask` (events are automatically time-derived) | Sets `ongoing: true` (and clears `done: false`) in the task's YAML frontmatter (or toggles back to `ongoing: false` if already ongoing). Events enter `Ongoing` automatically while `start <= now <= end` (manual `/ongoing` on an event displays a status message). Keeps default leading icons inside `Ongoing`, and shows a blue `\u{f28d}` with unfinished child tasks or `\u{eba5}` otherwise under other sections; reloads immediately without confirmation. |
+| **Delete** | `/del` | Any selected entity (not root section headers `Today`, `Ongoing`, `Overdue`, `events`, `projects`) | Enters `ConfirmDelete` (`Delete "<name>"? [y/N]`). Only `y` or `Y` confirms. `Enter` cancels. Confirmation removes the entity (and nested subtasks if any) from disk, closes the right panel if open (`PanelMode::Hidden`), moves selection to the adjacent sibling/parent, and returns to `Normal`. |
 | **Cloud Auth** | `/login` / `/logout` | Global | Starts interactive browser Google Drive OAuth sign-in (`/login`) or clears saved tokens (`/logout`); syncing runs implicitly in the background when signed in. |
 | **App Update** | `/update` | Global | Rebuilds/reinstalls `copitask` from `main` and restarts (also triggered via the startup `Update Available` pop-up notification when `main` has newer commits, or `copitask update` from CLI). |
 
@@ -279,7 +315,10 @@ Commands are entered in the bottom input box in **Command mode**:
 ```text
 src/
 ├── main.rs          # CLI flags/subcommands, data-dir resolution, terminal cursor & setup/teardown, event loop
-├── app.rs           # AppState, AppMode, VimMode, MarkdownEditor, tree/todays sorting, sync & update hooks
+├── app.rs           # AppState, input handling, editor lifecycle, sync and update hooks
+├── app/
+│   ├── creation.rs  # Destination resolution, batch validation, creation and selection
+│   └── hierarchy.rs # Visible rows, virtual sections, summaries, icons and clock transitions
 ├── model.rs         # Entity structs (Event, Project, Task metadata only), EntityRef, TreeNodeId, TreeRow
 ├── storage.rs       # Load/save Markdown files, frontmatter parsing/updates, date/time & done sorting
 ├── commands.rs      # /project, /event, /task, /details, /edit, /done, /ongoing, /del, /login, /logout, /update parser
@@ -290,9 +329,9 @@ src/
 │   ├── auth.rs      # Google OAuth 2.0 PKCE loopback sign-in, token persistence & refresh
 │   └── gdrive.rs    # DriveBackend trait & Google Drive v3 REST API client
 └── ui/
-    ├── mod.rs       # Root Ratatui layout (workspace, status bar, command box, popup)
-    ├── hierarchy.rs # Left pane names-only tree renderer (with dimmed/crossed-out done styling)
-    ├── markdown.rs  # Right pane /details renderer + /edit Vim modal editor renderer
+    ├── mod.rs       # Root Ratatui layout (top breadcrumb bar, workspace, status bar, command box, popup)
+    ├── hierarchy.rs # Tree renderer with status icons and Ongoing countdowns
+    ├── markdown.rs  # Right pane /details and embedded terminal renderer
     └── command.rs   # Bottom input box & command autocomplete overlay
 ```
 
@@ -301,7 +340,7 @@ src/
 ## 8. Implementation Milestones
 
 1. **Scaffold & Data Layer**: Initialize Cargo project, define `Event`/`Project`/`Task` models, Markdown frontmatter parser/serializer, and disk storage.
-2. **Read-Only TUI Shell**: Implement `AppState`, flattened names-only `Hierarchy` tree, `j`/`k`/`h`/`l` Normal mode navigation, and right-pane `/details` Markdown rendering.
+2. **Read-Only TUI Shell**: Implement `AppState`, flattened `Hierarchy` tree, `j`/`k`/`h`/`l` Normal mode navigation, and right-pane `/details` Markdown rendering.
 3. **Command Bar & CRUD**: Implement `/` Command mode, parser, autocomplete popup, `/project`, `/event`, `/task`, `/details`, `/done`, and `/del` confirmation flow.
-4. **In-Pane Vim Editor (`/edit`)**: Upgrade `MarkdownEditor` in `src/app.rs` and `src/ui/markdown.rs` with `VimNormal` (`h/j/k/l`, `w/b`, `0/$`, `gg/G`, `i/a/I/A/o/O`, `s/S`, `x/X`, `D/dw/db/d$/d0/dd/dj/dk/dG/dgg`, `yy/Y/yw/yb/y$/y0/p/P`, `u`), `VimVisual`/`VimVisualLine` (`v`/`V`, `o`, `y`, `d`/`x`, `c`/`s`), `VimInsert` (`Esc` → `VimNormal`), and `VimCommand` (`:w`, `:q`, `:q!`, `:wq`, `:[%]s/old/new/[g]`) + live `today` refresh.
-5. **Tests & Polish**: Unit tests for command parsing (including `/done` and comma-separated batch creation), target resolution (`/task` nesting, `Today` / `Overdue` resolution, creation restrictions in `Overdue`), date/time-relative sorting and `done` ordering (`events`, `tasks`, interleaved `Today`, `Overdue`), `/done` frontmatter toggling and `Today`/`Overdue` exclusion, full-width `Hierarchy` + `/details` focus/scroll/close/yank flow, Vim motions/full deletion actions/substitute (`s`/`S`, `:[%]s/...`)/linewise-vs-inline yank-paste/`:wq` workflows, and `TestBackend` UI verification.
+4. **Embedded editor** runs the user's configured terminal editor in the right pane. Live saves refresh the hierarchy. A duplicate rename restores only the conflicting name on exit.
+5. **Regression tests** cover nested tasks, completion and reopening, delete cancellation, countdowns, time-only deadlines, midnight transitions, wrapped scrolling, batch validation, editor saves, and simulated Drive sync.

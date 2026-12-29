@@ -9,24 +9,22 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{AppMode, AppState, PanelMode};
-use crate::sync::SyncStatus;
 use command::{dim_background, render_command_box, render_command_popup, render_fuzzy_popup};
 use hierarchy::render_hierarchy;
 use markdown::render_markdown_panel;
 
-/// Renders the entire Ratatui frame (top breadcrumb bar + 2-pane split + status bar + command input + popup).
+/// Renders the entire Ratatui frame (top breadcrumb/status bar + 2-pane split + command/hints box + popup).
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     let root_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(1),
             Constraint::Length(3),
         ])
         .split(frame.area());
 
-    render_breadcrumb_bar(frame, root_chunks[0], app);
+    render_top_bar(frame, root_chunks[0], app);
 
     match app.panel_mode {
         PanelMode::Hidden => {
@@ -42,13 +40,12 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
             render_markdown_panel(frame, main_chunks[1], app);
         }
     }
-    render_status_bar(frame, root_chunks[2], app);
     if matches!(app.mode, AppMode::FuzzySearch) {
         dim_background(frame, frame.area());
     }
-    render_command_box(frame, root_chunks[3], app);
-    render_command_popup(frame, root_chunks[3], app);
-    render_fuzzy_popup(frame, root_chunks[3], app);
+    render_command_box(frame, root_chunks[2], app);
+    render_command_popup(frame, root_chunks[2], app);
+    render_fuzzy_popup(frame, root_chunks[2], app);
     render_update_popup(frame, frame.area(), app);
 }
 
@@ -175,20 +172,39 @@ fn parent_breadcrumb(full: &str) -> &str {
     }
 }
 
-fn render_breadcrumb_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_top_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let (mode_label, mode_color) = command::mode_badge(&app.mode);
+    let left_line = Line::from(vec![
+        Span::styled(
+            mode_label,
+            Style::default()
+                .bg(mode_color)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        command::sync_badge_span(&app.sync_status),
+    ]);
+    let left_w = (left_line.width() as u16).min(area.width);
+    let [left_area, crumb_area] = Layout::horizontal([
+        Constraint::Length(left_w),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
     let full = app.target_breadcrumb();
     let breadcrumb = parent_breadcrumb(&full);
-    let pad_left = usize::from(area.width > 2);
-    let pad_right = usize::from(area.width > 2);
-    let max_width = (area.width as usize).saturating_sub(pad_left + pad_right);
+    let pad_left = if crumb_area.width > 3 { 2 } else { 0 };
+    let pad_right = usize::from(crumb_area.width > 3);
+    let max_width = (crumb_area.width as usize).saturating_sub(pad_left + pad_right);
     let segments = shorten_breadcrumb_segments(breadcrumb, max_width);
 
     let mut spans = Vec::with_capacity(segments.len() * 2 + 1);
     if pad_left > 0 {
-        spans.push(Span::raw(" "));
+        spans.push(Span::raw("  "));
     }
     for (idx, seg) in segments.iter().enumerate() {
         let is_leaf = idx + 1 == segments.len();
@@ -202,66 +218,8 @@ fn render_breadcrumb_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             spans.push(Span::styled(" > ", Style::default().fg(Color::DarkGray)));
         }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
-    let (mode_label, mode_color) = match app.mode {
-        AppMode::Normal => (" NORMAL ", Color::Cyan),
-        AppMode::Details => (" DETAILS ", Color::Cyan),
-        AppMode::Command => (" COMMAND ", Color::Yellow),
-        AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
-        AppMode::Edit => (" EDIT ", Color::Magenta),
-        AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
-    };
-
-    let mut spans = vec![
-        Span::styled(
-            mode_label,
-            Style::default()
-                .bg(mode_color)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        sync_badge_span(&app.sync_status),
-    ];
-
-    if let Some((msg, is_error)) = &app.status_message {
-        let style = if *is_error {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Green)
-        };
-        spans.push(Span::raw("  |  "));
-        spans.push(Span::styled(msg.as_str(), style));
-    } else {
-        let hints = match app.mode {
-            AppMode::Normal if app.panel_mode == PanelMode::Details => {
-                "  |  j/k: move  h/l: fold  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
-            }
-            AppMode::Normal => "  |  j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
-            AppMode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
-            AppMode::Details => {
-                "  |  j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
-            }
-            AppMode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
-            AppMode::Edit => "  |  Embedded $EDITOR active (exit editor e.g. :wq / :q to return)",
-            AppMode::ConfirmDelete { .. } => "  |  y: confirm  n/Esc: cancel",
-        };
-        spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn sync_badge_span(status: &SyncStatus) -> Span<'static> {
-    match status {
-        SyncStatus::Synced => Span::styled("[GDrive]", Style::default().fg(Color::Green)),
-        SyncStatus::Syncing => Span::styled("[Syncing]", Style::default().fg(Color::Yellow)),
-        SyncStatus::Offline(_) => Span::styled("[Offline]", Style::default().fg(Color::Red)),
-        SyncStatus::LocalOnly => Span::styled("[Local]", Style::default().fg(Color::DarkGray)),
-    }
+    frame.render_widget(Paragraph::new(left_line), left_area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), crumb_area);
 }
 
 fn render_update_popup(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -350,6 +308,7 @@ mod tests {
 
     use super::*;
     use crate::storage::Storage;
+    use crate::sync::SyncStatus;
 
     static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -393,6 +352,31 @@ mod tests {
     }
 
     #[test]
+    fn partial_sync_badge_explains_the_path_and_clears_on_recovery() {
+        let tmp = TempDir::new("partial_sync");
+        let mut app = AppState::load(Storage::new(tmp.path.clone())).unwrap();
+        let mut stats = crate::sync::SyncStats::default();
+        stats
+            .skipped_duplicates
+            .insert("events/example.md".into(), 3);
+        app.sync_status = SyncStatus::Partial(stats.duplicate_warning().unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("[Partial]"));
+        assert!(screen.contains("3 copies of \"events/example.md\""));
+        let buf = terminal.backend().buffer();
+        let top_bar: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(top_bar.contains("NORMAL"));
+        assert!(top_bar.contains("[Partial]"));
+        app.sync_status = SyncStatus::Synced;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("[GDrive]"));
+        assert!(!screen.contains("Skipped"));
+    }
+
+    #[test]
     fn renders_names_only_hierarchy_and_details_panel() {
         let tmp = TempDir::new("render");
         let storage = Storage::new(tmp.path.clone());
@@ -421,7 +405,8 @@ mod tests {
         let hidden_screen = buffer_text(&terminal);
 
         // By default, Hierarchy fills the full workspace width and the right panel is hidden
-        assert!(hidden_screen.contains("Hierarchy (Normal)"));
+        assert!(hidden_screen.contains("NORMAL"));
+        assert!(!hidden_screen.contains("Hierarchy"));
         assert!(hidden_screen.contains("Design Sync"));
         assert!(!hidden_screen.contains("Design Sync [READ-ONLY]"));
         assert!(!hidden_screen.contains("14:00"));
@@ -433,7 +418,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
 
-        assert!(screen.contains("Hierarchy (Normal)"));
+        assert!(!screen.contains("Hierarchy"));
         assert!(screen.contains("NORMAL"));
         assert!(screen.contains("Design Sync [READ-ONLY]"));
         assert!(screen.contains("14:00"));
@@ -442,8 +427,11 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let details_focused_screen = buffer_text(&terminal);
-        assert!(!details_focused_screen.contains("Hierarchy (Normal)"));
         assert!(details_focused_screen.contains("DETAILS"));
+        assert_eq!(
+            terminal.backend().buffer()[(0, 1)].fg,
+            Color::DarkGray
+        );
 
         // Ensure left 40% pane shows names only (no `14:00` or `1.5h` in left columns)
         let left_only: String = screen
@@ -462,11 +450,11 @@ mod tests {
             .join("\n");
         assert!(!hierarchy_box_only.contains("> "));
 
-        // q closes focused Details panel back to full-width Hierarchy (Normal)
+        // q closes focused Details panel back to full-width Hierarchy
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let closed_screen = buffer_text(&terminal);
-        assert!(closed_screen.contains("Hierarchy (Normal)"));
+        assert!(closed_screen.contains("NORMAL"));
         assert!(!closed_screen.contains("Design Sync [READ-ONLY]"));
 
         // Command suggestion: typing /de displays longest matching (/details) inline & in popup
@@ -608,6 +596,66 @@ mod tests {
         let collapsed_screen = buffer_text(&terminal);
         assert!(collapsed_screen.contains("\u{f0da} events"));
         assert!(collapsed_screen.contains("\u{f07b}  ActiveProj"));
+    }
+
+    #[test]
+    fn hierarchy_icons_follow_the_last_unfinished_task() {
+        let tmp = TempDir::new("completed_icons");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut screen = |app: &mut AppState| {
+            terminal.draw(|f| render(f, app)).unwrap();
+            buffer_text(&terminal)
+        };
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+
+        app.execute_command_line("/project Work");
+        let work = app.selected_row().unwrap().id.clone();
+        app.execute_command_line("/project Release");
+        app.execute_command_line("/event Review");
+        let review = app.selected_row().unwrap().id.clone();
+        app.execute_command_line("/task Prepare");
+        app.execute_command_line("/task Slides");
+        app.execute_command_line("/done");
+
+        // Prepare is still open, but its only subtask is complete.
+        let partial = screen(&mut app);
+        assert!(partial.contains("\u{f115}  Work"));
+        assert!(partial.contains("\u{f115}  Release"));
+        assert!(partial.contains("\u{f0e7}  Review"));
+        assert_eq!(partial.matches("\u{f0130}  Prepare").count(), 1);
+        assert!(partial.contains("\u{f1927}  Slides"));
+
+        app.handle_key(key('h'));
+        app.execute_command_line("/done");
+        let complete = screen(&mut app);
+        assert!(complete.contains("\u{f114}  Work"));
+        assert!(complete.contains("\u{f114}  Release"));
+        assert_eq!(complete.matches("\u{26a1}\u{fe0e}  Review").count(), 2);
+        assert!(complete.contains("\u{f1927}  Prepare"));
+
+        app.rebuild_rows(Some(work.clone()));
+        app.handle_key(key('h'));
+        assert!(screen(&mut app).contains("\u{f114}  Work"));
+        app.handle_key(key('l'));
+
+        // The empty event can still be folded and reopened to access completed tasks.
+        app.rebuild_rows(Some(review));
+        app.handle_key(key('h'));
+        assert!(!screen(&mut app).contains("\u{f1927}  Prepare"));
+        app.handle_key(key('l'));
+        app.handle_key(key('j'));
+        app.execute_command_line("/done");
+        let reopened = screen(&mut app);
+        assert!(reopened.contains("\u{f115}  Work"));
+        assert!(reopened.contains("\u{f115}  Release"));
+        assert_eq!(reopened.matches("\u{f0e7}  Review").count(), 2);
+        assert!(reopened.contains("\u{f0130}  Prepare"));
+
+        app.rebuild_rows(Some(work));
+        app.handle_key(key('h'));
+        assert!(screen(&mut app).contains("\u{f07b}  Work"));
     }
 
     #[test]
@@ -1040,7 +1088,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let empty_screen = buffer_text(&terminal);
-        assert!(empty_screen.contains("Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel)"));
+        assert!(empty_screen.contains("FUZZY"));
+        assert!(empty_screen.contains("[Local]"));
+        assert!(empty_screen.contains("Tab/S-Tab: move | Enter: jump | Esc: cancel"));
         assert!(!empty_screen.contains("Results ("));
         assert!(!empty_screen.contains("No matching items"));
         assert!(!empty_screen.contains("Chap 01"));
@@ -1242,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_ongoing_summary_default_icons_inside_and_prepended_outside() {
+    fn renders_ongoing_countdowns_and_single_status_icons_outside_sections() {
         let tmp = TempDir::new("ongoing_ui_icons");
         let storage = Storage::new(tmp.path.clone());
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
@@ -1314,18 +1364,13 @@ mod tests {
         // Header counts both tasks (2: Build API + Late WIP) and event (1: Live Conf)
         assert!(screen.contains("\u{f46a}  Ongoing (\u{f063b} : 2, \u{f0820} : 1)"));
 
-        // Inside Ongoing: default icons only (no trailing \u{eba5})
-        assert!(screen.contains("  \u{f0130}  Build API"));
-        assert!(!screen.lines().any(|l| {
-            let trimmed = l.trim_end();
-            l.contains("  \u{f0130}  Build API \u{eba5}")
-                && !l.contains("    \u{f0130}  Build API \u{eba5}")
-                && !trimmed.contains('\u{f128}')
-        }));
-        assert!(screen.contains("  \u{26a1}\u{fe0e}  Live Conf"));
-        assert!(screen.lines().any(|l| {
-            l.contains("  \u{26a1}\u{fe0e}  Live Conf") && !l.contains('\u{eba5}')
-        }));
+        // Ongoing uses the event end or task due time, with the usual entity icons.
+        assert!(screen.contains(" --:--:--  \u{f0130}  Build API"));
+        assert!(screen.contains(" 06:00:00  \u{26a1}\u{fe0e}  Live Conf"));
+        assert!(screen.contains("-36:00:01  \u{f0130}  Late WIP"));
+        assert_eq!(screen.matches("06:00:00").count(), 1);
+        assert_eq!(screen.matches("--:--:--").count(), 1);
+        assert_eq!(screen.matches("-36:00:01").count(), 1);
 
         // Inside Overdue: default icon only for Late Task (no prepended \u{f0955})
         assert!(screen.contains("  \u{f0130}  Late Task"));
@@ -1336,14 +1381,15 @@ mod tests {
         assert!(screen.contains("    \u{eba5}  Build API"));
         assert!(screen.contains("  \u{eba5}  Build API \u{f128}"));
 
-        // Outside Overdue: canonical overdue task prepends red \u{f0955}  before default icon
-        assert!(screen.contains("    \u{f0955}  \u{f0130}  Late Task"));
+        // The overdue icon occupies the same slot as the default task icon.
+        assert!(screen.contains("    \u{f0955}  Late Task"));
+        assert!(!screen.contains("\u{f0955}  \u{f0130}"));
         // Overdue event stays unchanged (no prepended \u{f0955})
         assert!(screen.contains("  \u{26a1}\u{fe0e}  Past Event"));
         assert!(!screen.contains("\u{f0955}  \u{26a1}\u{fe0e}  Past Event"));
         // Overdue task that is also ongoing shows ongoing icon only (not overdue icon)
         assert!(screen.contains("    \u{eba5}  Late WIP"));
-        assert!(!screen.contains("\u{f0955}  \u{f0130}  Late WIP"));
+        assert!(!screen.contains("\u{f0955}  Late WIP"));
 
         // Verify colors on unselected canonical & symlink rows
         let buf = terminal.backend().buffer();
@@ -1363,14 +1409,106 @@ mod tests {
         assert_eq!(find_fg("  \u{eba5}  Live Conf", "\u{eba5}"), Color::Blue);
         assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "\u{eba5}"), Color::Blue);
         assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "B"), Color::Red);
-        assert_eq!(find_fg("  \u{eba5}  Build API \u{f128}", "\u{f128}"), Color::Red);
-        assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0955}"), Color::Red);
-        assert_eq!(find_fg("    \u{f0955}  \u{f0130}  Late Task", "\u{f0130}"), Color::Gray);
+        assert_eq!(
+            find_fg("  \u{eba5}  Build API \u{f128}", "\u{f128}"),
+            Color::Red
+        );
+        assert_eq!(find_fg("    \u{f0955}  Late Task", "\u{f0955}"), Color::Red);
+        assert_eq!(find_fg("-36:00:01", "-"), Color::Red);
+        assert_eq!(find_fg("--:--:--", "-"), Color::DarkGray);
+        assert_eq!(find_fg("06:00:00", ":"), Color::Blue);
+
+        // The placeholder must stay visible against the selected row's dark background.
+        let previous = app.selected_index;
+        app.selected_index = app
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row.id, crate::model::TreeNodeId::InOngoing(_)) && row.name == "Build API"
+            })
+            .unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let marker = buf
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "-" && cell.bg == Color::DarkGray)
+            .unwrap();
+        assert_ne!(marker.fg, marker.bg);
+        app.selected_index = previous;
+
+        // Completing the last child restores the same icons as having no children.
+        app.execute_command_line("/task Live Conf/Send Agenda");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let active = buffer_text(&terminal);
+        assert!(active.contains("\u{f0e7}  Live Conf"));
+        assert!(active.contains("\u{f28d}  Live Conf"));
+        app.execute_command_line("/done");
+        app.execute_command_line("/task Work/Build API/Write Tests");
+        app.execute_command_line("/done");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let completed = buffer_text(&terminal);
+        assert!(completed.contains("\u{f1927}  Send Agenda"));
+        assert!(completed.contains("\u{f1927}  Write Tests"));
+        assert!(completed.contains("\u{26a1}\u{fe0e}  Live Conf"));
+        assert!(completed.contains("\u{eba5}  Live Conf"));
+        assert!(completed.contains("\u{f0130}  Build API"));
+        assert_eq!(completed.matches("\u{eba5}  Build API").count(), 2);
+    }
+
+    #[test]
+    fn ongoing_countdown_ticks_through_zero_and_keeps_the_name_visible() {
+        use crate::model::{SectionKind, TaskOwner, TreeNodeId};
+
+        let tmp = TempDir::new("countdown");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let at = |second| today.and_hms_opt(14, 30, second).unwrap();
+        storage.create_project("Work").unwrap();
+        let owner = TaskOwner::Project(vec!["work".into()]);
+        let task = storage
+            .create_task_with_due(&owner, &[], "Ship", Some("14:30:02"))
+            .unwrap();
+        storage
+            .set_markdown_ongoing(&tmp.path.join("projects/work/tasks/ship.md"), true)
+            .unwrap();
+        let mut app = AppState::load_with_datetime(storage, at(0)).unwrap();
+        app.expanded
+            .insert(TreeNodeId::Section(SectionKind::Ongoing));
+        app.rebuild_rows(Some(TreeNodeId::InOngoing(task)));
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        for (second, clock) in [
+            (0, " 00:00:02"),
+            (1, " 00:00:01"),
+            (2, " 00:00:00"),
+            (3, "-00:00:01"),
+        ] {
+            app.set_now(at(second));
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let screen = buffer_text(&terminal);
+            assert!(
+                screen.contains(&format!("{clock}  \u{f0130}  Ship")),
+                "{screen}"
+            );
+            assert_eq!(app.selected_row().unwrap().name, "Ship");
+        }
+
+        let mut narrow = Terminal::new(TestBackend::new(22, 20)).unwrap();
+        narrow.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&narrow).contains("\u{f0130}  Ship"));
+
+        app.execute_command_line("/ongoing");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(!buffer_text(&terminal).contains("00:00:01"));
     }
 
     #[test]
     fn renders_vt_screen_cells_colors_and_inverse() {
-        let mut parser = vt100::Parser::new(3, 12, 0);
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(12).unwrap(),
+            0,
+        );
         parser.process(b"\x1b[32;1mHi\x1b[0m \x1b[7mVim\x1b[0m");
         let area = ratatui::layout::Rect::new(0, 0, 12, 3);
         let mut buf = ratatui::buffer::Buffer::empty(area);
@@ -1498,10 +1636,13 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
         let top_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
-        let status_row: String = (0..60).map(|x| buf[(x, 8)].symbol()).collect();
+        let bottom_row: String = (0..60).map(|x| buf[(x, 9)].symbol()).collect();
         assert!(top_row.contains("events"));
         assert!(!top_row.contains("reports-submission"));
-        assert!(!status_row.contains("reports-submission"));
+        assert!(top_row.contains("NORMAL"));
+        assert!(top_row.contains("[Local]"));
+        assert!(!bottom_row.contains("reports-submission"));
+        assert!(!bottom_row.contains("NORMAL"));
 
         // Selecting a nested task shows `events > reports-submission` (excludes `draft-v2`)
         // Ancestor `events` is DarkGray; immediate parent `reports-submission` is White
@@ -1522,8 +1663,10 @@ mod tests {
         let nested_row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(nested_row.contains("events > reports-submission"));
         assert!(!nested_row.contains("draft-v2"));
-        assert_eq!(buf[(1, 0)].fg, Color::DarkGray);
-        let parent_x = 1 + "events > ".len() as u16;
+        assert!(nested_row.starts_with(" NORMAL  [Local]  events > reports-submission"));
+        let anc_x = nested_row.find("events").unwrap() as u16;
+        assert_eq!(buf[(anc_x, 0)].fg, Color::DarkGray);
+        let parent_x = anc_x + "events > ".len() as u16;
         assert_eq!(buf[(parent_x, 0)].fg, Color::White);
     }
 
@@ -1553,5 +1696,54 @@ mod tests {
         assert_eq!(split_panel_x(80, PanelMode::Hidden), None);
         assert_eq!(split_panel_x(80, PanelMode::Details), Some(32));
         assert_eq!(split_panel_x(80, PanelMode::EmbeddedEditor), Some(32));
+    }
+
+    #[test]
+    fn project_event_marks_only_the_missing_date_shortcut() {
+        let tmp = TempDir::new("nested_event");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/event Review");
+        let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert_eq!(screen.matches("Review \u{f128}").count(), 1);
+    }
+
+    #[test]
+    fn enter_cancels_project_deletion_by_default() {
+        let tmp = TempDir::new("default_delete");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Sample");
+        app.execute_command_line("/task Example");
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.execute_command_line("/del");
+        let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("Delete \"Sample\"? [y/N]"));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(tmp.path.join("projects/sample/tasks/example.md").exists());
+    }
+
+    #[test]
+    fn details_scroll_reaches_last_word_wrapped_line() {
+        let tmp = TempDir::new("wrap");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Work");
+        let body = format!(
+            "---\nname: Work\n---\n\n{}\nLASTLINE",
+            "abcdefghijklm ".repeat(40)
+        );
+        fs::write(tmp.path.join("projects/work/_project.md"), body).unwrap();
+        app.execute_command_line("/details");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(44, 16)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("LASTLINE"));
     }
 }

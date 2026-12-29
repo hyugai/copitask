@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::app::{AppMode, AppState, PanelMode};
-use crate::model::{SectionKind, TreeNodeId};
+use crate::model::{SectionKind, SectionSummary, TreeNodeId};
 use crate::storage::parse_frontmatter;
 
 /// Renders the right-hand Markdown metadata panel (`/details` read-only or embedded `$EDITOR`).
@@ -80,8 +80,8 @@ fn vt_color_to_ratatui(color: vt100::Color) -> Color {
 
 pub fn render_vt_screen(buf: &mut ratatui::buffer::Buffer, area: Rect, screen: &vt100::Screen) {
     let (s_rows, s_cols) = screen.size();
-    let max_rows = area.height.min(s_rows);
-    let max_cols = area.width.min(s_cols);
+    let max_rows = area.height.min(s_rows.get());
+    let max_cols = area.width.min(s_cols.get());
 
     for row in 0..max_rows {
         for col in 0..max_cols {
@@ -91,14 +91,14 @@ pub fn render_vt_screen(buf: &mut ratatui::buffer::Buffer, area: Rect, screen: &
             let buf_cell = &mut buf[(area.x + col, area.y + row)];
             if cell.is_wide_continuation() {
                 buf_cell.set_symbol(" ");
-                buf_cell.set_skip(true);
+                buf_cell.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
                 continue;
             }
             let contents = cell.contents();
             if contents.is_empty() {
                 buf_cell.set_symbol(" ");
             } else {
-                buf_cell.set_symbol(&contents);
+                buf_cell.set_symbol(contents);
             }
 
             let mut fg = vt_color_to_ratatui(cell.fgcolor());
@@ -144,7 +144,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
     let (title, text) = match &row.id {
         TreeNodeId::Section(kind) => (
             format!(" {} [READ-ONLY] ", kind.label()),
-            section_summary_text(*kind, app),
+            section_summary_text(*kind, row.summary, app),
         ),
         TreeNodeId::InTodays(entity)
         | TreeNodeId::InOngoing(entity)
@@ -172,27 +172,25 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
         .border_style(border_style)
         .title(title);
     let inner = block.inner(area);
-    let line_count: usize = if inner.width == 0 {
-        text.lines.len()
-    } else {
-        let w = inner.width as usize;
-        text.lines
-            .iter()
-            .map(|l| l.width().div_ceil(w).max(1))
-            .sum()
-    };
-    let max_scroll = line_count.saturating_sub(inner.height as usize) as u16;
-    app.details_scroll = app.details_scroll.min(max_scroll);
-
-    let paragraph = Paragraph::new(text)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((app.details_scroll, 0));
-
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    // Use the same word wrapping for scrolling as for drawing the text.
+    let max_scroll = paragraph
+        .line_count(inner.width)
+        .saturating_sub(inner.height as usize);
+    app.details_scroll = (app.details_scroll as usize).min(max_scroll) as u16;
+    let paragraph = paragraph.block(block).scroll((app.details_scroll, 0));
     frame.render_widget(paragraph, area);
 }
 
-pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> {
+pub fn section_summary_text(
+    kind: SectionKind,
+    summary: SectionSummary,
+    app: &AppState,
+) -> Text<'static> {
+    let total = match summary {
+        SectionSummary::Items { tasks, events } => tasks + events,
+        _ => 0,
+    };
     let mut lines = Vec::new();
     match kind {
         SectionKind::Todays => {
@@ -218,10 +216,7 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
                     .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(""));
-            lines.push(Line::from(format!(
-                "Total ongoing items: {}",
-                app.collect_ongoing_tasks().len()
-            )));
+            lines.push(Line::from(format!("Total ongoing items: {total}")));
             lines.push(Line::from(
                 "Lists undone tasks marked ongoing: true and events currently in progress (start <= now <= end).",
             ));
@@ -235,12 +230,9 @@ pub fn section_summary_text(kind: SectionKind, app: &AppState) -> Text<'static> 
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(""));
-            lines.push(Line::from(format!(
-                "Total overdue tasks: {}",
-                app.collect_overdue_tasks().len()
-            )));
+            lines.push(Line::from(format!("Total overdue items: {total}")));
             lines.push(Line::from(
-                "Lists undone tasks, subtasks, and events whose date is before today.",
+                "Lists undone tasks, subtasks, and events past their deadline.",
             ));
             lines.push(Line::from(
                 "Creating projects, events, or tasks is disabled in this section; use /done, /edit, or /del on any item.",
