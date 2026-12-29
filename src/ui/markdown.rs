@@ -133,19 +133,15 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(border_style)
-                    .title(" Details [READ-ONLY] "),
+                    .border_style(border_style),
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(empty, area);
         return;
     };
 
-    let (title, text) = match &row.id {
-        TreeNodeId::Section(kind) => (
-            format!(" {} [READ-ONLY] ", kind.label()),
-            section_summary_text(*kind, row.summary, app),
-        ),
+    let text = match &row.id {
+        TreeNodeId::Section(kind) => section_summary_text(*kind, row.summary, app),
         TreeNodeId::InTodays(entity)
         | TreeNodeId::InOngoing(entity)
         | TreeNodeId::InOverdue(entity)
@@ -154,23 +150,16 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut AppState, border_styl
             if let Some((name, _)) = app.entity_details(entity)
                 && let Some(raw) = app.entity_markdown(entity)
             {
-                (
-                    format!(" {name} [READ-ONLY] "),
-                    render_markdown_document(name, &raw),
-                )
+                render_markdown_document(name, &raw)
             } else {
-                (
-                    " Details [READ-ONLY] ".to_string(),
-                    Text::from("Unable to load entity details."),
-                )
+                Text::from("Unable to load entity details.")
             }
         }
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(title);
+        .border_style(border_style);
     let inner = block.inner(area);
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
     // Use the same word wrapping for scrolling as for drawing the text.

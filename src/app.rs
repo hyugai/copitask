@@ -1942,7 +1942,7 @@ impl AppState {
                 self.details_scroll = 0;
                 self.pending_g = false;
                 self.pending_count = None;
-                self.set_status("Read-only details (Tab: right pane, Esc: close)", false);
+                self.set_status("Details (Tab: right pane, Esc: close)", false);
             }
             ParsedCommand::Edit => {
                 let Some(entity) = self.selected_entity().cloned() else {

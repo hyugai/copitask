@@ -69,7 +69,7 @@
 - **Split View (`/details` or `/edit` Open — 40% Hierarchy / 60% Right Panel):**
 ```text
  DETAILS  [GDrive]  projects > Backend
-+---------------------------------------+--- Design API Schema [READ-ONLY] ------------+
++---------------------------------------+----------------------------------------------+
 | 󰥕 Overdue (󰘻 : 1)                     | Design API Schema                            |
 |   󰄰 Fix legacy auth bug               |                                              |
 |  Ongoing (󰘻 : 1)                     |                                              |
@@ -145,7 +145,7 @@ When `/details` or `/edit` opens the split view, tmux can reconstruct the row fr
 
 ### Focus & Cursor Indicators
 - **Normal mode**: Left pane border highlighted (`Color::Cyan`), bottom border `Color::DarkGray` (right pane hidden or unfocused), default terminal cursor.
-- **Details mode**: Right pane border highlighted (`Color::Cyan`), left & bottom borders `Color::DarkGray`, title shows `[READ-ONLY]`.
+- **Details mode**: Right pane border highlighted (`Color::Cyan`), left & bottom borders `Color::DarkGray`, no title text (neither entity name nor `[READ-ONLY]`).
 - **Command mode**: Bottom input box border highlighted (`Color::Yellow`), terminal cursor switched to `SteadyBar`.
 - **Embedded `$EDITOR` (`/edit`)**: Spawns `$EDITOR` (falling back to `$VISUAL`, then `vim`) inside a PTY (`portable-pty` + `vt100`) rendered directly inside the 60% right-hand panel (`Color::Magenta` border, title ` <name> [<program>] `), keeping the 40% left `Hierarchy` visible. Passes `-c "set number relativenumber"` and `ttimeoutlen=10` for `vim`/`nvim`, using a constant block cursor (`SteadyBlock`) across editor modes to avoid cursor-shape flicker. All keys go strictly to the embedded editor until exit. On live `:w` saves, the left `Hierarchy` reloads and syncs immediately (warning if a duplicate sibling `name:` conflict is detected); on exit (`:wq` / `:q` / `:q!`), only a duplicate name reverts to the last valid name and the right panel switches to read-only `Details` mode (`AppMode::Details`).
 

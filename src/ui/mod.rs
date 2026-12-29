@@ -408,7 +408,7 @@ mod tests {
         assert!(hidden_screen.contains("NORMAL"));
         assert!(!hidden_screen.contains("Hierarchy"));
         assert!(hidden_screen.contains("Design Sync"));
-        assert!(!hidden_screen.contains("Design Sync [READ-ONLY]"));
+        assert!(!hidden_screen.contains("READ-ONLY"));
         assert!(!hidden_screen.contains("14:00"));
         let border_line: String = hidden_screen.lines().nth(1).unwrap().chars().collect();
         assert_eq!(border_line.chars().nth(99), Some('┐'));
@@ -420,7 +420,9 @@ mod tests {
 
         assert!(!screen.contains("Hierarchy"));
         assert!(screen.contains("NORMAL"));
-        assert!(screen.contains("Design Sync [READ-ONLY]"));
+        assert!(!screen.contains("READ-ONLY"));
+        let split_border_line: String = screen.lines().nth(1).unwrap().chars().collect();
+        assert!(!split_border_line.contains("Design Sync"));
         assert!(screen.contains("14:00"));
 
         // Pressing Tab moves focus to the right Details pane
@@ -455,7 +457,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let closed_screen = buffer_text(&terminal);
         assert!(closed_screen.contains("NORMAL"));
-        assert!(!closed_screen.contains("Design Sync [READ-ONLY]"));
+        assert!(!closed_screen.contains("14:00"));
 
         // Command suggestion: typing /de displays longest matching (/details) inline & in popup
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
@@ -490,7 +492,8 @@ mod tests {
         app.execute_command_line("/done");
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let done_screen = buffer_text(&terminal);
-        assert!(done_screen.contains("Design Sync [READ-ONLY]"));
+        assert!(!done_screen.contains("READ-ONLY"));
+        assert!(done_screen.contains("14:00"));
         assert!(!done_screen.contains("Done:"));
         let buf = terminal.backend().buffer();
         let row_y = (1..buf.area.height)
@@ -1705,7 +1708,14 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let screen = buffer_text(&terminal);
         assert!(screen.contains("\u{26a1}\u{fe0e}  Volt \u{26a1}\u{fe0e}Demo"));
-        assert!(screen.contains("Volt \u{26a1}\u{fe0e}Demo [READ-ONLY]"));
+        assert!(!screen.contains("READ-ONLY"));
+        let right_body: String = screen
+            .lines()
+            .skip(2)
+            .map(|l| l.chars().skip(32).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(right_body.contains("Volt \u{26a1}\u{fe0e}Demo"));
         assert_eq!(split_panel_x(80, PanelMode::Hidden), None);
         assert_eq!(split_panel_x(80, PanelMode::Details), Some(32));
         assert_eq!(split_panel_x(80, PanelMode::EmbeddedEditor), Some(32));
