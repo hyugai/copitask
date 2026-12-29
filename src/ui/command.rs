@@ -4,15 +4,18 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{AppMode, AppState, PanelMode};
+use crate::app::{AppMode, AppState, CommandInputMode, PanelMode};
 use crate::commands::{autocomplete_candidate, matching_commands};
 use crate::sync::SyncStatus;
 
-pub(crate) fn mode_badge(mode: &AppMode) -> (&'static str, Color) {
+pub(crate) fn mode_badge(mode: &AppMode, command_mode: CommandInputMode) -> (&'static str, Color) {
     match mode {
         AppMode::Normal => (" NORMAL ", Color::Cyan),
         AppMode::Details => (" DETAILS ", Color::Cyan),
-        AppMode::Command => (" COMMAND ", Color::Yellow),
+        AppMode::Command => match command_mode {
+            CommandInputMode::Insert => (" COMMAND (I) ", Color::Yellow),
+            CommandInputMode::Normal => (" COMMAND (N) ", Color::Cyan),
+        },
         AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
         AppMode::Edit => (" EDIT ", Color::Magenta),
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
@@ -35,48 +38,63 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
     let (border_style, left_title, right_hint, content) = match &app.mode {
         AppMode::Command => {
             let mut spans = vec![Span::raw(app.command_input.as_str())];
-            if let Some((_, leaf_prefix, matches)) = app.active_path_completion() {
-                if let Some(name) =
-                    matches.get(app.project_dest_selected.min(matches.len().saturating_sub(1)))
-                {
-                    let suffix = if leaf_prefix.is_empty() {
-                        format!("{name}/")
-                    } else if name
-                        .to_lowercase()
-                        .starts_with(&leaf_prefix.to_lowercase())
+            if app.command_mode == CommandInputMode::Insert {
+                if let Some((_, leaf_prefix, matches)) = app.active_path_completion() {
+                    if let Some(name) =
+                        matches.get(app.project_dest_selected.min(matches.len().saturating_sub(1)))
                     {
-                        let rest: String = name.chars().skip(leaf_prefix.chars().count()).collect();
-                        format!("{rest}/")
-                    } else {
-                        String::new()
-                    };
-                    if !suffix.is_empty() {
-                        spans.push(Span::styled(
-                            suffix,
-                            Style::default().fg(Color::DarkGray),
-                        ));
+                        let suffix = if leaf_prefix.is_empty() {
+                            format!("{name}/")
+                        } else if name
+                            .to_lowercase()
+                            .starts_with(&leaf_prefix.to_lowercase())
+                        {
+                            let rest: String =
+                                name.chars().skip(leaf_prefix.chars().count()).collect();
+                            format!("{rest}/")
+                        } else {
+                            String::new()
+                        };
+                        if !suffix.is_empty() {
+                            spans.push(Span::styled(
+                                suffix,
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                        }
                     }
-                }
-            } else {
-                let matches = matching_commands(&app.command_input);
-                if autocomplete_candidate(&app.command_input).is_some()
-                    && let Some(spec) =
-                        matches.get(app.command_selected.min(matches.len().saturating_sub(1)))
-                {
-                    let typed_len = app.command_input.trim_start().chars().count();
-                    let suffix: String = spec.name.chars().skip(typed_len).collect();
-                    if !suffix.is_empty() {
-                        spans.push(Span::styled(
-                            format!("{suffix} "),
-                            Style::default().fg(Color::DarkGray),
-                        ));
+                } else {
+                    let matches = matching_commands(&app.command_input);
+                    if autocomplete_candidate(&app.command_input).is_some()
+                        && let Some(spec) =
+                            matches.get(app.command_selected.min(matches.len().saturating_sub(1)))
+                    {
+                        let typed_len = app.command_input.trim_start().chars().count();
+                        let suffix: String = spec.name.chars().skip(typed_len).collect();
+                        if !suffix.is_empty() {
+                            spans.push(Span::styled(
+                                format!("{suffix} "),
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                        }
                     }
                 }
             }
+            let (border_color, label, right_hint) = match app.command_mode {
+                CommandInputMode::Insert => (
+                    Color::Yellow,
+                    " INSERT ",
+                    " Enter: run | Tab: complete | Esc: normal | Esc Esc: cancel ",
+                ),
+                CommandInputMode::Normal => (
+                    Color::Cyan,
+                    " NORMAL ",
+                    " i/a/I/A: insert | h/l/w/b/e/f/t: move | d/c/x/s/u: edit | Enter: run | Esc Esc: cancel ",
+                ),
+            };
             (
-                Style::default().fg(Color::Yellow),
-                Some(" Command "),
-                Some(" Enter: run | Tab: complete | Esc: cancel "),
+                Style::default().fg(border_color),
+                Some(label),
+                Some(right_hint),
                 Line::from(spans),
             )
         }
@@ -157,13 +175,27 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
     let inner = block.inner(area);
-    let paragraph = Paragraph::new(content).block(block);
+    let mut scroll_x = 0u16;
+    let mut cursor_display_w = 0u16;
+    if matches!(app.mode, AppMode::Command) && inner.width > 0 && inner.height > 0 {
+        let byte_pos = app
+            .command_input
+            .char_indices()
+            .nth(app.command_cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(app.command_input.len());
+        cursor_display_w = Span::raw(&app.command_input[..byte_pos]).width() as u16;
+        if cursor_display_w >= inner.width {
+            scroll_x = cursor_display_w - inner.width + 1;
+        }
+    }
+    let paragraph = Paragraph::new(content).block(block).scroll((0, scroll_x));
     frame.render_widget(paragraph, area);
 
     if matches!(app.mode, AppMode::Command) && inner.width > 0 && inner.height > 0 {
         let x = inner
             .x
-            .saturating_add((app.command_cursor as u16).min(inner.width.saturating_sub(1)));
+            .saturating_add(cursor_display_w.saturating_sub(scroll_x).min(inner.width.saturating_sub(1)));
         frame.set_cursor_position(Position::new(x, inner.y));
     } else if matches!(app.mode, AppMode::FuzzySearch) && inner.width > 0 && inner.height > 0 {
         let x = inner
@@ -282,7 +314,7 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &AppState)
 /// Renders an autocomplete popup directly above the bottom Command box when typing `/...`
 /// or a single-level destination picker when typing `/project <path>` or `/task <path>`.
 pub fn render_command_popup(frame: &mut Frame, command_area: Rect, app: &AppState) {
-    if !matches!(app.mode, AppMode::Command) {
+    if !matches!(app.mode, AppMode::Command) || app.command_mode != CommandInputMode::Insert {
         return;
     }
 

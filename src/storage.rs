@@ -832,6 +832,21 @@ pub fn cmp_overdue_items(
     .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
 }
 
+pub fn cmp_ongoing_items(
+    a_dt: Option<NaiveDateTime>,
+    a_name: &str,
+    b_dt: Option<NaiveDateTime>,
+    b_name: &str,
+) -> Ordering {
+    match (a_dt, b_dt) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+    .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+}
+
 /// Returns true when an undone Event is currently in progress (`start <= now <= end`).
 /// Date-only `start` defaults to `00:00:00`; date-only `end` defaults to `23:59:59`.
 pub fn event_is_ongoing(event: &EventItem, now: NaiveDateTime) -> bool {

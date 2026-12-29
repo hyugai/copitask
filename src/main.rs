@@ -24,7 +24,7 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 
-use crate::app::{AppMode, AppState, PanelMode};
+use crate::app::{AppMode, AppState, CommandInputMode, PanelMode};
 use crate::storage::Storage;
 use crate::ui::hierarchy::PADDED_EVENT_EMPTY_ICON;
 
@@ -198,7 +198,11 @@ impl CursorShape {
 
 fn desired_cursor_shape(app: &AppState) -> CursorShape {
     match app.mode {
-        AppMode::Command | AppMode::FuzzySearch => CursorShape::Bar,
+        AppMode::Command => match app.command_mode {
+            CommandInputMode::Insert => CursorShape::Bar,
+            CommandInputMode::Normal => CursorShape::Block,
+        },
+        AppMode::FuzzySearch => CursorShape::Bar,
         AppMode::Edit => CursorShape::Block,
         _ => CursorShape::Default,
     }
@@ -407,7 +411,10 @@ mod tests {
         let mut app = AppState::load(Storage::new(tmp.clone())).unwrap();
         assert_eq!(desired_cursor_shape(&app), CursorShape::Default);
         app.mode = AppMode::Command;
+        app.command_mode = CommandInputMode::Insert;
         assert_eq!(desired_cursor_shape(&app), CursorShape::Bar);
+        app.command_mode = CommandInputMode::Normal;
+        assert_eq!(desired_cursor_shape(&app), CursorShape::Block);
         app.mode = AppMode::FuzzySearch;
         assert_eq!(desired_cursor_shape(&app), CursorShape::Bar);
         app.mode = AppMode::Edit;

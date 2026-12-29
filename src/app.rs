@@ -35,6 +35,14 @@ pub enum AppMode {
     ConfirmDelete { target: EntityRef, label: String },
 }
 
+/// Sub-mode inside Command mode (`/` prompt): starts in `Insert`, `Esc` enters `Normal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandInputMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
 /// Right-hand panel display mode (`Hidden`, `/details` read-only, or embedded `$EDITOR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
@@ -69,6 +77,157 @@ fn byte_index(line: &str, char_col: usize) -> usize {
         .unwrap_or(line.len())
 }
 
+fn is_cmd_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn next_word_col(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let last = chars.len() - 1;
+    let mut i = col.min(last);
+    if is_cmd_word_char(chars[i]) {
+        while i < last && is_cmd_word_char(chars[i]) {
+            i += 1;
+        }
+    } else if !chars[i].is_whitespace() {
+        while i < last && !chars[i].is_whitespace() && !is_cmd_word_char(chars[i]) {
+            i += 1;
+        }
+    }
+    while i < last && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn prev_word_col(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() || col == 0 {
+        return 0;
+    }
+    let mut i = col.min(chars.len()).saturating_sub(1);
+    while i > 0 && chars[i].is_whitespace() {
+        i -= 1;
+    }
+    if is_cmd_word_char(chars[i]) {
+        while i > 0 && is_cmd_word_char(chars[i - 1]) {
+            i -= 1;
+        }
+    } else if !chars[i].is_whitespace() {
+        while i > 0 && !chars[i - 1].is_whitespace() && !is_cmd_word_char(chars[i - 1]) {
+            i -= 1;
+        }
+    }
+    i
+}
+
+fn end_word_col(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let last = chars.len() - 1;
+    let mut i = col.min(last);
+    if i < last {
+        i += 1;
+    }
+    while i < last && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if is_cmd_word_char(chars[i]) {
+        while i < last && is_cmd_word_char(chars[i + 1]) {
+            i += 1;
+        }
+    } else if !chars[i].is_whitespace() {
+        while i < last && !chars[i + 1].is_whitespace() && !is_cmd_word_char(chars[i + 1]) {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn first_non_ws_col(line: &str) -> usize {
+    line.chars()
+        .position(|c| !c.is_whitespace())
+        .unwrap_or(0)
+}
+
+fn next_word_end_exclusive(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    if col >= len {
+        return len;
+    }
+    let mut i = col;
+    if is_cmd_word_char(chars[i]) {
+        while i < len && is_cmd_word_char(chars[i]) {
+            i += 1;
+        }
+    } else if !chars[i].is_whitespace() {
+        while i < len && !chars[i].is_whitespace() && !is_cmd_word_char(chars[i]) {
+            i += 1;
+        }
+    }
+    while i < len && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn find_char_col(line: &str, col: usize, kind: char, target: char, count: usize) -> Option<usize> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let mut remaining = count.max(1);
+    match kind {
+        'f' | 't' => {
+            for (idx, &ch) in chars.iter().enumerate().skip(col.saturating_add(1)) {
+                if ch == target {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return if kind == 't' {
+                            Some(idx.saturating_sub(1))
+                        } else {
+                            Some(idx)
+                        };
+                    }
+                }
+            }
+            None
+        }
+        'F' | 'T' => {
+            for idx in (0..col.min(chars.len())).rev() {
+                if chars[idx] == target {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return if kind == 'T' {
+                            Some((idx + 1).min(chars.len().saturating_sub(1)))
+                        } else {
+                            Some(idx)
+                        };
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn invert_find_kind(kind: char) -> char {
+    match kind {
+        'f' => 'F',
+        'F' => 'f',
+        't' => 'T',
+        'T' => 't',
+        _ => kind,
+    }
+}
+
 /// Complete application state for `copitask`.
 pub struct AppState {
     pub storage: Storage,
@@ -85,6 +244,14 @@ pub struct AppState {
     pub details_scroll: u16,
     pub command_input: String,
     pub command_cursor: usize,
+    pub command_mode: CommandInputMode,
+    command_undo: Vec<(String, usize)>,
+    command_insert_dirty: bool,
+    command_count: Option<usize>,
+    command_op: Option<char>,
+    command_pending_find: Option<char>,
+    command_last_find: Option<(char, char)>,
+    command_pending_esc: bool,
     pub command_selected: usize,
     pub project_dest_selected: usize,
     pub fuzzy_input: String,
@@ -139,6 +306,14 @@ impl AppState {
             details_scroll: 0,
             command_input: String::new(),
             command_cursor: 0,
+            command_mode: CommandInputMode::Insert,
+            command_undo: Vec::new(),
+            command_insert_dirty: false,
+            command_count: None,
+            command_op: None,
+            command_pending_find: None,
+            command_last_find: None,
+            command_pending_esc: false,
             command_selected: 0,
             project_dest_selected: 0,
             fuzzy_input: String::new(),
@@ -755,8 +930,15 @@ impl AppState {
             _ => AppMode::Normal,
         };
         self.mode = AppMode::Command;
+        self.command_mode = CommandInputMode::Insert;
         self.command_input = initial.to_string();
         self.command_cursor = self.command_input.chars().count();
+        self.command_undo.clear();
+        self.command_insert_dirty = false;
+        self.command_count = None;
+        self.command_op = None;
+        self.command_pending_find = None;
+        self.command_pending_esc = false;
         self.command_selected = 0;
         self.project_dest_selected = 0;
         self.clear_status();
@@ -1084,110 +1266,649 @@ impl AppState {
         }
     }
 
+    fn reset_command_pending(&mut self) {
+        self.command_count = None;
+        self.command_op = None;
+        self.command_pending_find = None;
+    }
+
+    fn push_command_undo(&mut self) {
+        let snapshot = (self.command_input.clone(), self.command_cursor);
+        if self.command_undo.last() != Some(&snapshot) {
+            self.command_undo.push(snapshot);
+            if self.command_undo.len() > 100 {
+                self.command_undo.remove(0);
+            }
+        }
+    }
+
+    fn cancel_command_mode(&mut self) {
+        self.command_input.clear();
+        self.command_cursor = 0;
+        self.command_mode = CommandInputMode::Insert;
+        self.command_undo.clear();
+        self.command_insert_dirty = false;
+        self.reset_command_pending();
+        self.command_pending_esc = false;
+        self.command_selected = 0;
+        self.project_dest_selected = 0;
+        self.mode = self.focus_mode();
+    }
+
+    fn complete_or_execute_command(&mut self) {
+        let trimmed = self.command_input.trim_start();
+        let should_complete_prefix = !trimmed.contains(char::is_whitespace)
+            && (autocomplete_candidate(&self.command_input).is_some()
+                || (trimmed == "/" && self.command_selected > 0));
+        if should_complete_prefix {
+            let matches = matching_commands(&self.command_input);
+            let idx = self.command_selected.min(matches.len().saturating_sub(1));
+            if let Some(spec) = matches.get(idx) {
+                self.push_command_undo();
+                self.command_input = format!("{} ", spec.name);
+                self.command_cursor = self.command_input.chars().count();
+                self.reset_command_pending();
+                self.command_selected = 0;
+                self.project_dest_selected = 0;
+                return;
+            }
+        }
+        // If a single-level path completion is active, Enter ONLY fills `<name>/` (does not create)
+        if let Some((replace_start, _, matches)) = self.active_path_completion()
+            && let Some(name) =
+                matches.get(self.project_dest_selected.min(matches.len().saturating_sub(1)))
+        {
+            self.push_command_undo();
+            self.command_input.truncate(replace_start);
+            self.command_input.push_str(name);
+            self.command_input.push('/');
+            self.command_cursor = self.command_input.chars().count();
+            self.reset_command_pending();
+            self.project_dest_selected = 0;
+            return;
+        }
+        let raw = std::mem::take(&mut self.command_input);
+        self.command_cursor = 0;
+        self.command_mode = CommandInputMode::Insert;
+        self.command_undo.clear();
+        self.command_insert_dirty = false;
+        self.reset_command_pending();
+        self.command_pending_esc = false;
+        self.command_selected = 0;
+        self.project_dest_selected = 0;
+        self.mode = self.focus_mode();
+        self.execute_command_line(&raw);
+    }
+
+    fn cycle_command_completion(&mut self, forward: bool) {
+        if let Some((_, _, matches)) = self.active_path_completion() {
+            let len = matches.len();
+            self.project_dest_selected = if forward {
+                (self.project_dest_selected + 1) % len
+            } else {
+                (self.project_dest_selected + len - 1) % len
+            };
+        } else {
+            let len = matching_commands(&self.command_input).len();
+            if len > 0 {
+                self.command_selected = if forward {
+                    (self.command_selected + 1) % len
+                } else {
+                    (self.command_selected + len - 1) % len
+                };
+            }
+        }
+    }
+
+    fn apply_command_range_op(&mut self, op: char, start: usize, end: usize) {
+        let len = self.command_input.chars().count();
+        let start = start.min(len);
+        let end = end.min(len);
+        if start >= end {
+            if op == 'c' {
+                self.command_mode = CommandInputMode::Insert;
+                self.command_insert_dirty = false;
+            }
+            return;
+        }
+        let s_byte = byte_index(&self.command_input, start);
+        let e_byte = byte_index(&self.command_input, end);
+        let slice = self.command_input[s_byte..e_byte].to_string();
+        self.yank_register = YankRegister {
+            text: slice,
+            linewise: false,
+        };
+        if op == 'y' {
+            return;
+        }
+        self.push_command_undo();
+        self.command_input.replace_range(s_byte..e_byte, "");
+        let new_len = self.command_input.chars().count();
+        if op == 'c' {
+            self.command_cursor = start.min(new_len);
+            self.command_mode = CommandInputMode::Insert;
+            self.command_insert_dirty = false;
+        } else {
+            self.command_cursor = start.min(new_len.saturating_sub(1));
+        }
+        self.command_selected = 0;
+        self.project_dest_selected = 0;
+    }
+
     fn handle_command_key(&mut self, key: KeyEvent) {
+        match self.command_mode {
+            CommandInputMode::Insert => self.handle_command_insert_key(key),
+            CommandInputMode::Normal => self.handle_command_normal_key(key),
+        }
+    }
+
+    fn handle_command_insert_key(&mut self, key: KeyEvent) {
         let mut input_changed = false;
 
-        match key.code {
-            KeyCode::Esc => {
-                self.command_input.clear();
-                self.command_cursor = 0;
-                self.command_selected = 0;
-                self.project_dest_selected = 0;
-                self.mode = self.focus_mode();
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.command_cursor = self.command_cursor.saturating_sub(1);
+                let len = self.command_input.chars().count();
+                self.command_cursor = self.command_cursor.min(len.saturating_sub(1));
+                self.command_mode = CommandInputMode::Normal;
+                self.command_insert_dirty = false;
+                self.reset_command_pending();
+                self.command_pending_esc = true;
                 return;
             }
-            KeyCode::Enter => {
-                let trimmed = self.command_input.trim_start();
-                let should_complete_prefix = !trimmed.contains(char::is_whitespace)
-                    && (autocomplete_candidate(&self.command_input).is_some()
-                        || (trimmed == "/" && self.command_selected > 0));
-                if should_complete_prefix {
-                    let matches = matching_commands(&self.command_input);
-                    let idx = self.command_selected.min(matches.len().saturating_sub(1));
-                    if let Some(spec) = matches.get(idx) {
-                        self.command_input = format!("{} ", spec.name);
-                        self.command_cursor = self.command_input.chars().count();
-                        self.command_selected = 0;
-                        self.project_dest_selected = 0;
-                        return;
-                    }
-                }
-                // If a single-level path completion is active, Enter ONLY fills `<name>/` (does not create)
-                if let Some((replace_start, _, matches)) = self.active_path_completion()
-                    && let Some(name) =
-                        matches.get(self.project_dest_selected.min(matches.len().saturating_sub(1)))
-                {
-                    self.command_input.truncate(replace_start);
-                    self.command_input.push_str(name);
-                    self.command_input.push('/');
-                    self.command_cursor = self.command_input.chars().count();
-                    self.project_dest_selected = 0;
-                    return;
-                }
-                let raw = std::mem::take(&mut self.command_input);
-                self.command_cursor = 0;
-                self.command_selected = 0;
-                self.project_dest_selected = 0;
-                self.mode = self.focus_mode();
-                self.execute_command_line(&raw);
+            (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
+                self.cancel_command_mode();
                 return;
             }
-            KeyCode::Tab => {
-                if let Some((_, _, matches)) = self.active_path_completion() {
-                    let len = matches.len();
-                    self.project_dest_selected = (self.project_dest_selected + 1) % len;
-                } else {
-                    let len = matching_commands(&self.command_input).len();
-                    if len > 0 {
-                        self.command_selected = (self.command_selected + 1) % len;
-                    }
-                }
+            (KeyCode::Enter, _) => {
+                self.complete_or_execute_command();
+                return;
             }
-            KeyCode::BackTab => {
-                if let Some((_, _, matches)) = self.active_path_completion() {
-                    let len = matches.len();
-                    self.project_dest_selected = (self.project_dest_selected + len - 1) % len;
-                } else {
-                    let len = matching_commands(&self.command_input).len();
-                    if len > 0 {
-                        self.command_selected = (self.command_selected + len - 1) % len;
-                    }
-                }
+            (KeyCode::Tab, _) => self.cycle_command_completion(true),
+            (KeyCode::BackTab, _) => self.cycle_command_completion(false),
+            (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+                self.command_cursor = 0;
             }
-            KeyCode::Backspace => {
+            (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
+                self.command_cursor = self.command_input.chars().count();
+            }
+            (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
                 if self.command_cursor > 0 {
+                    let target = prev_word_col(&self.command_input, self.command_cursor);
+                    if target < self.command_cursor {
+                        self.push_command_undo();
+                        self.command_insert_dirty = true;
+                        let s = byte_index(&self.command_input, target);
+                        let e = byte_index(&self.command_input, self.command_cursor);
+                        self.command_input.replace_range(s..e, "");
+                        self.command_cursor = target;
+                        input_changed = true;
+                    }
+                }
+            }
+            (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
+                if self.command_cursor > 0 {
+                    self.push_command_undo();
+                    self.command_insert_dirty = true;
+                    let e = byte_index(&self.command_input, self.command_cursor);
+                    self.command_input.replace_range(0..e, "");
+                    self.command_cursor = 0;
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
+                let len = self.command_input.chars().count();
+                if self.command_cursor < len {
+                    self.push_command_undo();
+                    self.command_insert_dirty = true;
+                    let s = byte_index(&self.command_input, self.command_cursor);
+                    self.command_input.truncate(s);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
+                self.command_cursor = prev_word_col(&self.command_input, self.command_cursor);
+            }
+            (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
+                let len = self.command_input.chars().count();
+                let next = next_word_col(&self.command_input, self.command_cursor);
+                self.command_cursor = if next == self.command_cursor { len } else { next };
+            }
+            (KeyCode::Char('b'), m) if m.contains(KeyModifiers::ALT) => {
+                self.command_cursor = prev_word_col(&self.command_input, self.command_cursor);
+            }
+            (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
+                let len = self.command_input.chars().count();
+                let next = next_word_col(&self.command_input, self.command_cursor);
+                self.command_cursor = if next == self.command_cursor { len } else { next };
+            }
+            (KeyCode::Backspace, _) => {
+                if self.command_cursor > 0 {
+                    if !self.command_insert_dirty {
+                        self.push_command_undo();
+                        self.command_insert_dirty = true;
+                    }
                     let idx = byte_index(&self.command_input, self.command_cursor - 1);
                     self.command_input.remove(idx);
                     self.command_cursor -= 1;
                     input_changed = true;
                 }
             }
-            KeyCode::Delete => {
+            (KeyCode::Delete, _) => {
                 let len = self.command_input.chars().count();
                 if self.command_cursor < len {
+                    if !self.command_insert_dirty {
+                        self.push_command_undo();
+                        self.command_insert_dirty = true;
+                    }
                     let idx = byte_index(&self.command_input, self.command_cursor);
                     self.command_input.remove(idx);
                     input_changed = true;
                 }
             }
-            KeyCode::Left => {
+            (KeyCode::Left, _) => {
                 self.command_cursor = self.command_cursor.saturating_sub(1);
             }
-            KeyCode::Right => {
+            (KeyCode::Right, _) => {
                 let len = self.command_input.chars().count();
                 self.command_cursor = (self.command_cursor + 1).min(len);
             }
-            KeyCode::Home => {
+            (KeyCode::Home, _) => {
                 self.command_cursor = 0;
             }
-            KeyCode::End => {
+            (KeyCode::End, _) => {
                 self.command_cursor = self.command_input.chars().count();
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            (KeyCode::Char(ch), m)
+                if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+            {
+                if !self.command_insert_dirty {
+                    self.push_command_undo();
+                    self.command_insert_dirty = true;
+                }
                 let idx = byte_index(&self.command_input, self.command_cursor);
                 self.command_input.insert(idx, ch);
                 self.command_cursor += 1;
                 input_changed = true;
+            }
+            _ => {}
+        }
+
+        if input_changed {
+            self.command_selected = 0;
+            self.project_dest_selected = 0;
+        }
+    }
+
+    fn handle_command_normal_key(&mut self, key: KeyEvent) {
+        let len = self.command_input.chars().count();
+        let code = key.code;
+        let mods = key.modifiers;
+
+        // Ctrl+c always cancels Command mode back to focus_mode()
+        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+            self.cancel_command_mode();
+            return;
+        }
+
+        // Double Esc exits Command mode; single Esc enters/stays in Normal and clears pending state
+        if code == KeyCode::Esc {
+            if self.command_pending_esc {
+                self.cancel_command_mode();
+            } else {
+                self.reset_command_pending();
+                self.command_pending_esc = true;
+            }
+            return;
+        }
+        self.command_pending_esc = false;
+
+        // Finish a pending f/F/t/T character search
+        if let Some(find_kind) = self.command_pending_find.take() {
+            if let KeyCode::Char(target) = code
+                && !mods.contains(KeyModifiers::CONTROL)
+                && !mods.contains(KeyModifiers::ALT)
+            {
+                let count = self.command_count.take().unwrap_or(1);
+                let op = self.command_op.take();
+                self.command_last_find = Some((find_kind, target));
+                if let Some(found) =
+                    find_char_col(&self.command_input, self.command_cursor, find_kind, target, count)
+                {
+                    if let Some(op) = op {
+                        let (s, e) = if matches!(find_kind, 'f' | 't') {
+                            (self.command_cursor, found.saturating_add(1))
+                        } else {
+                            (found, self.command_cursor)
+                        };
+                        self.apply_command_range_op(op, s, e);
+                    } else {
+                        self.command_cursor = found;
+                    }
+                } else {
+                    self.reset_command_pending();
+                }
+            } else {
+                self.reset_command_pending();
+            }
+            return;
+        }
+
+        // Accumulate numeric count prefix (0 starts count only when a count is already active)
+        if let (KeyCode::Char(ch @ '0'..='9'), KeyModifiers::NONE) = (code, mods)
+            && (ch != '0' || self.command_count.is_some())
+        {
+            let digit = (ch as u8 - b'0') as usize;
+            let next = self
+                .command_count
+                .unwrap_or(0)
+                .saturating_mul(10)
+                .saturating_add(digit)
+                .min(999);
+            self.command_count = Some(next);
+            return;
+        }
+
+        // Operator-pending mode (d / c / y)
+        if let Some(op) = self.command_op {
+            let count = self.command_count.take().unwrap_or(1);
+            match (code, mods) {
+                (KeyCode::Char(ch), KeyModifiers::NONE) if ch == op => {
+                    self.command_op = None;
+                    self.apply_command_range_op(op, 0, len);
+                }
+                (KeyCode::Char('f'), KeyModifiers::NONE)
+                | (KeyCode::Char('F'), KeyModifiers::SHIFT)
+                | (KeyCode::Char('F'), KeyModifiers::NONE)
+                | (KeyCode::Char('t'), KeyModifiers::NONE)
+                | (KeyCode::Char('T'), KeyModifiers::SHIFT)
+                | (KeyCode::Char('T'), KeyModifiers::NONE) => {
+                    self.command_count = Some(count);
+                    if let KeyCode::Char(kind) = code {
+                        self.command_pending_find = Some(kind);
+                    }
+                }
+                (KeyCode::Char(';'), KeyModifiers::NONE)
+                | (KeyCode::Char(','), KeyModifiers::NONE) => {
+                    self.command_op = None;
+                    if let Some((last_kind, target)) = self.command_last_find {
+                        let kind = if code == KeyCode::Char(',') {
+                            invert_find_kind(last_kind)
+                        } else {
+                            last_kind
+                        };
+                        if let Some(found) = find_char_col(
+                            &self.command_input,
+                            self.command_cursor,
+                            kind,
+                            target,
+                            count,
+                        ) {
+                            let (s, e) = if matches!(kind, 'f' | 't') {
+                                (self.command_cursor, found.saturating_add(1))
+                            } else {
+                                (found, self.command_cursor)
+                            };
+                            self.apply_command_range_op(op, s, e);
+                        }
+                    }
+                }
+                (KeyCode::Char('w'), KeyModifiers::NONE) => {
+                    self.command_op = None;
+                    let mut end = self.command_cursor;
+                    for _ in 0..count {
+                        end = if op == 'c' {
+                            let chars: Vec<char> = self.command_input.chars().collect();
+                            if end < chars.len() && !chars[end].is_whitespace() {
+                                end_word_col(&self.command_input, end).saturating_add(1)
+                            } else {
+                                next_word_end_exclusive(&self.command_input, end)
+                            }
+                        } else {
+                            next_word_end_exclusive(&self.command_input, end)
+                        };
+                    }
+                    self.apply_command_range_op(op, self.command_cursor, end);
+                }
+                (KeyCode::Char('e'), KeyModifiers::NONE) => {
+                    self.command_op = None;
+                    let mut target = self.command_cursor;
+                    for _ in 0..count {
+                        target = end_word_col(&self.command_input, target);
+                    }
+                    let end = if len == 0 { 0 } else { target.saturating_add(1) };
+                    self.apply_command_range_op(op, self.command_cursor, end);
+                }
+                (KeyCode::Char('b'), KeyModifiers::NONE) => {
+                    self.command_op = None;
+                    let mut target = self.command_cursor;
+                    for _ in 0..count {
+                        target = prev_word_col(&self.command_input, target);
+                    }
+                    self.apply_command_range_op(op, target, self.command_cursor);
+                }
+                (KeyCode::Char('$'), _) | (KeyCode::End, _) => {
+                    self.command_op = None;
+                    self.apply_command_range_op(op, self.command_cursor, len);
+                }
+                (KeyCode::Char('0'), KeyModifiers::NONE) | (KeyCode::Home, _) => {
+                    self.command_op = None;
+                    self.apply_command_range_op(op, 0, self.command_cursor);
+                }
+                (KeyCode::Char('^'), _) | (KeyCode::Char('_'), _) => {
+                    self.command_op = None;
+                    let target = first_non_ws_col(&self.command_input);
+                    let (s, e) = (target.min(self.command_cursor), target.max(self.command_cursor));
+                    self.apply_command_range_op(op, s, e);
+                }
+                (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                    self.command_op = None;
+                    let target = self.command_cursor.saturating_sub(count);
+                    self.apply_command_range_op(op, target, self.command_cursor);
+                }
+                (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
+                    self.command_op = None;
+                    let end = self.command_cursor.saturating_add(count).min(len);
+                    self.apply_command_range_op(op, self.command_cursor, end);
+                }
+                _ => {
+                    self.reset_command_pending();
+                }
+            }
+            return;
+        }
+
+        let count = self.command_count.take().unwrap_or(1);
+        let mut input_changed = false;
+
+        match (code, mods) {
+            (KeyCode::Enter, _) => {
+                self.complete_or_execute_command();
+                return;
+            }
+            (KeyCode::Char('i'), KeyModifiers::NONE) => {
+                self.command_cursor = self.command_cursor.min(len);
+                self.command_mode = CommandInputMode::Insert;
+                self.command_insert_dirty = false;
+            }
+            (KeyCode::Char('a'), KeyModifiers::NONE) => {
+                self.command_cursor = (self.command_cursor + 1).min(len);
+                self.command_mode = CommandInputMode::Insert;
+                self.command_insert_dirty = false;
+            }
+            (KeyCode::Char('I'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('I'), KeyModifiers::NONE) => {
+                self.command_cursor = first_non_ws_col(&self.command_input);
+                self.command_mode = CommandInputMode::Insert;
+                self.command_insert_dirty = false;
+            }
+            (KeyCode::Char('A'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('A'), KeyModifiers::NONE) => {
+                self.command_cursor = len;
+                self.command_mode = CommandInputMode::Insert;
+                self.command_insert_dirty = false;
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE) => {
+                self.command_op = Some('d');
+                if count > 1 {
+                    self.command_count = Some(count);
+                }
+            }
+            (KeyCode::Char('c'), KeyModifiers::NONE) => {
+                self.command_op = Some('c');
+                if count > 1 {
+                    self.command_count = Some(count);
+                }
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                self.command_op = Some('y');
+                if count > 1 {
+                    self.command_count = Some(count);
+                }
+            }
+            (KeyCode::Char('f'), KeyModifiers::NONE)
+            | (KeyCode::Char('F'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('F'), KeyModifiers::NONE)
+            | (KeyCode::Char('t'), KeyModifiers::NONE)
+            | (KeyCode::Char('T'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('T'), KeyModifiers::NONE) => {
+                if count > 1 {
+                    self.command_count = Some(count);
+                }
+                if let KeyCode::Char(kind) = code {
+                    self.command_pending_find = Some(kind);
+                }
+            }
+            (KeyCode::Char(';'), KeyModifiers::NONE)
+            | (KeyCode::Char(','), KeyModifiers::NONE) => {
+                if let Some((last_kind, target)) = self.command_last_find {
+                    let kind = if code == KeyCode::Char(',') {
+                        invert_find_kind(last_kind)
+                    } else {
+                        last_kind
+                    };
+                    if let Some(found) = find_char_col(
+                        &self.command_input,
+                        self.command_cursor,
+                        kind,
+                        target,
+                        count,
+                    ) {
+                        self.command_cursor = found;
+                    }
+                }
+            }
+            (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
+                self.command_cursor = self.command_cursor.saturating_sub(count);
+            }
+            (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
+                self.command_cursor = self
+                    .command_cursor
+                    .saturating_add(count)
+                    .min(len.saturating_sub(1));
+            }
+            (KeyCode::Char('0'), KeyModifiers::NONE) | (KeyCode::Home, _) => {
+                self.command_cursor = 0;
+            }
+            (KeyCode::Char('^'), _) | (KeyCode::Char('_'), _) => {
+                self.command_cursor = first_non_ws_col(&self.command_input);
+            }
+            (KeyCode::Char('$'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('$'), KeyModifiers::NONE)
+            | (KeyCode::End, _) => {
+                self.command_cursor = len.saturating_sub(1);
+            }
+            (KeyCode::Char('w'), KeyModifiers::NONE) => {
+                let mut target = self.command_cursor;
+                for _ in 0..count {
+                    target = next_word_col(&self.command_input, target);
+                }
+                self.command_cursor = target;
+            }
+            (KeyCode::Char('b'), KeyModifiers::NONE) => {
+                let mut target = self.command_cursor;
+                for _ in 0..count {
+                    target = prev_word_col(&self.command_input, target);
+                }
+                self.command_cursor = target;
+            }
+            (KeyCode::Char('e'), KeyModifiers::NONE) => {
+                let mut target = self.command_cursor;
+                for _ in 0..count {
+                    target = end_word_col(&self.command_input, target);
+                }
+                self.command_cursor = target;
+            }
+            (KeyCode::Char('x'), KeyModifiers::NONE) | (KeyCode::Delete, _) => {
+                if self.command_cursor < len {
+                    let end = self.command_cursor.saturating_add(count).min(len);
+                    self.apply_command_range_op('d', self.command_cursor, end);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('X'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('X'), KeyModifiers::NONE)
+            | (KeyCode::Backspace, _) => {
+                if self.command_cursor > 0 {
+                    let start = self.command_cursor.saturating_sub(count);
+                    self.apply_command_range_op('d', start, self.command_cursor);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('s'), KeyModifiers::NONE) => {
+                let end = self.command_cursor.saturating_add(count).min(len);
+                self.apply_command_range_op('c', self.command_cursor, end);
+                input_changed = true;
+            }
+            (KeyCode::Char('S'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('S'), KeyModifiers::NONE) => {
+                self.apply_command_range_op('c', 0, len);
+                input_changed = true;
+            }
+            (KeyCode::Char('D'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('D'), KeyModifiers::NONE) => {
+                if self.command_cursor < len {
+                    self.apply_command_range_op('d', self.command_cursor, len);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('C'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('C'), KeyModifiers::NONE) => {
+                self.apply_command_range_op('c', self.command_cursor, len);
+                input_changed = true;
+            }
+            (KeyCode::Char('p'), KeyModifiers::NONE) => {
+                if !self.yank_register.text.is_empty() {
+                    self.push_command_undo();
+                    let insert_col = (self.command_cursor + 1).min(len);
+                    let idx = byte_index(&self.command_input, insert_col);
+                    let text = self.yank_register.text.clone();
+                    let inserted = text.chars().count();
+                    self.command_input.insert_str(idx, &text);
+                    self.command_cursor = insert_col + inserted.saturating_sub(1);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('P'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('P'), KeyModifiers::NONE) => {
+                if !self.yank_register.text.is_empty() {
+                    self.push_command_undo();
+                    let insert_col = self.command_cursor.min(len);
+                    let idx = byte_index(&self.command_input, insert_col);
+                    let text = self.yank_register.text.clone();
+                    let inserted = text.chars().count();
+                    self.command_input.insert_str(idx, &text);
+                    self.command_cursor = insert_col + inserted.saturating_sub(1);
+                    input_changed = true;
+                }
+            }
+            (KeyCode::Char('u'), KeyModifiers::NONE) => {
+                if let Some((prev_input, prev_cursor)) = self.command_undo.pop() {
+                    self.command_input = prev_input;
+                    let new_len = self.command_input.chars().count();
+                    self.command_cursor = prev_cursor.min(new_len.saturating_sub(1));
+                    input_changed = true;
+                }
             }
             _ => {}
         }
@@ -1829,9 +2550,13 @@ mod tests {
         assert_eq!(app.panel_mode, PanelMode::Details);
         assert_eq!(app.details_scroll, 0);
 
-        // Command mode Esc from Normal (with Details open) stays in Normal
+        // Command mode Esc from Insert enters Command Normal; second Esc exits back to Normal
         app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Normal);
 
@@ -1855,9 +2580,13 @@ mod tests {
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.details_scroll, 0);
 
-        // `/` in Details enters Command mode and returns to Details on Esc or `/edit`
+        // `/` in Details enters Command mode (Insert), double Esc returns to Details
         app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, AppMode::Details);
 
@@ -2890,7 +3619,7 @@ mod tests {
         assert_eq!(app.command_selected, 1);
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.command_input, "/del ");
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
         // Create Parent > Child > Grandchild, plus Alpha at root via explicit leading `/`
         app.execute_command_line("/project Parent");
@@ -2976,7 +3705,7 @@ mod tests {
         assert_eq!(app.project_dest_selected, 2); // wraps to Parent
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.command_input, "/project Parent/");
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
         // Batch create inside Parent using explicit paths
         app.execute_command_line("/project Parent/Sub1, Parent/Sub2");
@@ -3044,7 +3773,7 @@ mod tests {
             let (_, leaf, matches) = app.active_path_completion().unwrap();
             assert_eq!(leaf, "");
             assert_eq!(matches, vec!["Launch", "Work"]);
-            app.handle_key(key(KeyCode::Esc));
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         }
 
         // From `projects` header, Tab/BackTab cycle across top-level matches and drill down 1 level at a time
@@ -3209,7 +3938,7 @@ mod tests {
             app.active_path_completion().unwrap().2,
             vec!["Inbox", "Launch", "Work"]
         );
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     }
 
     #[test]
@@ -3226,6 +3955,9 @@ mod tests {
         app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(app.mode, AppMode::Command);
         app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(app.mode, AppMode::Normal);
 
         // In Details mode (right pane focused), `/` enters Command mode while `:` does not.
@@ -3236,8 +3968,137 @@ mod tests {
         assert_eq!(app.mode, AppMode::Details);
         app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(app.mode, AppMode::Command);
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(app.mode, AppMode::Details);
+    }
+
+    #[test]
+    fn command_mode_supports_insert_and_normal_editing() {
+        let tmp = TempDir::new("cmd_insert_normal");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        // Starts in Insert mode ready to type
+        app.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        type_str(&mut app, "project Foo Bar");
+        assert_eq!(app.command_input, "/project Foo Bar");
+        assert_eq!(app.command_cursor, 16);
+
+        // Esc enters Normal mode without discarding input; steps left onto last char
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
+        assert_eq!(app.command_input, "/project Foo Bar");
+        assert_eq!(app.command_cursor, 15);
+
+        // Any non-Esc key cancels the pending double-Esc exit; single Esc after moving stays in Normal
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.command_cursor, 0);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Command);
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
+        // Reset pending Esc via another motion before continuing Normal tests
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.command_cursor, 0);
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.command_cursor, 9); // 'F' in "Foo"
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.command_cursor, 11); // 'o' end of "Foo"
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.command_cursor, 13); // 'B' in "Bar"
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.command_cursor, 9); // 'F' in "Foo"
+        app.handle_key(key(KeyCode::Char('f')));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.command_cursor, 14); // 'a' in "Bar"
+        app.handle_key(key(KeyCode::Char('T')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.command_cursor, 13); // 'B' in "Bar"
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('B')));
+        assert_eq!(app.command_cursor, 12); // ' ' before "Bar"
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('f')));
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.command_cursor, 3); // 'o' in "project"
+        app.handle_key(key(KeyCode::Char(';')));
+        assert_eq!(app.command_cursor, 10); // first 'o' in "Foo"
+        app.handle_key(key(KeyCode::Char(';')));
+        assert_eq!(app.command_cursor, 11); // second 'o' in "Foo"
+        app.handle_key(key(KeyCode::Char(',')));
+        assert_eq!(app.command_cursor, 10); // back to first 'o' in "Foo"
+
+        // Operators: dw, cw, dd, cc, s, S, yy/p/P, u (undo)
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('w'))); // 'F' in "Foo"
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.command_input, "/project Bar");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.command_input, "/project Foo Bar");
+
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        assert_eq!(app.command_input, "/project  Bar");
+        type_str(&mut app, "Baz");
+        assert_eq!(app.command_input, "/project Baz Bar");
+
+        // Esc mid-line steps left by 1 into Normal
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.command_mode, CommandInputMode::Normal);
+        assert_eq!(app.command_cursor, 11); // 'z' in "Baz"
+
+        // yw + p paste
+        app.handle_key(key(KeyCode::Char('b'))); // 'B' in "Baz"
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.yank_register.text, "Baz");
+        app.handle_key(key(KeyCode::Char('$')));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.command_input, "/project Baz BarBaz");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.command_input, "/project Baz Bar");
+
+        // s / S / dd / cc
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.command_input, "");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.command_input, "/project Baz Bar");
+
+        // Insert Ctrl shortcuts: Ctrl+w, Ctrl+u, Ctrl+k, Ctrl+a, Ctrl+e
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_input, "/project Baz ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_cursor, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_cursor, 13);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_input, "");
+        type_str(&mut app, "/project Alpha Extra");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_input, "/project Alpha ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.command_cursor, 9);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.command_input, "/project ");
+        type_str(&mut app, "Alpha");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Enter runs the command directly from Normal mode and resets sub-mode to Insert
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.command_mode, CommandInputMode::Insert);
+        assert_eq!(app.selected_row().unwrap().name, "Alpha");
     }
 
     #[test]
@@ -3304,7 +4165,7 @@ mod tests {
                 .any(|r| matches!(r.id, TreeNodeId::InTodays(_)) && r.name == "Today WIP")
         );
 
-        // Mark Overdue WIP as ongoing -> moves exclusively from Overdue to Ongoing (sorted desc)
+        // Mark Overdue WIP as ongoing -> moves exclusively from Overdue to Ongoing (sorted asc by deadline)
         let overdue_wip_idx = app
             .rows
             .iter()
@@ -3323,7 +4184,7 @@ mod tests {
             .filter(|r| matches!(r.id, TreeNodeId::InOngoing(_)))
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(ongoing_names, vec!["Today WIP", "Overdue WIP"]);
+        assert_eq!(ongoing_names, vec!["Overdue WIP", "Today WIP"]);
 
         // Creating /project, /event, /task inside Ongoing is blocked
         let ongoing_header_idx = app
@@ -3500,7 +4361,7 @@ mod tests {
             .filter(|r| matches!(r.id, TreeNodeId::InOngoing(_)))
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(ongoing_names, vec!["Multi Day", "Live Conf"]);
+        assert_eq!(ongoing_names, vec!["Live Conf", "Multi Day"]);
         assert!(
             !app.rows
                 .iter()
@@ -3597,7 +4458,7 @@ mod tests {
         let (_, leaf, matches) = app.active_path_completion().unwrap();
         assert_eq!(leaf, "w");
         assert_eq!(matches, vec!["Work"]);
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
         // `/task Work/Sprint Sync/Slide Deck` creates a task inside the project-nested event
         app.execute_command_line("/task Work/Sprint Sync/Slide Deck");

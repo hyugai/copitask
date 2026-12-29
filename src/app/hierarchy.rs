@@ -10,9 +10,9 @@ use crate::model::{
     TreeNodeId, TreeRow,
 };
 use crate::storage::{
-    cmp_by_date_to_today, cmp_overdue_items, effective_event_datetime, event_is_ongoing,
-    event_is_overdue, event_is_today, event_missing_start, overdue_event_datetime,
-    parse_datetime_prefix, task_due_datetime, task_is_ongoing,
+    cmp_by_date_to_today, cmp_ongoing_items, cmp_overdue_items, effective_event_datetime,
+    event_is_ongoing, event_is_overdue, event_is_today, event_missing_start,
+    overdue_event_datetime, parse_datetime_prefix, task_due_datetime, task_is_ongoing,
 };
 
 struct Hierarchy<'a> {
@@ -317,10 +317,12 @@ impl<'a> Hierarchy<'a> {
             if expanded {
                 items.sort_by(|left, right| {
                     let (a, b) = (left.scheduled_at, right.scheduled_at);
-                    if kind == SectionKind::Todays {
-                        cmp_by_date_to_today(a, &left.name, b, &right.name, self.now.date())
-                    } else {
-                        cmp_overdue_items(a, &left.name, b, &right.name)
+                    match kind {
+                        SectionKind::Todays => {
+                            cmp_by_date_to_today(a, &left.name, b, &right.name, self.now.date())
+                        }
+                        SectionKind::Ongoing => cmp_ongoing_items(a, &left.name, b, &right.name),
+                        _ => cmp_overdue_items(a, &left.name, b, &right.name),
                     }
                 });
                 rows.append(items);

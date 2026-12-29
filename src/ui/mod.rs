@@ -176,7 +176,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (mode_label, mode_color) = command::mode_badge(&app.mode);
+    let (mode_label, mode_color) = command::mode_badge(&app.mode, app.command_mode);
     let left_line = Line::from(vec![
         Span::styled(
             mode_label,
@@ -463,8 +463,21 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let suggest_screen = buffer_text(&terminal);
+        assert!(suggest_screen.contains("COMMAND (I)"));
+        assert!(suggest_screen.contains(" INSERT "));
+        assert!(!suggest_screen.contains(" Command "));
         assert!(suggest_screen.contains("/details"));
         assert!(!suggest_screen.contains("<names>"));
+        // Esc enters Command Normal mode (hiding popup & inline hint); second Esc exits back to Normal
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let cmd_normal_screen = buffer_text(&terminal);
+        assert!(cmd_normal_screen.contains("COMMAND (N)"));
+        assert!(cmd_normal_screen.contains(" NORMAL "));
+        assert!(!cmd_normal_screen.contains(" Command "));
+        assert!(!cmd_normal_screen.contains("Commands"));
+        assert!(!cmd_normal_screen.contains("/details"));
+        // Second consecutive Esc cancels Command mode back to Normal
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Expand events so fallback selection after /done lands on canonical Design Sync
