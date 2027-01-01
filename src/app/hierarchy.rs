@@ -144,7 +144,7 @@ impl<'a> Hierarchy<'a> {
             has_tasks |= self.project(&path, child, child_depth, active);
         }
         for event in &project.events {
-            has_tasks |= self.event(&path, event, child_depth, active);
+            has_tasks |= self.event(&path, event, child_depth, active) || !event.done;
         }
         self.tasks(
             &TaskOwner::Project(path),

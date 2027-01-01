@@ -645,19 +645,29 @@ mod tests {
 
         app.handle_key(key('h'));
         app.execute_command_line("/done");
+        // All tasks inside Review are done, but Review itself is still unfinished ->
+        // projects remain non-empty while Review shows the empty event icon.
+        let tasks_done = screen(&mut app);
+        assert!(tasks_done.contains("\u{f115}  Work"));
+        assert!(tasks_done.contains("\u{f115}  Release"));
+        assert_eq!(tasks_done.matches("\u{26a1}\u{fe0e}  Review").count(), 2);
+        assert!(tasks_done.contains("\u{f1927}  Prepare"));
+
+        // Mark the Review event itself done -> projects now show empty folder icon.
+        app.rebuild_rows(Some(review.clone()));
+        app.execute_command_line("/done");
         let complete = screen(&mut app);
         assert!(complete.contains("\u{f114}  Work"));
         assert!(complete.contains("\u{f114}  Release"));
-        assert_eq!(complete.matches("\u{26a1}\u{fe0e}  Review").count(), 2);
-        assert!(complete.contains("\u{f1927}  Prepare"));
 
         app.rebuild_rows(Some(work.clone()));
         app.handle_key(key('h'));
         assert!(screen(&mut app).contains("\u{f114}  Work"));
         app.handle_key(key('l'));
 
-        // The empty event can still be folded and reopened to access completed tasks.
-        app.rebuild_rows(Some(review));
+        // Reopen Review and fold/reopen it to access completed tasks.
+        app.rebuild_rows(Some(review.clone()));
+        app.execute_command_line("/done");
         app.handle_key(key('h'));
         assert!(!screen(&mut app).contains("\u{f1927}  Prepare"));
         app.handle_key(key('l'));
@@ -672,6 +682,15 @@ mod tests {
         app.rebuild_rows(Some(work));
         app.handle_key(key('h'));
         assert!(screen(&mut app).contains("\u{f07b}  Work"));
+
+        // A project containing only an unfinished empty event is NOT empty until the event is done.
+        app.execute_command_line("/project EmptyEventProj");
+        app.execute_command_line("/event Solo");
+        let solo_event = app.selected_row().unwrap().id.clone();
+        assert!(screen(&mut app).contains("\u{f115}  EmptyEventProj"));
+        app.rebuild_rows(Some(solo_event));
+        app.execute_command_line("/done");
+        assert!(screen(&mut app).contains("\u{f114}  EmptyEventProj"));
     }
 
     #[test]

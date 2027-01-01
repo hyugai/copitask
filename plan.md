@@ -170,7 +170,7 @@
     - project
         - open: 
         - close: 
-        - empty (without any tasks): 
+        - empty (no or all-completed tasks/events): 
     - task
         - undone: 󰄰
             - replacable by other icons

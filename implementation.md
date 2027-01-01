@@ -344,3 +344,10 @@ src/
 3. **Command Bar & CRUD**: Implement `/` Command mode, parser, autocomplete popup, `/project`, `/event`, `/task`, `/details`, `/done`, and `/del` confirmation flow.
 4. **Embedded editor** runs the user's configured terminal editor in the right pane. Live saves refresh the hierarchy. A duplicate rename restores only the conflicting name on exit.
 5. **Regression tests** cover nested tasks, completion and reopening, delete cancellation, countdowns, time-only deadlines, midnight transitions, wrapped scrolling, batch validation, editor saves, and simulated Drive sync.
+
+---
+
+### Project Empty Icon With Unfinished Events
+
+- **`src/app/hierarchy.rs`:** Updated `project()` so unfinished events (`!event.done`) count toward a project's `has_active_tasks`, ensuring the empty folder icon (`\u{f114}`) only displays when a project has no tasks/events or all of its tasks and events are completed (keeping each event row's own icon based on its unfinished tasks).
+- **`src/ui/mod.rs`:** Updated `hierarchy_icons_follow_the_last_unfinished_task` to cover unfinished events with all-done tasks, completing the event, and a project containing only an unfinished empty event.
