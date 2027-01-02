@@ -28,6 +28,20 @@ use crate::app::{AppMode, AppState, CommandInputMode, PanelMode};
 use crate::storage::Storage;
 use crate::ui::hierarchy::PADDED_EVENT_EMPTY_ICON;
 
+// tmux rebuilds whole lines on refresh, discarding our absolute cursor moves.
+// In tmux 3.8 + foot 1.29, VS16 reserves two columns in both grids and the
+// final VS15 selects the same outlined text glyph in foot. Keep this
+// implementation-specific sequence out of UI text and other terminals.
+const TMUX_FOOT_BOLT: &str = "\u{26a1}\u{fe0f}\u{fe0e}";
+
+fn tmux_uses_foot() -> bool {
+    env::var_os("TMUX").is_some()
+        && std::process::Command::new("tmux")
+            .args(["display-message", "-p", "#{client_termtype}"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"foot("))
+}
+
 fn needs_cursor_resync_after(sym: &str) -> bool {
     !sym.is_ascii()
         && !sym
@@ -41,6 +55,7 @@ fn needs_cursor_resync_after(sym: &str) -> bool {
 struct SyncCursorBackend<W: Write> {
     inner: CrosstermBackend<W>,
     split_x: Option<u16>,
+    tmux_foot: bool,
 }
 
 impl<W: Write> SyncCursorBackend<W> {
@@ -48,6 +63,7 @@ impl<W: Write> SyncCursorBackend<W> {
         Self {
             inner: CrosstermBackend::new(writer),
             split_x: None,
+            tmux_foot: false,
         }
     }
 }
@@ -77,19 +93,20 @@ impl<W: Write> Backend for SyncCursorBackend<W> {
                     self.inner.draw(chunk.drain(..))?;
                 }
 
-                // Draw the bolt and its trailing padding in a single pass to avoid overdraw
-                // artifacts outside tmux (e.g. directly in foot).
+                // The narrow bolt needs one space inside its two-cell slot.
+                // Include the third cell only when it's part of this diff.
                 let has_gap = content
                     .next_if(|&(next_x, next_y, next)| {
                         next_x == x + 2 && next_y == y && next.symbol() == " "
                     })
                     .is_some();
                 let mut icon = cell.clone();
-                if has_gap {
-                    icon.set_symbol("\u{26a1}\u{fe0e}  ");
-                } else {
-                    icon.set_symbol(PADDED_EVENT_EMPTY_ICON);
-                }
+                icon.set_symbol(match (self.tmux_foot, has_gap) {
+                    (true, true) => "\u{26a1}\u{fe0f}\u{fe0e} ",
+                    (true, false) => TMUX_FOOT_BOLT,
+                    (false, true) => "\u{26a1}\u{fe0e}  ",
+                    (false, false) => PADDED_EVENT_EMPTY_ICON,
+                });
                 self.inner.draw(std::iter::once((x, y, &icon)))?;
                 // The next draw begins with an absolute cursor move to the label.
                 continue;
@@ -158,10 +175,12 @@ struct TerminalGuard {
 
 impl TerminalGuard {
     fn new() -> Result<Self> {
+        let tmux_foot = tmux_uses_foot();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
-        let backend = SyncCursorBackend::new(stdout);
+        let mut backend = SyncCursorBackend::new(stdout);
+        backend.tmux_foot = tmux_foot;
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
     }
@@ -488,6 +507,37 @@ mod tests {
                 1,
                 "{out:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tmux_foot_bolt_uses_two_cells_and_preserves_the_label_and_split() {
+        let icon = Cell::new(PADDED_EVENT_EMPTY_ICON);
+        let gap = Cell::new(" ");
+        let label = Cell::new("Event");
+        let border = Cell::new("│");
+        for redraw_gap in [false, true] {
+            let mut bytes = Vec::new();
+            let mut backend = SyncCursorBackend::new(&mut bytes);
+            backend.tmux_foot = true;
+            backend.split_x = Some(11);
+            let cells = [
+                (2, 0, &icon),
+                (4, 0, &gap),
+                (5, 0, &label),
+                (10, 0, &border),
+                (11, 0, &border),
+            ];
+            backend
+                .draw(cells.into_iter().filter(|(x, _, _)| redraw_gap || *x != 4))
+                .unwrap();
+            let out = String::from_utf8(bytes).unwrap();
+            let after_bolt = out.strip_prefix("\x1b[1;3H\u{26a1}\u{fe0f}\u{fe0e}").unwrap();
+            assert_eq!(after_bolt.starts_with(' '), redraw_gap);
+            assert!(!after_bolt.starts_with("  "));
+            assert!(out.contains("\x1b[1;6HEvent"), "{out:?}");
+            assert!(out.contains("\x1b[1;11H│"), "{out:?}");
+            assert!(out.contains("\x1b[1;12H│"), "{out:?}");
         }
     }
 
