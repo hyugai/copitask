@@ -11,6 +11,7 @@ use crate::sync::SyncStatus;
 pub(crate) fn mode_badge(mode: &AppMode, command_mode: CommandInputMode) -> (&'static str, Color) {
     match mode {
         AppMode::Normal => (" NORMAL ", Color::Cyan),
+        AppMode::Visual { .. } => (" VISUAL ", Color::Magenta),
         AppMode::Details => (" DETAILS ", Color::Cyan),
         AppMode::Command => match command_mode {
             CommandInputMode::Insert => (" COMMAND (I) ", Color::Yellow),
@@ -19,6 +20,7 @@ pub(crate) fn mode_badge(mode: &AppMode, command_mode: CommandInputMode) -> (&'s
         AppMode::FuzzySearch => (" FUZZY ", Color::Cyan),
         AppMode::Edit => (" EDIT ", Color::Magenta),
         AppMode::ConfirmDelete { .. } => (" DELETE ", Color::Red),
+        AppMode::ConfirmPaste { .. } => (" PASTE ", Color::Cyan),
     }
 }
 
@@ -124,6 +126,20 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
                 Span::raw("[y/N]"),
             ]),
         ),
+        AppMode::ConfirmPaste { target_name, .. } => (
+            Style::default().fg(Color::Cyan),
+            Some(" Paste Task "),
+            Some(" s: same level | n: nested | Esc: cancel "),
+            Line::from(vec![
+                Span::styled(
+                    format!("Paste into \"{target_name}\": "),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("[s] same-level  [n] nested"),
+            ]),
+        ),
         _ => {
             let line = if let Some((msg, is_error)) = &app.status_message {
                 let style = if *is_error {
@@ -140,9 +156,14 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &AppState) {
             } else {
                 let hints = match app.mode {
                     AppMode::Normal if app.panel_mode == PanelMode::Details => {
-                        "j/k: move  h/l: fold  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
+                        "j/k: move  h/l: fold  v: visual  Ctrl+d/u: scroll  Tab: right pane  Esc: close  /: cmd"
                     }
-                    AppMode::Normal => "j/k: move  h/l: fold  ff: fuzzy  /: cmd  q: quit",
+                    AppMode::Normal => {
+                        "j/k: move  h/l: fold  v: visual  yy/dd/p: copy/del/paste  ff: fuzzy  /: cmd  q: quit"
+                    }
+                    AppMode::Visual { .. } => {
+                        "j/k: select  y: copy  d: delete  p: paste  o: swap  Esc: cancel"
+                    }
                     AppMode::Details => {
                         "j/k: scroll  Ctrl+d/u: page  y: yank  Tab/h: left pane  /: cmd  Esc/q: close"
                     }

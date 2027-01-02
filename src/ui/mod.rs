@@ -1788,4 +1788,56 @@ mod tests {
         let screen = buffer_text(&terminal);
         assert!(screen.contains("LASTLINE"));
     }
+
+    #[test]
+    fn renders_hierarchy_visual_mode_badge_border_and_range_highlight() {
+        let tmp = TempDir::new("visual_ui");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+        app.execute_command_line("/project Alpha");
+        app.execute_command_line("/project /Beta");
+        let alpha_idx = app.rows.iter().position(|r| r.name == "Alpha").unwrap();
+        app.selected_index = alpha_idx;
+
+        // Enter Visual mode and extend down to Beta
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains(" VISUAL "));
+        assert!(screen.contains("y: copy"));
+        assert!(screen.contains("d: delete"));
+        assert!(screen.contains("p: paste"));
+
+        let buf = terminal.backend().buffer();
+        // Hierarchy border uses Magenta in Visual mode
+        assert_eq!(buf[(0, 1)].fg, Color::Magenta);
+        let find_y = |needle: &str| {
+            (1..buf.area.height)
+                .find(|&y| {
+                    let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    line.contains(needle)
+                })
+                .unwrap()
+        };
+        let alpha_y = find_y("Alpha");
+        let beta_y = find_y("Beta");
+        // Non-cursor row in range (Alpha) uses DarkGray bg; cursor row (Beta) uses Magenta bg
+        assert_eq!(buf[(7, alpha_y)].bg, Color::DarkGray);
+        assert_eq!(buf[(7, beta_y)].bg, Color::Magenta);
+
+        // Copying a task and pasting onto a task shows the Paste Task prompt
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.execute_command_line("/task Build");
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let paste_screen = buffer_text(&terminal);
+        assert!(paste_screen.contains(" PASTE "));
+        assert!(paste_screen.contains("Paste Task"));
+        assert!(paste_screen.contains("[s] same-level  [n] nested"));
+    }
 }

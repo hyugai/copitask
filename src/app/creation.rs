@@ -310,7 +310,7 @@ impl AppState {
         Some((cur_owner, cur_task_path))
     }
 
-    fn restricted_creation_section(&self) -> Option<&'static str> {
+    pub(super) fn restricted_creation_section(&self) -> Option<&'static str> {
         match self.selected_row().map(|r| &r.id) {
             Some(TreeNodeId::Section(SectionKind::Overdue) | TreeNodeId::InOverdue(_)) => {
                 Some("Overdue")

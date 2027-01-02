@@ -306,6 +306,196 @@ impl Storage {
         Ok(())
     }
 
+    /// Recursively snapshots an entity (its raw Markdown and all nested children) from disk.
+    pub fn snapshot_entity(&self, entity: &EntityRef) -> Result<EntitySnapshot> {
+        match entity {
+            EntityRef::Project { path } => {
+                if path.is_empty() {
+                    bail!("invalid empty project path");
+                }
+                let dir = self.project_dir(path);
+                let slug = path.last().unwrap().as_str();
+                snapshot_project_dir(slug, &dir)
+            }
+            EntityRef::Event { project_path, slug } => {
+                let events_dir = self.events_dir_for(project_path);
+                snapshot_event_at(&events_dir, slug)
+            }
+            EntityRef::Task { owner, path } => {
+                if path.is_empty() {
+                    bail!("invalid empty task path");
+                }
+                let list_dir = self.task_list_dir(owner, &path[..path.len() - 1]);
+                let slug = path.last().unwrap().as_str();
+                snapshot_task_at(&list_dir, slug)
+            }
+        }
+    }
+
+    /// Pastes a `Project` snapshot into `parent_path` (empty = root `projects/`),
+    /// auto-renaming (`Name (copy)`, `Name (copy 2)`, ...) on sibling slug conflict.
+    pub fn paste_project(
+        &self,
+        parent_path: &[String],
+        snapshot: &EntitySnapshot,
+    ) -> Result<EntityRef> {
+        let EntitySnapshot::Project {
+            name,
+            raw_markdown,
+            projects,
+            events,
+            tasks,
+            ..
+        } = snapshot
+        else {
+            bail!("expected project snapshot");
+        };
+        self.ensure_dirs()?;
+        let container_dir = if parent_path.is_empty() {
+            self.projects_dir()
+        } else {
+            let parent_dir = self.project_dir(parent_path);
+            if !parent_dir.is_dir() {
+                bail!("parent project '{}' does not exist", parent_path.join("/"));
+            }
+            parent_dir.join("projects")
+        };
+        fs::create_dir_all(&container_dir)?;
+        let (final_name, final_slug) =
+            unique_copy_name(name, |s| container_dir.join(s).exists());
+        let project_dir = container_dir.join(&final_slug);
+        fs::create_dir_all(project_dir.join("tasks"))?;
+        let final_md = rename_snapshot_markdown(raw_markdown, name, &final_name);
+        fs::write(project_dir.join("_project.md"), final_md)?;
+
+        let mut new_path = parent_path.to_vec();
+        new_path.push(final_slug);
+        for child in projects {
+            self.paste_project(&new_path, child)?;
+        }
+        for child in events {
+            self.paste_event(&new_path, child)?;
+        }
+        let owner = TaskOwner::Project(new_path.clone());
+        for child in tasks {
+            self.paste_task(&owner, &[], child)?;
+        }
+        Ok(EntityRef::Project { path: new_path })
+    }
+
+    /// Pastes an `Event` snapshot into `project_path` (empty = root `events/`),
+    /// auto-renaming on sibling slug conflict.
+    pub fn paste_event(
+        &self,
+        project_path: &[String],
+        snapshot: &EntitySnapshot,
+    ) -> Result<EntityRef> {
+        let EntitySnapshot::Event {
+            name,
+            raw_markdown,
+            tasks,
+            ..
+        } = snapshot
+        else {
+            bail!("expected event snapshot");
+        };
+        self.ensure_dirs()?;
+        if !project_path.is_empty() && !self.project_dir(project_path).is_dir() {
+            bail!("parent project '{}' does not exist", project_path.join("/"));
+        }
+        let container_dir = self.events_dir_for(project_path);
+        fs::create_dir_all(&container_dir)?;
+        let (final_name, final_slug) = unique_copy_name(name, |s| {
+            container_dir.join(format!("{s}.md")).exists() || container_dir.join(s).exists()
+        });
+        let final_md = rename_snapshot_markdown(raw_markdown, name, &final_name);
+        if tasks.is_empty() {
+            fs::write(container_dir.join(format!("{final_slug}.md")), final_md)?;
+        } else {
+            let ev_dir = container_dir.join(&final_slug);
+            fs::create_dir_all(ev_dir.join("tasks"))?;
+            fs::write(ev_dir.join("_event.md"), final_md)?;
+            let owner = TaskOwner::Event {
+                project_path: project_path.to_vec(),
+                slug: final_slug.clone(),
+            };
+            for child in tasks {
+                self.paste_task(&owner, &[], child)?;
+            }
+        }
+        Ok(EntityRef::Event {
+            project_path: project_path.to_vec(),
+            slug: final_slug,
+        })
+    }
+
+    /// Pastes a `Task` snapshot into `owner` under `parent_path`,
+    /// auto-renaming on sibling slug conflict.
+    pub fn paste_task(
+        &self,
+        owner: &TaskOwner,
+        parent_path: &[String],
+        snapshot: &EntitySnapshot,
+    ) -> Result<EntityRef> {
+        let EntitySnapshot::Task {
+            name,
+            raw_markdown,
+            subtasks,
+            ..
+        } = snapshot
+        else {
+            bail!("expected task snapshot");
+        };
+        self.ensure_dirs()?;
+        let container_dir = self.resolve_task_container_for_insert(owner, parent_path)?;
+        fs::create_dir_all(&container_dir)?;
+        let (final_name, final_slug) = unique_copy_name(name, |s| {
+            container_dir.join(format!("{s}.md")).exists() || container_dir.join(s).exists()
+        });
+        let final_md = rename_snapshot_markdown(raw_markdown, name, &final_name);
+        let mut new_path = parent_path.to_vec();
+        new_path.push(final_slug.clone());
+        if subtasks.is_empty() {
+            fs::write(container_dir.join(format!("{final_slug}.md")), final_md)?;
+        } else {
+            let task_dir = container_dir.join(&final_slug);
+            fs::create_dir_all(task_dir.join("subtasks"))?;
+            fs::write(task_dir.join("_task.md"), final_md)?;
+            for child in subtasks {
+                self.paste_task(owner, &new_path, child)?;
+            }
+        }
+        Ok(EntityRef::Task {
+            owner: owner.clone(),
+            path: new_path,
+        })
+    }
+
+    /// Restores a previously deleted entity snapshot back to its original parent location.
+    pub fn restore_deleted(&self, record: &DeletedEntityRecord) -> Result<EntityRef> {
+        match &record.entity {
+            EntityRef::Project { path } => {
+                let parent = if path.is_empty() {
+                    &[][..]
+                } else {
+                    &path[..path.len() - 1]
+                };
+                self.paste_project(parent, &record.snapshot)
+            }
+            EntityRef::Event { project_path, .. } => {
+                self.paste_event(project_path, &record.snapshot)
+            }
+            EntityRef::Task { owner, path } => {
+                let parent = if path.is_empty() {
+                    &[][..]
+                } else {
+                    &path[..path.len() - 1]
+                };
+                self.paste_task(owner, parent, &record.snapshot)
+            }
+        }
+    }
+
     /// Returns the `tasks/` or `subtasks/` directory holding children for `parent_path`.
     fn task_list_dir(&self, owner: &TaskOwner, parent_path: &[String]) -> PathBuf {
         let mut dir = match owner {
@@ -435,6 +625,207 @@ fn load_event_file(slug: &str, path: &Path, tasks: Vec<TaskItem>) -> Result<Even
         done: field_bool(&fields, "done"),
         file_path: path.to_path_buf(),
         tasks,
+    })
+}
+
+/// Deep snapshot of an entity and its nested children, used for Visual copy/cut/paste and undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntitySnapshot {
+    Project {
+        name: String,
+        raw_markdown: String,
+        projects: Vec<EntitySnapshot>,
+        events: Vec<EntitySnapshot>,
+        tasks: Vec<EntitySnapshot>,
+    },
+    Event {
+        name: String,
+        raw_markdown: String,
+        tasks: Vec<EntitySnapshot>,
+    },
+    Task {
+        name: String,
+        raw_markdown: String,
+        subtasks: Vec<EntitySnapshot>,
+    },
+}
+
+/// Record of an entity deleted via Visual mode so `u` can restore it to its original parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedEntityRecord {
+    pub entity: EntityRef,
+    pub snapshot: EntitySnapshot,
+}
+
+fn unique_copy_name(base_name: &str, mut exists: impl FnMut(&str) -> bool) -> (String, String) {
+    let base_slug = slugify(base_name);
+    if !exists(&base_slug) {
+        return (base_name.to_string(), base_slug);
+    }
+    let first_copy = format!("{base_name} (copy)");
+    let first_slug = slugify(&first_copy);
+    if !exists(&first_slug) {
+        return (first_copy, first_slug);
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base_name} (copy {n})");
+        let slug = slugify(&candidate);
+        if !exists(&slug) {
+            return (candidate, slug);
+        }
+    }
+    unreachable!()
+}
+
+fn rename_snapshot_markdown(raw: &str, old_name: &str, new_name: &str) -> String {
+    if new_name == old_name {
+        raw.to_string()
+    } else {
+        set_frontmatter_field(raw, "name", new_name)
+    }
+}
+
+fn snapshot_project_dir(slug: &str, dir: &Path) -> Result<EntitySnapshot> {
+    if !dir.is_dir() {
+        bail!("project '{slug}' does not exist");
+    }
+    let md_path = dir.join("_project.md");
+    let raw_markdown = if md_path.is_file() {
+        fs::read_to_string(&md_path)
+            .with_context(|| format!("failed to read {}", md_path.display()))?
+    } else {
+        project_template(slug)
+    };
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+    let name = field_or(&fields, "name", slug);
+
+    let mut projects = Vec::new();
+    let subprojects_dir = dir.join("projects");
+    if subprojects_dir.is_dir() {
+        for entry in fs::read_dir(&subprojects_dir)? {
+            let path = entry?.path();
+            if path.is_dir()
+                && let Some(child_slug) = path.file_name().and_then(|s| s.to_str())
+            {
+                projects.push(snapshot_project_dir(child_slug, &path)?);
+            }
+        }
+    }
+
+    let mut events = Vec::new();
+    let events_dir = dir.join("events");
+    if events_dir.is_dir() {
+        events = snapshot_events_in_dir(&events_dir)?;
+    }
+
+    let mut tasks = Vec::new();
+    let tasks_dir = dir.join("tasks");
+    if tasks_dir.is_dir() {
+        tasks = snapshot_tasks_in_dir(&tasks_dir)?;
+    }
+
+    Ok(EntitySnapshot::Project {
+        name,
+        raw_markdown,
+        projects,
+        events,
+        tasks,
+    })
+}
+
+fn snapshot_events_in_dir(dir: &Path) -> Result<Vec<EntitySnapshot>> {
+    let mut events = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Some(slug) = path.file_stem().and_then(|s| s.to_str()) {
+                events.push(snapshot_event_at(dir, slug)?);
+            }
+        } else if path.is_dir()
+            && path.join("_event.md").is_file()
+            && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+        {
+            events.push(snapshot_event_at(dir, slug)?);
+        }
+    }
+    Ok(events)
+}
+
+fn snapshot_event_at(events_dir: &Path, slug: &str) -> Result<EntitySnapshot> {
+    let nested_dir = events_dir.join(slug);
+    let nested_md = nested_dir.join("_event.md");
+    let flat_md = events_dir.join(format!("{slug}.md"));
+    let (raw_markdown, tasks) = if nested_md.is_file() {
+        let raw = fs::read_to_string(&nested_md)
+            .with_context(|| format!("failed to read {}", nested_md.display()))?;
+        let tasks_dir = nested_dir.join("tasks");
+        let tasks = if tasks_dir.is_dir() {
+            snapshot_tasks_in_dir(&tasks_dir)?
+        } else {
+            Vec::new()
+        };
+        (raw, tasks)
+    } else if flat_md.is_file() {
+        let raw = fs::read_to_string(&flat_md)
+            .with_context(|| format!("failed to read {}", flat_md.display()))?;
+        (raw, Vec::new())
+    } else {
+        bail!("event '{slug}' does not exist");
+    };
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+    let name = field_or(&fields, "name", slug);
+    Ok(EntitySnapshot::Event {
+        name,
+        raw_markdown,
+        tasks,
+    })
+}
+
+fn snapshot_tasks_in_dir(dir: &Path) -> Result<Vec<EntitySnapshot>> {
+    let mut tasks = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Some(slug) = path.file_stem().and_then(|s| s.to_str()) {
+                tasks.push(snapshot_task_at(dir, slug)?);
+            }
+        } else if path.is_dir()
+            && path.join("_task.md").is_file()
+            && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+        {
+            tasks.push(snapshot_task_at(dir, slug)?);
+        }
+    }
+    Ok(tasks)
+}
+
+fn snapshot_task_at(list_dir: &Path, slug: &str) -> Result<EntitySnapshot> {
+    let nested_dir = list_dir.join(slug);
+    let nested_md = nested_dir.join("_task.md");
+    let flat_md = list_dir.join(format!("{slug}.md"));
+    let (raw_markdown, subtasks) = if nested_md.is_file() {
+        let raw = fs::read_to_string(&nested_md)
+            .with_context(|| format!("failed to read {}", nested_md.display()))?;
+        let sub_dir = nested_dir.join("subtasks");
+        let subs = if sub_dir.is_dir() {
+            snapshot_tasks_in_dir(&sub_dir)?
+        } else {
+            Vec::new()
+        };
+        (raw, subs)
+    } else if flat_md.is_file() {
+        let raw = fs::read_to_string(&flat_md)
+            .with_context(|| format!("failed to read {}", flat_md.display()))?;
+        (raw, Vec::new())
+    } else {
+        bail!("task '{slug}' does not exist");
+    };
+    let (fields, _) = parse_frontmatter(&raw_markdown);
+    let name = field_or(&fields, "name", slug);
+    Ok(EntitySnapshot::Task {
+        name,
+        raw_markdown,
+        subtasks,
     })
 }
 
@@ -1619,5 +2010,72 @@ mod tests {
         let after = storage.load_all_with_date(today).unwrap();
         assert!(after.projects[0].events.is_empty());
         assert_eq!(after.events.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_paste_auto_rename_and_restore_roundtrip() {
+        let tmp = TempDir::new("snapshot_paste_restore");
+        let storage = Storage::new(tmp.path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let proj_ref = storage.create_project("Work").unwrap();
+        let owner = TaskOwner::Project(vec!["work".to_string()]);
+        let task_ref = storage.create_task(&owner, &[], "Build").unwrap();
+        storage
+            .create_task(&owner, &["build".to_string()], "Sub")
+            .unwrap();
+        let ev_ref = storage.create_event_in(&["work".to_string()], "Demo").unwrap();
+
+        // Snapshot full project subtree and paste into same root -> auto-renamed to "Work (copy)"
+        let snap = storage.snapshot_entity(&proj_ref).unwrap();
+        let copy1 = storage.paste_project(&[], &snap).unwrap();
+        let copy2 = storage.paste_project(&[], &snap).unwrap();
+        assert_eq!(
+            copy1,
+            EntityRef::Project {
+                path: vec!["work-copy".to_string()]
+            }
+        );
+        assert_eq!(
+            copy2,
+            EntityRef::Project {
+                path: vec!["work-copy-2".to_string()]
+            }
+        );
+
+        let data = storage.load_all_with_date(today).unwrap();
+        let copied = data.projects.iter().find(|p| p.slug == "work-copy").unwrap();
+        assert_eq!(copied.name, "Work (copy)");
+        assert_eq!(copied.events.len(), 1);
+        assert_eq!(copied.events[0].name, "Demo");
+        assert_eq!(copied.tasks.len(), 1);
+        assert_eq!(copied.tasks[0].name, "Build");
+        assert_eq!(copied.tasks[0].subtasks.len(), 1);
+        assert_eq!(copied.tasks[0].subtasks[0].name, "Sub");
+
+        // Snapshot, delete, and restore task + event cleanly back to original names/slugs
+        let task_snap = storage.snapshot_entity(&task_ref).unwrap();
+        let ev_snap = storage.snapshot_entity(&ev_ref).unwrap();
+        storage.delete_entity(&task_ref).unwrap();
+        storage.delete_entity(&ev_ref).unwrap();
+
+        let restored_task = storage
+            .restore_deleted(&DeletedEntityRecord {
+                entity: task_ref.clone(),
+                snapshot: task_snap,
+            })
+            .unwrap();
+        let restored_ev = storage
+            .restore_deleted(&DeletedEntityRecord {
+                entity: ev_ref.clone(),
+                snapshot: ev_snap,
+            })
+            .unwrap();
+        assert_eq!(restored_task, task_ref);
+        assert_eq!(restored_ev, ev_ref);
+        let reloaded = storage.load_all_with_date(today).unwrap();
+        let orig_work = reloaded.projects.iter().find(|p| p.slug == "work").unwrap();
+        assert_eq!(orig_work.tasks[0].subtasks[0].name, "Sub");
+        assert_eq!(orig_work.events[0].name, "Demo");
     }
 }

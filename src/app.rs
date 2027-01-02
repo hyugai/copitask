@@ -20,7 +20,9 @@ use crate::model::{
     EntityRef, EventItem, ProjectItem, SectionKind, StoreData, TaskItem, TaskOwner, TreeNodeId,
     TreeRow,
 };
-use crate::storage::{Storage, parse_frontmatter, set_frontmatter_field};
+use crate::storage::{
+    DeletedEntityRecord, EntitySnapshot, Storage, parse_frontmatter, set_frontmatter_field,
+};
 use crate::sync::{SyncEvent, SyncHandle, SyncStatus};
 use crate::update::{self, UpdateInfo};
 
@@ -28,11 +30,18 @@ use crate::update::{self, UpdateInfo};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppMode {
     Normal,
+    Visual { anchor: usize },
     Details,
     Command,
     FuzzySearch,
     Edit,
     ConfirmDelete { target: EntityRef, label: String },
+    ConfirmPaste { target_id: TreeNodeId, target_name: String },
+}
+
+enum HierarchyUndoEntry {
+    Deleted(Vec<DeletedEntityRecord>),
+    Pasted(Vec<EntityRef>),
 }
 
 /// Sub-mode inside Command mode (`/` prompt): starts in `Insert`, `Esc` enters `Normal`.
@@ -261,10 +270,13 @@ pub struct AppState {
     pub status_message: Option<(String, bool)>,
     pub pending_g: bool,
     pub pending_count: Option<usize>,
+    pending_op: Option<(char, Option<usize>)>,
     pub pending_edit: Option<(EntityRef, PathBuf)>,
     pub embedded_editor: Option<EmbeddedEditor>,
     raw_markdown_cache: RefCell<Option<(EntityRef, String)>>,
     pub yank_register: YankRegister,
+    pub entity_clipboard: Vec<EntitySnapshot>,
+    hierarchy_undo: Vec<HierarchyUndoEntry>,
     pub sync_status: SyncStatus,
     pub sync: SyncHandle,
     pub available_update: Option<UpdateInfo>,
@@ -323,10 +335,13 @@ impl AppState {
             status_message: None,
             pending_g: false,
             pending_count: None,
+            pending_op: None,
             pending_edit: None,
             embedded_editor: None,
             raw_markdown_cache: RefCell::new(None),
             yank_register: YankRegister::default(),
+            entity_clipboard: Vec::new(),
+            hierarchy_undo: Vec::new(),
             sync_status: SyncStatus::LocalOnly,
             sync: SyncHandle::inert(),
             available_update: None,
@@ -699,6 +714,7 @@ impl AppState {
 
         match self.mode.clone() {
             AppMode::Normal => self.handle_normal_key(key),
+            AppMode::Visual { anchor } => self.handle_visual_key(key, anchor),
             AppMode::Details => self.handle_details_key(key),
             AppMode::Command => self.handle_command_key(key),
             AppMode::FuzzySearch => self.handle_fuzzy_key(key),
@@ -709,6 +725,9 @@ impl AppState {
             }
             AppMode::ConfirmDelete { target, label } => {
                 self.handle_confirm_delete_key(key, target, label)
+            }
+            AppMode::ConfirmPaste { target_id, .. } => {
+                self.handle_confirm_paste_key(key, target_id)
             }
         }
     }
@@ -730,6 +749,7 @@ impl AppState {
                 self.pending_g = false;
             } else {
                 self.pending_g = false;
+                self.pending_op = None;
             }
             return;
         }
@@ -740,6 +760,62 @@ impl AppState {
         }
         if code != KeyCode::Char('f') {
             self.pending_f = false;
+        }
+
+        if let Some((op, pre_count)) = self.pending_op.take() {
+            if self.rows.is_empty() {
+                self.pending_g = false;
+                return;
+            }
+            let last = self.rows.len() - 1;
+            let cur = self.selected_index.min(last);
+            match (code, mods) {
+                (KeyCode::Char(ch), KeyModifiers::NONE) if ch == op => {
+                    let n = pre_count
+                        .unwrap_or(1)
+                        .saturating_mul(count.unwrap_or(1))
+                        .max(1);
+                    let hi = cur.saturating_add(n.saturating_sub(1)).min(last);
+                    self.apply_hierarchy_operator(op, cur, hi);
+                }
+                (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                    let step = pre_count
+                        .unwrap_or(1)
+                        .saturating_mul(count.unwrap_or(1))
+                        .max(1);
+                    let hi = cur.saturating_add(step).min(last);
+                    self.apply_hierarchy_operator(op, cur, hi);
+                }
+                (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                    let step = pre_count
+                        .unwrap_or(1)
+                        .saturating_mul(count.unwrap_or(1))
+                        .max(1);
+                    let lo = cur.saturating_sub(step);
+                    self.apply_hierarchy_operator(op, lo, cur);
+                }
+                (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                    if self.pending_g {
+                        self.pending_g = false;
+                        self.apply_hierarchy_operator(op, 0, cur);
+                    } else {
+                        self.pending_g = true;
+                        self.pending_op = Some((op, pre_count));
+                    }
+                }
+                (KeyCode::Char('G'), KeyModifiers::SHIFT)
+                | (KeyCode::Char('G'), KeyModifiers::NONE) => {
+                    let target = match count.or(pre_count) {
+                        Some(line) => line.saturating_sub(1).min(last),
+                        None => last,
+                    };
+                    self.apply_hierarchy_operator(op, cur.min(target), cur.max(target));
+                }
+                _ => {
+                    self.pending_g = false;
+                }
+            }
+            return;
         }
 
         match (code, mods) {
@@ -806,10 +882,615 @@ impl AppState {
                     self.pending_f = true;
                 }
             }
+            (KeyCode::Char('v'), KeyModifiers::NONE)
+            | (KeyCode::Char('V'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('V'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    self.mode = AppMode::Visual {
+                        anchor: self.selected_index,
+                    };
+                    self.pending_g = false;
+                    self.pending_f = false;
+                    self.clear_status();
+                }
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                self.pending_op = Some(('y', count));
+            }
+            (KeyCode::Char('Y'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('Y'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    let last = self.rows.len() - 1;
+                    let cur = self.selected_index.min(last);
+                    let n = count.unwrap_or(1).max(1);
+                    let hi = cur.saturating_add(n.saturating_sub(1)).min(last);
+                    self.copy_entities_in_range(cur, hi);
+                }
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE) => {
+                self.pending_op = Some(('d', count));
+            }
+            (KeyCode::Char('x'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    let last = self.rows.len() - 1;
+                    let cur = self.selected_index.min(last);
+                    let n = count.unwrap_or(1).max(1);
+                    let hi = cur.saturating_add(n.saturating_sub(1)).min(last);
+                    self.delete_entities_in_range(cur, hi);
+                }
+            }
+            (KeyCode::Char('p'), KeyModifiers::NONE)
+            | (KeyCode::Char('P'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('P'), KeyModifiers::NONE) => {
+                self.paste_clipboard();
+            }
+            (KeyCode::Char('u'), KeyModifiers::NONE) => {
+                self.undo_hierarchy_action();
+            }
             (KeyCode::Char('q'), KeyModifiers::NONE) => {
                 self.should_quit = true;
             }
             _ => {}
+        }
+    }
+
+    /// Returns the inclusive `(lo, hi)` row range selected in Hierarchy Visual mode.
+    pub fn visual_range(&self) -> Option<(usize, usize)> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let AppMode::Visual { anchor } = self.mode else {
+            return None;
+        };
+        let last = self.rows.len() - 1;
+        let a = anchor.min(last);
+        let b = self.selected_index.min(last);
+        Some((a.min(b), a.max(b)))
+    }
+
+    fn handle_visual_key(&mut self, key: KeyEvent, anchor: usize) {
+        let code = key.code;
+        let mods = key.modifiers;
+
+        if let (KeyCode::Char(ch @ '0'..='9'), KeyModifiers::NONE) = (code, mods) {
+            if ch != '0' || self.pending_count.is_some() {
+                let digit = (ch as u8 - b'0') as usize;
+                let next = self
+                    .pending_count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(isize::MAX as usize);
+                self.pending_count = Some(next);
+                self.pending_g = false;
+            } else {
+                self.pending_g = false;
+            }
+            return;
+        }
+
+        let count = self.pending_count.take();
+        if code != KeyCode::Char('g') {
+            self.pending_g = false;
+        }
+
+        match (code, mods) {
+            (KeyCode::Char('j'), KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                self.move_selection(count.unwrap_or(1) as isize);
+            }
+            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => {
+                self.move_selection(-(count.unwrap_or(1) as isize));
+            }
+            (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                if self.pending_g {
+                    self.selected_index = 0;
+                    self.details_scroll = 0;
+                    self.pending_g = false;
+                } else {
+                    self.pending_g = true;
+                }
+            }
+            (KeyCode::Char('G'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('G'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    self.selected_index = match count {
+                        Some(line) => line.saturating_sub(1).min(self.rows.len() - 1),
+                        None => self.rows.len() - 1,
+                    };
+                    self.details_scroll = 0;
+                }
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => {
+                if !self.rows.is_empty() {
+                    let last = self.rows.len() - 1;
+                    let prev_sel = self.selected_index.min(last);
+                    self.selected_index = anchor.min(last);
+                    self.mode = AppMode::Visual { anchor: prev_sel };
+                    self.details_scroll = 0;
+                }
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                self.visual_copy(anchor);
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE) | (KeyCode::Char('x'), KeyModifiers::NONE) => {
+                self.visual_delete(anchor);
+            }
+            (KeyCode::Char('p'), KeyModifiers::NONE)
+            | (KeyCode::Char('P'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('P'), KeyModifiers::NONE) => {
+                self.mode = AppMode::Normal;
+                self.paste_clipboard();
+            }
+            (KeyCode::Esc, _)
+            | (KeyCode::Char('v'), KeyModifiers::NONE)
+            | (KeyCode::Char('V'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('V'), KeyModifiers::NONE) => {
+                self.mode = AppMode::Normal;
+                self.pending_g = false;
+                self.clear_status();
+            }
+            _ => {}
+        }
+    }
+
+    fn entities_in_range(&self, start: usize, end: usize) -> Vec<EntityRef> {
+        if self.rows.is_empty() {
+            return Vec::new();
+        }
+        let last = self.rows.len() - 1;
+        let lo = start.min(last).min(end.min(last));
+        let hi = start.min(last).max(end.min(last));
+
+        let mut raw = Vec::new();
+        for row in &self.rows[lo..=hi] {
+            if let Some(entity) = row.id.entity_ref()
+                && !raw.contains(entity)
+            {
+                raw.push(entity.clone());
+            }
+        }
+
+        // Drop any entity whose ancestor is also selected so nested subtrees aren't duplicated/double-deleted.
+        raw.iter()
+            .filter(|e| !raw.iter().any(|other| entity_is_descendant_of(e, other)))
+            .cloned()
+            .collect()
+    }
+
+    fn apply_hierarchy_operator(&mut self, op: char, start: usize, end: usize) {
+        match op {
+            'y' => self.copy_entities_in_range(start, end),
+            'd' => self.delete_entities_in_range(start, end),
+            _ => {}
+        }
+    }
+
+    fn push_hierarchy_undo(&mut self, entry: HierarchyUndoEntry) {
+        self.hierarchy_undo.push(entry);
+        if self.hierarchy_undo.len() > 50 {
+            self.hierarchy_undo.remove(0);
+        }
+    }
+
+    fn expand_ancestors_for_entity(&mut self, entity: &EntityRef) {
+        match entity {
+            EntityRef::Project { path } => {
+                self.expanded
+                    .insert(TreeNodeId::Section(SectionKind::Projects));
+                for depth in 1..path.len() {
+                    self.expanded
+                        .insert(TreeNodeId::Entity(EntityRef::Project {
+                            path: path[..depth].to_vec(),
+                        }));
+                }
+            }
+            EntityRef::Event { project_path, .. } => {
+                if project_path.is_empty() {
+                    self.expanded
+                        .insert(TreeNodeId::Section(SectionKind::Events));
+                } else {
+                    self.expanded
+                        .insert(TreeNodeId::Section(SectionKind::Projects));
+                    for depth in 1..=project_path.len() {
+                        self.expanded
+                            .insert(TreeNodeId::Entity(EntityRef::Project {
+                                path: project_path[..depth].to_vec(),
+                            }));
+                    }
+                }
+            }
+            EntityRef::Task { owner, path } => {
+                match owner {
+                    TaskOwner::Project(proj_path) => {
+                        self.expanded
+                            .insert(TreeNodeId::Section(SectionKind::Projects));
+                        for depth in 1..=proj_path.len() {
+                            self.expanded
+                                .insert(TreeNodeId::Entity(EntityRef::Project {
+                                    path: proj_path[..depth].to_vec(),
+                                }));
+                        }
+                    }
+                    TaskOwner::Event { project_path, slug } => {
+                        self.expand_ancestors_for_entity(&EntityRef::Event {
+                            project_path: project_path.clone(),
+                            slug: slug.clone(),
+                        });
+                        self.expanded
+                            .insert(TreeNodeId::Entity(EntityRef::Event {
+                                project_path: project_path.clone(),
+                                slug: slug.clone(),
+                            }));
+                    }
+                }
+                for depth in 1..path.len() {
+                    self.expanded
+                        .insert(TreeNodeId::Entity(EntityRef::Task {
+                            owner: owner.clone(),
+                            path: path[..depth].to_vec(),
+                        }));
+                }
+            }
+        }
+    }
+
+    fn visual_copy(&mut self, anchor: usize) {
+        let lo = anchor.min(self.selected_index);
+        let hi = anchor.max(self.selected_index);
+        self.mode = AppMode::Normal;
+        self.copy_entities_in_range(lo, hi);
+    }
+
+    fn copy_entities_in_range(&mut self, start: usize, end: usize) {
+        let targets = self.entities_in_range(start, end);
+        if targets.is_empty() {
+            self.set_status("No entities selected", true);
+            return;
+        }
+        let mut snapshots = Vec::with_capacity(targets.len());
+        for entity in &targets {
+            match self.storage.snapshot_entity(entity) {
+                Ok(snap) => snapshots.push(snap),
+                Err(err) => {
+                    self.set_status(format!("Failed to copy: {err}"), true);
+                    return;
+                }
+            }
+        }
+        let count = snapshots.len();
+        self.entity_clipboard = snapshots;
+        self.set_status(
+            format!(
+                "Copied {count} {}",
+                if count == 1 { "item" } else { "items" }
+            ),
+            false,
+        );
+    }
+
+    fn visual_delete(&mut self, anchor: usize) {
+        let lo = anchor.min(self.selected_index);
+        let hi = anchor.max(self.selected_index);
+        self.mode = AppMode::Normal;
+        self.delete_entities_in_range(lo, hi);
+    }
+
+    fn delete_entities_in_range(&mut self, start: usize, end: usize) {
+        let targets = self.entities_in_range(start, end);
+        let fallback_idx = start.min(end);
+        if targets.is_empty() {
+            self.set_status("No entities selected", true);
+            return;
+        }
+
+        let mut records = Vec::with_capacity(targets.len());
+        for entity in &targets {
+            match self.storage.snapshot_entity(entity) {
+                Ok(snapshot) => records.push(DeletedEntityRecord {
+                    entity: entity.clone(),
+                    snapshot,
+                }),
+                Err(err) => {
+                    self.set_status(format!("Failed to snapshot before delete: {err}"), true);
+                    return;
+                }
+            }
+        }
+
+        let mut deleted_records = Vec::with_capacity(records.len());
+        for rec in records {
+            if let Err(err) = self.storage.delete_entity(&rec.entity) {
+                self.set_status(format!("Failed to delete: {err}"), true);
+                break;
+            }
+            deleted_records.push(rec);
+        }
+
+        if deleted_records.is_empty() {
+            return;
+        }
+
+        self.entity_clipboard = deleted_records.iter().map(|r| r.snapshot.clone()).collect();
+        let count = deleted_records.len();
+        self.push_hierarchy_undo(HierarchyUndoEntry::Deleted(deleted_records));
+        self.panel_mode = PanelMode::Hidden;
+        self.details_scroll = 0;
+
+        if let Err(err) = self.reload_from_disk(None) {
+            self.set_status(format!("Deleted, reload failed: {err}"), true);
+            return;
+        }
+        if !self.rows.is_empty() {
+            self.selected_index = fallback_idx.min(self.rows.len() - 1);
+        }
+        self.sync.notify_local_change();
+        self.set_status(
+            format!(
+                "Deleted {count} {} (u: undo, p: paste)",
+                if count == 1 { "item" } else { "items" }
+            ),
+            false,
+        );
+    }
+
+    fn handle_confirm_paste_key(&mut self, key: KeyEvent, target_id: TreeNodeId) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('s'), KeyModifiers::NONE)
+            | (KeyCode::Char('S'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('S'), KeyModifiers::NONE)
+            | (KeyCode::Char('1'), KeyModifiers::NONE) => {
+                self.mode = AppMode::Normal;
+                self.execute_paste_clipboard(target_id, false);
+            }
+            (KeyCode::Char('n'), KeyModifiers::NONE)
+            | (KeyCode::Char('N'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('N'), KeyModifiers::NONE)
+            | (KeyCode::Char('2'), KeyModifiers::NONE) => {
+                self.mode = AppMode::Normal;
+                self.execute_paste_clipboard(target_id, true);
+            }
+            (KeyCode::Esc, _)
+            | (KeyCode::Char('q'), KeyModifiers::NONE)
+            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                self.mode = AppMode::Normal;
+                self.set_status("Paste cancelled", false);
+            }
+            _ => {}
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if self.entity_clipboard.is_empty() {
+            self.set_status("Clipboard is empty", true);
+            return;
+        }
+        if let Some(section) = self.restricted_creation_section() {
+            self.set_status(format!("Cannot paste in {section}"), true);
+            return;
+        }
+        let Some((selected_id, target_name)) =
+            self.selected_row().map(|r| (r.id.clone(), r.name.clone()))
+        else {
+            self.set_status("No destination selected", true);
+            return;
+        };
+
+        let has_task_in_clipboard = self
+            .entity_clipboard
+            .iter()
+            .any(|s| matches!(s, EntitySnapshot::Task { .. }));
+        if has_task_in_clipboard && matches!(selected_id.entity_ref(), Some(EntityRef::Task { .. }))
+        {
+            self.mode = AppMode::ConfirmPaste {
+                target_id: selected_id,
+                target_name,
+            };
+            self.clear_status();
+            return;
+        }
+
+        self.execute_paste_clipboard(selected_id, true);
+    }
+
+    fn execute_paste_clipboard(&mut self, selected_id: TreeNodeId, nest_under_task: bool) {
+        let clipboard = self.entity_clipboard.clone();
+        let mut created = Vec::new();
+        let mut skipped = 0usize;
+
+        for snap in &clipboard {
+            let res: Option<Result<EntityRef>> = match (&selected_id, snap) {
+                (TreeNodeId::Section(SectionKind::Projects), EntitySnapshot::Project { .. }) => {
+                    Some(self.storage.paste_project(&[], snap))
+                }
+                (TreeNodeId::Section(SectionKind::Events), EntitySnapshot::Event { .. }) => {
+                    Some(self.storage.paste_event(&[], snap))
+                }
+                (TreeNodeId::Section(SectionKind::Todays), EntitySnapshot::Project { .. }) => {
+                    Some(self.storage.paste_project(&[], snap))
+                }
+                (TreeNodeId::Section(SectionKind::Todays), EntitySnapshot::Event { .. }) => {
+                    Some(self.storage.paste_event(&[], snap))
+                }
+                (TreeNodeId::Section(SectionKind::Todays), EntitySnapshot::Task { .. }) => {
+                    match self.storage.ensure_project("inbox", "Inbox") {
+                        Ok(slug) => Some(self.storage.paste_task(
+                            &TaskOwner::Project(vec![slug]),
+                            &[],
+                            snap,
+                        )),
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                (other, EntitySnapshot::Project { .. }) => match other.entity_ref() {
+                    Some(EntityRef::Project { path }) => {
+                        Some(self.storage.paste_project(path, snap))
+                    }
+                    Some(EntityRef::Event { project_path, .. }) => {
+                        Some(self.storage.paste_project(project_path, snap))
+                    }
+                    Some(EntityRef::Task {
+                        owner: TaskOwner::Project(path),
+                        ..
+                    }) => Some(self.storage.paste_project(path, snap)),
+                    Some(EntityRef::Task {
+                        owner: TaskOwner::Event { project_path, .. },
+                        ..
+                    }) => Some(self.storage.paste_project(project_path, snap)),
+                    None => None,
+                },
+                (other, EntitySnapshot::Event { .. }) => match other.entity_ref() {
+                    Some(EntityRef::Project { path }) => Some(self.storage.paste_event(path, snap)),
+                    Some(EntityRef::Event { project_path, .. }) => {
+                        Some(self.storage.paste_event(project_path, snap))
+                    }
+                    Some(EntityRef::Task {
+                        owner: TaskOwner::Project(path),
+                        ..
+                    }) => Some(self.storage.paste_event(path, snap)),
+                    Some(EntityRef::Task {
+                        owner: TaskOwner::Event { project_path, .. },
+                        ..
+                    }) => Some(self.storage.paste_event(project_path, snap)),
+                    None => None,
+                },
+                (other, EntitySnapshot::Task { .. }) => match other.entity_ref() {
+                    Some(EntityRef::Project { path }) => Some(self.storage.paste_task(
+                        &TaskOwner::Project(path.clone()),
+                        &[],
+                        snap,
+                    )),
+                    Some(EntityRef::Event { project_path, slug }) => Some(self.storage.paste_task(
+                        &TaskOwner::Event {
+                            project_path: project_path.clone(),
+                            slug: slug.clone(),
+                        },
+                        &[],
+                        snap,
+                    )),
+                    Some(EntityRef::Task { owner, path }) => {
+                        let parent = if nest_under_task {
+                            path.as_slice()
+                        } else if path.is_empty() {
+                            &[][..]
+                        } else {
+                            &path[..path.len() - 1]
+                        };
+                        Some(self.storage.paste_task(owner, parent, snap))
+                    }
+                    None => None,
+                },
+            };
+
+            match res {
+                Some(Ok(entity)) => created.push(entity),
+                Some(Err(err)) => {
+                    self.set_status(format!("Failed to paste: {err}"), true);
+                    break;
+                }
+                None => skipped += 1,
+            }
+        }
+
+        if created.is_empty() {
+            if skipped > 0 {
+                self.set_status("Cannot paste selected item type here", true);
+            }
+            return;
+        }
+
+        for entity in &created {
+            self.expand_ancestors_for_entity(entity);
+        }
+        let target = created.last().cloned().map(TreeNodeId::Entity);
+        let count = created.len();
+        self.push_hierarchy_undo(HierarchyUndoEntry::Pasted(created));
+        if let Err(err) = self.reload_from_disk(target) {
+            self.set_status(format!("Pasted, reload failed: {err}"), true);
+            return;
+        }
+        self.sync.notify_local_change();
+        let msg = if skipped > 0 {
+            format!(
+                "Pasted {count} {} ({skipped} skipped)",
+                if count == 1 { "item" } else { "items" }
+            )
+        } else {
+            format!(
+                "Pasted {count} {}",
+                if count == 1 { "item" } else { "items" }
+            )
+        };
+        self.set_status(msg, false);
+    }
+
+    fn undo_hierarchy_action(&mut self) {
+        let Some(entry) = self.hierarchy_undo.pop() else {
+            self.set_status("Nothing to undo", true);
+            return;
+        };
+
+        match entry {
+            HierarchyUndoEntry::Deleted(records) => {
+                let mut restored = Vec::with_capacity(records.len());
+                for rec in &records {
+                    match self.storage.restore_deleted(rec) {
+                        Ok(entity) => restored.push(entity),
+                        Err(err) => {
+                            self.set_status(format!("Failed to undo delete: {err}"), true);
+                            break;
+                        }
+                    }
+                }
+                if restored.is_empty() {
+                    return;
+                }
+                for entity in &restored {
+                    self.expand_ancestors_for_entity(entity);
+                }
+                let target = restored.first().cloned().map(TreeNodeId::Entity);
+                let count = restored.len();
+                if let Err(err) = self.reload_from_disk(target) {
+                    self.set_status(format!("Restored, reload failed: {err}"), true);
+                    return;
+                }
+                self.sync.notify_local_change();
+                self.set_status(
+                    format!(
+                        "Restored {count} {}",
+                        if count == 1 { "item" } else { "items" }
+                    ),
+                    false,
+                );
+            }
+            HierarchyUndoEntry::Pasted(entities) => {
+                let fallback_idx = self.selected_index;
+                let mut removed = 0usize;
+                for entity in entities.iter().rev() {
+                    if let Err(err) = self.storage.delete_entity(entity) {
+                        self.set_status(format!("Failed to undo paste: {err}"), true);
+                        break;
+                    }
+                    removed += 1;
+                }
+                if removed == 0 {
+                    return;
+                }
+                if let Err(err) = self.reload_from_disk(None) {
+                    self.set_status(format!("Undid paste, reload failed: {err}"), true);
+                    return;
+                }
+                if !self.rows.is_empty() {
+                    self.selected_index = fallback_idx.min(self.rows.len() - 1);
+                }
+                self.sync.notify_local_change();
+                self.set_status(
+                    format!(
+                        "Undid paste ({removed} {})",
+                        if removed == 1 { "item" } else { "items" }
+                    ),
+                    false,
+                );
+            }
         }
     }
 
@@ -2396,6 +3077,59 @@ fn collect_fuzzy_task_matches(
             out,
         );
         ancestors.pop();
+    }
+}
+
+fn entity_is_descendant_of(child: &EntityRef, ancestor: &EntityRef) -> bool {
+    if child == ancestor {
+        return false;
+    }
+    match (ancestor, child) {
+        (EntityRef::Project { path: anc }, EntityRef::Project { path: ch }) => {
+            ch.len() > anc.len() && ch.starts_with(anc)
+        }
+        (EntityRef::Project { path: anc }, EntityRef::Event { project_path, .. }) => {
+            project_path.len() >= anc.len() && project_path.starts_with(anc)
+        }
+        (
+            EntityRef::Project { path: anc },
+            EntityRef::Task {
+                owner: TaskOwner::Project(p),
+                ..
+            },
+        ) => p.len() >= anc.len() && p.starts_with(anc),
+        (
+            EntityRef::Project { path: anc },
+            EntityRef::Task {
+                owner: TaskOwner::Event { project_path, .. },
+                ..
+            },
+        ) => project_path.len() >= anc.len() && project_path.starts_with(anc),
+        (
+            EntityRef::Event {
+                project_path: ap,
+                slug: aslug,
+            },
+            EntityRef::Task {
+                owner:
+                    TaskOwner::Event {
+                        project_path: cp,
+                        slug: cslug,
+                    },
+                ..
+            },
+        ) => ap == cp && aslug == cslug,
+        (
+            EntityRef::Task {
+                owner: ao,
+                path: ap,
+            },
+            EntityRef::Task {
+                owner: co,
+                path: cp,
+            },
+        ) => ao == co && cp.len() > ap.len() && cp.starts_with(ap),
+        _ => false,
     }
 }
 
@@ -4645,5 +5379,324 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r.id, TreeNodeId::InOverdue(_)) && r.name == "Ship")
         );
+    }
+
+    #[test]
+    fn visual_mode_copy_paste_auto_rename_delete_cut_and_undo() {
+        let tmp = TempDir::new("visual_mode_workflow");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/project Alpha");
+        app.execute_command_line("/task Task One");
+        app.execute_command_line("/task Sub A");
+        app.execute_command_line("/project /Alpha");
+        // Go back up to Alpha and add a sibling Task Two
+        let alpha_idx = app.rows.iter().position(|r| r.name == "Alpha").unwrap();
+        app.selected_index = alpha_idx;
+        app.execute_command_line("/task Task Two");
+        app.execute_command_line("/project /Beta");
+
+        // Expand Alpha and Task One so Alpha, Task One, Sub A, Task Two, Beta are visible
+        app.expanded.insert(TreeNodeId::Entity(EntityRef::Project {
+            path: vec!["alpha".to_string()],
+        }));
+        app.expanded.insert(TreeNodeId::Entity(EntityRef::Task {
+            owner: TaskOwner::Project(vec!["alpha".to_string()]),
+            path: vec!["task-one".to_string()],
+        }));
+        app.rebuild_rows(Some(TreeNodeId::Entity(EntityRef::Task {
+            owner: TaskOwner::Project(vec!["alpha".to_string()]),
+            path: vec!["task-one".to_string()],
+        })));
+
+        // Enter Visual mode on Task One, extend down across Sub A and Task Two, test `o` swap
+        let t1_idx = app.selected_index;
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, AppMode::Visual { anchor: t1_idx });
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.visual_range(), Some((t1_idx, t1_idx + 2)));
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.selected_index, t1_idx);
+        assert_eq!(app.mode, AppMode::Visual { anchor: t1_idx + 2 });
+
+        // Copy with `y` -> deduplicates Sub A (child of Task One), copies [Task One, Task Two]
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.entity_clipboard.len(), 2);
+
+        // Paste into Alpha -> auto-renames to "Task One (copy)" (with Sub A) and "Task Two (copy)"
+        let alpha_idx = app.rows.iter().position(|r| r.name == "Alpha").unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        let alpha = app.find_project(&["alpha".to_string()]).unwrap();
+        let names: Vec<&str> = alpha.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"Task One"));
+        assert!(names.contains(&"Task One (copy)"));
+        assert!(names.contains(&"Task Two"));
+        assert!(names.contains(&"Task Two (copy)"));
+        let copied_t1 = alpha.tasks.iter().find(|t| t.name == "Task One (copy)").unwrap();
+        assert_eq!(copied_t1.subtasks.len(), 1);
+        assert_eq!(copied_t1.subtasks[0].name, "Sub A");
+
+        // Undo paste with `u` -> removes the two pasted copies
+        app.handle_key(key(KeyCode::Char('u')));
+        let alpha = app.find_project(&["alpha".to_string()]).unwrap();
+        assert_eq!(alpha.tasks.len(), 2);
+
+        // Select Task One + Task Two in Visual mode and cut/delete immediately with `d`
+        let t1_idx = app.rows.iter().position(|r| r.name == "Task One").unwrap();
+        app.selected_index = t1_idx;
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.entity_clipboard.len(), 2);
+        assert!(app.find_project(&["alpha".to_string()]).unwrap().tasks.is_empty());
+
+        // Paste the cut items into Beta (move workflow!)
+        let beta_idx = app.rows.iter().position(|r| r.name == "Beta").unwrap();
+        app.selected_index = beta_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        let beta = app.find_project(&["beta".to_string()]).unwrap();
+        assert_eq!(beta.tasks.len(), 2);
+        assert_eq!(beta.tasks[0].subtasks.len(), 1);
+
+        // Undo paste (removes from Beta), then undo delete (restores into Alpha with Sub A intact!)
+        app.handle_key(key(KeyCode::Char('u')));
+        assert!(app.find_project(&["beta".to_string()]).unwrap().tasks.is_empty());
+        app.handle_key(key(KeyCode::Char('u')));
+        let alpha = app.find_project(&["alpha".to_string()]).unwrap();
+        assert_eq!(alpha.tasks.len(), 2);
+        assert_eq!(alpha.tasks[0].name, "Task One");
+        assert_eq!(alpha.tasks[0].subtasks[0].name, "Sub A");
+        assert_eq!(alpha.tasks[1].name, "Task Two");
+    }
+
+    #[test]
+    fn pasting_task_onto_task_prompts_same_level_vs_nested() {
+        let tmp = TempDir::new("paste_task_prompt");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/task Alpha");
+        app.execute_command_line("/event /Meetup");
+
+        // Copy Alpha task via Visual mode
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.entity_clipboard.len(), 1);
+
+        // Pasting task onto an Event creates a nested task directly (no prompt)
+        let meetup_idx = app.rows.iter().position(|r| r.name == "Meetup").unwrap();
+        app.selected_index = meetup_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.find_event(&[], "meetup").unwrap().tasks.len(), 1);
+        assert_eq!(app.find_event(&[], "meetup").unwrap().tasks[0].name, "Alpha");
+
+        // Pasting task onto Alpha task enters ConfirmPaste prompt
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(matches!(
+            app.mode,
+            AppMode::ConfirmPaste { ref target_name, .. } if target_name == "Alpha"
+        ));
+
+        // Esc cancels without modifying Work
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 1);
+
+        // Choosing `s` creates a same-level sibling task ("Alpha (copy)")
+        app.handle_key(key(KeyCode::Char('p')));
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.mode, AppMode::Normal);
+        let work = app.find_project(&["work".to_string()]).unwrap();
+        assert_eq!(work.tasks.len(), 2);
+        assert!(work.tasks.iter().any(|t| t.name == "Alpha (copy)"));
+        assert!(work.tasks[0].subtasks.is_empty());
+
+        // `u` undoes the same-level paste
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 1);
+
+        // Choosing `n` creates a nested subtask under Alpha
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.mode, AppMode::Normal);
+        let work = app.find_project(&["work".to_string()]).unwrap();
+        assert_eq!(work.tasks.len(), 1);
+        assert_eq!(work.tasks[0].subtasks.len(), 1);
+        assert_eq!(work.tasks[0].subtasks[0].name, "Alpha");
+    }
+
+    #[test]
+    fn normal_mode_copy_paste_delete_motions_counts_and_undo() {
+        let tmp = TempDir::new("normal_copy_delete");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut app = AppState::load_with_date(Storage::new(tmp.path.clone()), today).unwrap();
+
+        app.execute_command_line("/project Work");
+        app.execute_command_line("/task Alpha, Beta, Gamma");
+        app.execute_command_line("/event /Meetup");
+
+        // Section header guard: `yy` and `dd` on a section header do nothing
+        let proj_sec_idx = app
+            .rows
+            .iter()
+            .position(|r| r.id == TreeNodeId::Section(SectionKind::Projects))
+            .unwrap();
+        app.selected_index = proj_sec_idx;
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.entity_clipboard.is_empty());
+        assert_eq!(app.status_message.as_ref().unwrap().1, true);
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.data.projects.len(), 1);
+
+        // `yy` copies current task in Normal mode, `p` onto Event pastes nested task directly
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.entity_clipboard.len(), 1);
+
+        let meetup_idx = app.rows.iter().position(|r| r.name == "Meetup").unwrap();
+        app.selected_index = meetup_idx;
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.find_event(&[], "meetup").unwrap().tasks.len(), 1);
+
+        // `Y` copies current task, `p` onto task triggers ConfirmPaste (`s` same-level)
+        let beta_idx = app.rows.iter().position(|r| r.name == "Beta").unwrap();
+        app.selected_index = beta_idx;
+        app.handle_key(key(KeyCode::Char('Y')));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(matches!(app.mode, AppMode::ConfirmPaste { .. }));
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 4);
+
+        // `u` undoes paste
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 3);
+
+        // `2dd` deletes two consecutive tasks (Alpha & Beta), leaving Gamma, and copies both
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        let work = app.find_project(&["work".to_string()]).unwrap();
+        assert_eq!(work.tasks.len(), 1);
+        assert_eq!(work.tasks[0].name, "Gamma");
+        assert_eq!(app.entity_clipboard.len(), 2);
+
+        // `u` restores both deleted tasks
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 3);
+
+        // `x` deletes current task immediately, undoable with `u`
+        let gamma_idx = app.rows.iter().position(|r| r.name == "Gamma").unwrap();
+        app.selected_index = gamma_idx;
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 2);
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 3);
+
+        // `yj` copies current + next row (2 tasks)
+        let alpha_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.id,
+                    TreeNodeId::Entity(EntityRef::Task {
+                        owner: TaskOwner::Project(_),
+                        ..
+                    })
+                ) && r.name == "Alpha"
+            })
+            .unwrap();
+        app.selected_index = alpha_idx;
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.entity_clipboard.len(), 2);
+
+        // `d` followed by `Esc` cancels pending operator without closing details panel
+        app.panel_mode = PanelMode::Details;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.panel_mode, PanelMode::Details);
+        assert_eq!(app.find_project(&["work".to_string()]).unwrap().tasks.len(), 3);
     }
 }

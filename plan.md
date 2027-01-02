@@ -153,9 +153,23 @@
             - triggered by `ff`
             - live-updated results while typing in `bottom box`
             - dimmed background
+        - copy 
+        - paste
+            - task
+                - event, project: nested task
+                - task: prompt user to choose between create same-level or nested task
+        - delete
     - Command mode
         - triggered by only `/`
         - bottom box
+    
+    - Visual mode
+        - copy 
+        - paste
+            - task
+                - event, project: nested task
+                - task: prompt user to choose between create same-level or nested task
+        - delete
 
 - icons:
     - Ovedue: 󰥕

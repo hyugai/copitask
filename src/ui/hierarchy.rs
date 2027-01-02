@@ -285,8 +285,15 @@ fn wrap_text_lines(text: &str, first_avail: usize, cont_avail: usize) -> Vec<Str
 
 /// Renders the Hierarchy tree, including countdowns on Ongoing rows.
 pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
-    let active = matches!(app.mode, AppMode::Normal | AppMode::FuzzySearch);
-    let border_style = if active {
+    let visual_range = app.visual_range();
+    let in_visual = visual_range.is_some();
+    let active = matches!(
+        app.mode,
+        AppMode::Normal | AppMode::Visual { .. } | AppMode::FuzzySearch
+    );
+    let border_style = if in_visual {
+        Style::default().fg(Color::Magenta)
+    } else if active {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
@@ -312,6 +319,8 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
 
     for (idx, row) in app.rows.iter().enumerate() {
         let is_selected = idx == app.selected_index;
+        let in_visual_sel = visual_range.is_some_and(|(lo, hi)| idx >= lo && idx <= hi);
+        let is_highlighted = is_selected || in_visual_sel;
         let num_span = if is_selected {
             Span::styled(
                 format!("{:<num_width$}  ", idx + 1),
@@ -332,14 +341,14 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         let selected_text_style = Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
-        let icon_style = if is_selected {
+        let icon_style = if is_highlighted {
             selected_text_style
         } else if missing_date && !show_ongoing_icon(row) {
             Style::default().fg(MISSING_DATE_COLOR)
         } else {
             base_icon_style
         };
-        let name_style = if is_selected {
+        let name_style = if is_highlighted {
             if row.done {
                 selected_text_style.add_modifier(Modifier::CROSSED_OUT)
             } else {
@@ -378,7 +387,7 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         let mut prefix_spans = vec![Span::raw(indent.clone())];
         if matches!(row.id, TreeNodeId::InOngoing(_)) {
             let seconds = row.scheduled_at.map(|end| (end - app.now).num_seconds());
-            let clock = countdown(seconds, is_selected);
+            let clock = countdown(seconds, is_highlighted);
             // Keep the icon and at least four name cells visible in a narrow split pane.
             if indent.len() + clock.width() + 3 + 4 <= tree_width {
                 prefix_spans.push(clock);
@@ -432,7 +441,7 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         }
 
         if let Some((suffix_text, color)) = suffix {
-            let suffix_style = if is_selected {
+            let suffix_style = if is_highlighted {
                 selected_text_style
             } else {
                 Style::default().fg(color)
@@ -459,7 +468,11 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         }
         gutter_items.push(ListItem::new(Text::from(gutter_lines)));
         row_layout.push((row_lines.len(), empty_icon_column));
-        tree_items.push(ListItem::new(Text::from(row_lines)));
+        let mut item = ListItem::new(Text::from(row_lines));
+        if in_visual_sel && !is_selected {
+            item = item.style(Style::default().bg(Color::DarkGray));
+        }
+        tree_items.push(item);
     }
 
     let mut list_state = ListState::default();
@@ -467,9 +480,14 @@ pub fn render_hierarchy(frame: &mut Frame, area: Rect, app: &AppState) {
         list_state.select(Some(app.selected_index));
     }
 
+    let highlight_bg = if in_visual {
+        Color::Magenta
+    } else {
+        Color::DarkGray
+    };
     let tree_list = List::new(tree_items).highlight_style(
         Style::default()
-            .bg(Color::DarkGray)
+            .bg(highlight_bg)
             .add_modifier(Modifier::BOLD),
     );
     frame.render_stateful_widget(tree_list, tree_area, &mut list_state);
